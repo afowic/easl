@@ -2625,6 +2625,7 @@ final class CanvasView: NSScrollView {
         // move their surfaces onto device pixels instead (`TerminalTile.alignToPixels`).
         for tile in tiles.values where tile.isLive { tile.content.alignToPixels() }
         board.activity.viewportChanged(viewport, actor: viewportMover, rev: board.revision)
+        viewportMovedAt = CACurrentMediaTime()
         scheduleViewportSave()
         scheduleActivitySettle()
         scheduleLiveness()
@@ -2665,16 +2666,27 @@ final class CanvasView: NSScrollView {
         scheduleLiveness()
     }
 
-    /// Coalesces every trigger in one run-loop turn into a single pass.
+    /// Coalesces every trigger into a single pass, at most one per display frame: a trackpad
+    /// moves the board more often than the screen refreshes.
     private func scheduleLiveness() {
         guard !livenessScheduled else { return }
         livenessScheduled = true
-        DispatchQueue.main.async { [weak self] in
+        let run = { [weak self] in
             guard let self, !self.discarded else { return }
             self.livenessScheduled = false
             self.updateScene()
         }
+        let wait = lastScenePass + (window?.screen?.minimumRefreshInterval ?? 1.0 / 60) - CACurrentMediaTime()
+        if wait > 0 { DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: run) } else { DispatchQueue.main.async(execute: run) }
     }
+
+    private var lastScenePass: CFTimeInterval = 0
+    private var viewportMovedAt: CFTimeInterval = 0
+    /// While the board moves, a pass flips at most this many tiles between live and card, nearest
+    /// the middle of the view first, and leaves the rest to the next frame's pass.
+    static let flipsPerMovingPass = 1
+    /// How long after the last pan or zoom step the board still counts as moving.
+    static let movingInterval: CFTimeInterval = 0.1
 
     /// The zoom the last scene pass outside a pinch saw.
     private var settledMagnification: CGFloat = 0
@@ -2682,10 +2694,14 @@ final class CanvasView: NSScrollView {
     private func updateScene() {
         let perfStart = DevPerf.mark()
         defer { DevPerf.record("scene.pass", since: perfStart) }
-        Metrics.shared.span("scene", "scene.pass") { scenePass() }
+        lastScenePass = CACurrentMediaTime()
+        let deferred = Metrics.shared.span("scene", "scene.pass") { scenePass() }
+        if deferred { scheduleLiveness() }
     }
 
-    private func scenePass() {
+    /// Whether it left live/card flips for a later pass.
+    private func scenePass() -> Bool {
+        var deferred = false
         if geometryDirty {
             geometryDirty = false
             objectsMoved()
@@ -2695,11 +2711,24 @@ final class CanvasView: NSScrollView {
             let closed = remote?.mirror.availability == .closed
             let scale = magnification
             let holder = focusedTile
+            var flips: [(tile: TileFrameView, live: Bool)] = []
             for tile in tiles.values {
                 if closed, !(tile.content is NoteTile || tile.content is CodeTile || tile.content is TerminalTile || tile.content is QuestionTile || tile.content is ChangesTile) { continue }
-                tile.setLive(shouldBeLive(tile, scale: scale, holder: holder))
+                let live = shouldBeLive(tile, scale: scale, holder: holder)
+                if live != tile.isLive { flips.append((tile, live)) }
                 tile.zoomedOut = tile.objectID != holder && RenderMath.isZoomedOut(magnification: scale, zoom: tile.zoom)
             }
+            if flips.count > Self.flipsPerMovingPass, CACurrentMediaTime() - viewportMovedAt < Self.movingInterval {
+                // Tiles coming into view first, those in the middle before those at the edges.
+                let visible = documentVisibleRect
+                let key = { (flip: (tile: TileFrameView, live: Bool)) -> (Int, CGFloat) in
+                    (flip.live ? 0 : 1, hypot(flip.tile.frame.midX - visible.midX, flip.tile.frame.midY - visible.midY))
+                }
+                flips.sort { key($0) < key($1) }
+                flips.removeLast(flips.count - Self.flipsPerMovingPass)
+                deferred = true
+            }
+            for flip in flips { flip.tile.setLive(flip.live) }
             // A web page's viewport follows its view's device-pixel size (`BrowserTile.webViewFrame`).
             if !closed, scale != settledMagnification {
                 settledMagnification = scale
@@ -2711,6 +2740,7 @@ final class CanvasView: NSScrollView {
         layoutPills()
         updateSeen()
         updateContentInView()
+        return deferred
     }
 
     /// Live: readable at `scale` (a scaled-up tile's content is bigger on screen, so it stays live

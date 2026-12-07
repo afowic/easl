@@ -34,6 +34,8 @@ final class GroupView: NSView, NSViewToolTipOwner {
         objectID = object.id
         self.spec = spec
         super.init(frame: .zero)
+        wantsLayer = true
+        addSubview(band)
     }
 
     required init?(coder: NSCoder) { fatalError("unused") }
@@ -100,9 +102,40 @@ final class GroupView: NSView, NSViewToolTipOwner {
         return titleRect.contains(convert(point, from: superview)) ? self : nil
     }
 
+    /// The region is a layer's fill and border, composited without a backing store: a group can be
+    /// far bigger than the view, and a drawn region redraws every strip a pan uncovers. Only the
+    /// title band (`TitleBand`) draws.
+    override var wantsUpdateLayer: Bool { true }
+
+    private let regionLayer = CALayer()
+
+    override func updateLayer() {
+        guard let layer else { return }
+        if regionLayer.superlayer == nil { layer.insertSublayer(regionLayer, at: 0) }
+        let tint = isSelected ? NSColor.controlAccentColor : self.tint
+        let width: CGFloat = isSelected ? 2.5 : 1.5
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            regionLayer.backgroundColor = tint.withAlphaComponent(spec.color == nil ? 0.05 : 0.08).cgColor
+            regionLayer.borderColor = tint.withAlphaComponent(0.7).cgColor
+        }
+        // `draw` strokes a 12 pt rounded rect inset 1 pt; a layer border lies inside its frame.
+        regionLayer.frame = bounds.insetBy(dx: 1 - width / 2, dy: 1 - width / 2)
+        regionLayer.cornerRadius = 12 + width / 2
+        regionLayer.borderWidth = width
+        CATransaction.commit()
+        band.frame = authorRect.map { titleRect.union($0) } ?? titleRect
+        band.needsDisplay = true
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
+    /// `cacheDisplay` (view.snapshot, object renders) draws views rather than compositing layers.
     override func draw(_ dirtyRect: NSRect) {
-        let perfStart = DevPerf.mark()
-        defer { DevPerf.record("draw.GroupView", since: perfStart) }
         let box = bounds.insetBy(dx: 1, dy: 1)
         let tint = isSelected ? NSColor.controlAccentColor : self.tint
         let path = NSBezierPath(roundedRect: box, xRadius: 12, yRadius: 12)
@@ -111,7 +144,14 @@ final class GroupView: NSView, NSViewToolTipOwner {
         path.lineWidth = isSelected ? 2.5 : 1.5
         tint.withAlphaComponent(0.7).setStroke()
         path.stroke()
+    }
 
+    private lazy var band = TitleBand(group: self)
+
+    /// The title and author mark, in the group's coordinates (the band sits at its origin).
+    fileprivate func drawTitle() {
+        let perfStart = DevPerf.mark()
+        defer { DevPerf.record("draw.GroupView", since: perfStart) }
         let title = titleRect
         let attributes: [NSAttributedString.Key: Any] = [.font: Self.titleFont, .foregroundColor: isSelected ? NSColor.controlAccentColor : (spec.color == nil ? NSColor.labelColor : tint)]
         let text = displayTitle as NSString
@@ -141,4 +181,22 @@ final class GroupView: NSView, NSViewToolTipOwner {
     override func resetCursorRects() {
         addCursorRect(titleRect, cursor: .openHand)
     }
+}
+
+/// A group's title band: a strip the height of the title, so a pan uncovers little of it.
+@MainActor
+private final class TitleBand: NSView {
+    unowned let group: GroupView
+
+    init(group: GroupView) {
+        self.group = group
+        super.init(frame: .zero)
+    }
+
+    required init?(coder: NSCoder) { fatalError("unused") }
+
+    nonisolated override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) { group.drawTitle() }
 }
