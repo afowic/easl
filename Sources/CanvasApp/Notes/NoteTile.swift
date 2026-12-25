@@ -14,6 +14,9 @@ final class NoteTile: NSView, TileContent {
     private var hostWatch: HostFileWatch?
     private let displayScroll = OverlayScrollView()
     private let display = NoteDisplayView(usingTextLayoutManager: true)
+    private var motionPreview: (viewport: NSRect, layer: CALayer)? {
+        willSet { motionPreview?.layer.removeFromSuperlayer() }
+    }
     private let layoutDelegate = NoteLayoutDelegate()
     private let editorScroll = OverlayScrollView()
     private let editor = NoteEditor(usingTextLayoutManager: true)
@@ -246,6 +249,8 @@ final class NoteTile: NSView, TileContent {
     }
 
     private func applyDisplay(_ diagrams: [Int: NoteMermaid.Outcome]) {
+        endMotionPreview()
+        motionPreview = nil
         let renderer = NoteRenderer(excerpts: excerpts, images: images, source: markdown, width: textWidth,
                                     diagrams: diagrams, compositedDiagrams: true)
         let text = renderer.render(document, placeholder: Self.placeholder)
@@ -683,6 +688,7 @@ final class NoteTile: NSView, TileContent {
     /// Editing, the caret where `point` is (nil: at the end).
     private func beginEditing(at point: NSPoint?) {
         guard session == nil, !display.isSelectable else { return }
+        endMotionPreview()
         session = NoteEditSession(object)
         enteredByKeyboard = false
         let text = markdown
@@ -858,14 +864,57 @@ final class NoteTile: NSView, TileContent {
 
     // MARK: TileContent
 
+    // TextKit redraws attachments during pinches and enlarged pans. Let Core
+    // Animation move a single image of the scrolled note until the board settles.
+    @discardableResult
+    func prepareMotionPreview() -> Bool {
+        guard live, !isEditing, let layer, displayScroll.superview != nil, !bounds.isEmpty,
+              motionPreview?.viewport != displayScroll.contentView.bounds else { return false }
+        let scale = min(1, 2048 / max(bounds.width, bounds.height))
+        let request = TileRenderRequest(size: bounds.size, scale: scale, full: false, appearance: effectiveAppearance)
+        guard let image = request.image(of: displayScroll)?.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return false }
+        let preview = CALayer()
+        preview.frame = bounds
+        preview.contents = image
+        preview.isHidden = true
+        preview.actions = ["hidden": NSNull()]
+        layer.addSublayer(preview)
+        motionPreview = (displayScroll.contentView.bounds, preview)
+        return true
+    }
+
+    func beginMotionPreview(pinching: Bool) {
+        guard live, !isEditing, let motionPreview,
+              motionPreview.viewport == displayScroll.contentView.bounds else { return }
+        if motionPreview.layer.isHidden {
+            motionPreview.layer.isHidden = false
+            displayScroll.isHidden = true
+        }
+        // Hidden views still lay out on scale changes. At a fixed zoom, keep
+        // the scroll views attached to avoid rebuilding the hierarchy per pan.
+        if pinching {
+            displayScroll.removeFromSuperview()
+            editorScroll.removeFromSuperview()
+        }
+    }
+
+    func endMotionPreview() {
+        guard let motionPreview, !motionPreview.layer.isHidden else { return }
+        motionPreview.layer.isHidden = true
+        attachScrollViews()
+        displayScroll.isHidden = false
+    }
+
     func setLive(_ live: Bool) {
         guard live != self.live else { return }
+        endMotionPreview()
         self.live = live
         if live {
             attachScrollViews()
             renderDisplay()
             resolve()
         } else {
+            motionPreview = nil
             suspendWork()
             guard !isEditing else { return }
             // Offscreen or carded, a note holds no text layout, and its scroll views leave the

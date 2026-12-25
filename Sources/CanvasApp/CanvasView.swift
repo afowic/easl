@@ -2750,6 +2750,11 @@ final class CanvasView: NSScrollView {
 
     @objc private func magnifyStarted() {
         magnifying = true
+        for tile in tiles.values where tile.isLive {
+            guard let note = tile.content as? NoteTile else { continue }
+            note.prepareMotionPreview()
+            note.beginMotionPreview(pinching: true)
+        }
     }
 
     @objc private func magnifyEnded() {
@@ -2793,6 +2798,12 @@ final class CanvasView: NSScrollView {
     /// Whether it left live/card flips for a later pass.
     private func scenePass() -> Bool {
         var deferred = false
+        let moving = CACurrentMediaTime() - viewportMovedAt < Self.movingInterval
+        // Layout of math notes and large WebKit surfaces can take several frames.
+        let enlarged = magnification > 1
+        func waitsForSettle(_ tile: TileFrameView) -> Bool {
+            moving && (tile.content is NoteTile || (enlarged && tile.content is HtmlTile))
+        }
         if geometryDirty {
             geometryDirty = false
             objectsMoved()
@@ -2806,10 +2817,24 @@ final class CanvasView: NSScrollView {
             for tile in tiles.values {
                 if closed, !(tile.content is NoteTile || tile.content is CodeTile || tile.content is TerminalTile || tile.content is QuestionTile || tile.content is ChangesTile) { continue }
                 let live = shouldBeLive(tile, scale: scale, holder: holder)
-                if live != tile.isLive { flips.append((tile, live)) }
+                if tile.isLive, let note = tile.content as? NoteTile {
+                    if moving, enlarged, tile.objectID != holder {
+                        note.beginMotionPreview(pinching: false)
+                        deferred = true
+                    } else {
+                        note.endMotionPreview()
+                    }
+                }
+                if live != tile.isLive {
+                    if tile.objectID != holder, waitsForSettle(tile) {
+                        deferred = true
+                    } else {
+                        flips.append((tile, live))
+                    }
+                }
                 tile.zoomedOut = tile.objectID != holder && RenderMath.isZoomedOut(magnification: scale, zoom: tile.zoom)
             }
-            if flips.count > Self.flipsPerMovingPass, CACurrentMediaTime() - viewportMovedAt < Self.movingInterval {
+            if flips.count > Self.flipsPerMovingPass, moving {
                 // Tiles coming into view first, those in the middle before those at the edges.
                 let visible = documentVisibleRect
                 let key = { (flip: (tile: TileFrameView, live: Bool)) -> (Int, CGFloat) in
@@ -2820,6 +2845,15 @@ final class CanvasView: NSScrollView {
                 deferred = true
             }
             for flip in flips { flip.tile.setLive(flip.live) }
+            // Capture at most one note per settled pass, never on the first pan frame.
+            if enlarged, !moving {
+                for tile in tiles.values where tile.isLive {
+                    if let note = tile.content as? NoteTile, note.prepareMotionPreview() {
+                        deferred = true
+                        break
+                    }
+                }
+            }
             // A web page's viewport follows its view's device-pixel size (`BrowserTile.webViewFrame`).
             if !closed, scale != settledMagnification {
                 settledMagnification = scale
@@ -2827,7 +2861,11 @@ final class CanvasView: NSScrollView {
             }
         }
         let nearViewport = documentVisibleRect.insetBy(dx: -Self.cardMargin, dy: -Self.cardMargin)
-        for tile in tiles.values { tile.updateProximity(to: nearViewport, admitColdCards: !magnifying) }
+        for tile in tiles.values {
+            let deferCard = !tile.isLive && waitsForSettle(tile) && tile.frame.intersects(nearViewport)
+            tile.updateProximity(to: nearViewport, admitColdCards: !magnifying && !deferCard)
+            if deferCard && !magnifying { deferred = true }
+        }
         layoutPills()
         updateSeen()
         updateContentInView()
