@@ -365,7 +365,7 @@ private final class TickStrip: NSView {
 final class TilePreview: NSVisualEffectView {
     private static let picture = NSSize(width: 240, height: 150)
     private static let padding: CGFloat = 8
-    static let width = picture.width + 2 * padding
+    private static let width = picture.width + 2 * padding
     private let image = NSImageView()
     private let title = NSTextField(labelWithString: "")
     private let detail = NSTextField(labelWithString: "")

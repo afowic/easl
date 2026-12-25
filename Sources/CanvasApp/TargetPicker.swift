@@ -2,8 +2,8 @@ import AppKit
 import CanvasCore
 
 /// The composer's "To" line: a chip for each terminal the prompt goes to, with a ✕ while there
-/// are several, and "+ Add", which lists every terminal. A click on a chip lists them too, to
-/// send to another one in its place. Hovering a chip or a listed terminal previews it.
+/// are several, and "+ Add", which lists every terminal (`TargetList`). A click on a chip lists them too, to
+/// send to another one in its place. Hovering a chip previews it.
 @MainActor
 final class TargetPicker: NSView {
     struct Item: Equatable {
@@ -22,8 +22,8 @@ final class TargetPicker: NSView {
     var onOnly: ((ObjectID) -> Void)?
     /// The terminal under the pointer and the preview's center in window coordinates.
     var onHover: ((_ terminal: ObjectID?, _ x: CGFloat) -> Void)?
-    /// The board's terminals, to add or remove; with `replacing`, to take that target's place.
-    var terminals: ((_ replacing: ObjectID?) -> NSMenu?)?
+    /// Lists the board's terminals, to add or remove; with `replacing`, to take that target's place.
+    var onList: ((_ replacing: ObjectID?) -> Void)?
 
     static var height: CGFloat { ChromeText.scaled(32) }
     private static let inset: CGFloat = 12
@@ -128,7 +128,7 @@ final class TargetPicker: NSView {
         if sender.item.typing {
             onOnly?(sender.item.id)
         } else {
-            open(terminals?(sender.item.id), from: sender)
+            onList?(sender.item.id)
         }
     }
 
@@ -138,35 +138,8 @@ final class TargetPicker: NSView {
     }
 
     @objc private func showAll() {
-        open(terminals?(nil), from: add)
+        onList?(nil)
     }
-
-    /// Opens `menu` above the line, so it never covers the prompt.
-    private func open(_ menu: NSMenu?, from button: NSButton) {
-        guard let menu else { return }
-        let size = menu.size
-        let previews = MenuPreviews { [weak self, weak button] id in
-            guard let self, let button else { return }
-            // Beside the menu, which would cover it.
-            let edge = button.convert(NSPoint(x: size.width, y: 0), to: nil).x
-            self.onHover?(id, edge + TilePreview.width / 2 + 8)
-        }
-        menu.delegate = previews
-        withExtendedLifetime(previews) {
-            _ = menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -size.height - 6), in: button)
-        }
-        onHover?(nil, 0)
-    }
-}
-
-/// Reports the terminal a menu highlights, which its items carry as their identifier.
-@MainActor
-private final class MenuPreviews: NSObject, NSMenuDelegate {
-    private let onHighlight: (ObjectID?) -> Void
-
-    init(_ onHighlight: @escaping (ObjectID?) -> Void) { self.onHighlight = onHighlight }
-
-    func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) { onHighlight(item?.identifier?.rawValue) }
 }
 
 /// One terminal of the `TargetPicker`.

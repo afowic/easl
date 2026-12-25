@@ -21,6 +21,9 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
     /// Steps through the board's tiles, above the composer.
     private let tiles = TileBar()
     private let tilePreview = TilePreview()
+    let targetList = TargetList()
+    /// The target whose place a terminal picked in the open `targetList` takes; nil to add or remove.
+    private var replacedTarget: ObjectID?
     private var tilesStale = false
     /// Where Zoom to Fit would put the view, for a canvas of `fitSize`.
     private var tilesFit: Layout.Jump?
@@ -250,16 +253,27 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
             guard let self else { return }
             self.drawing?.toolbar?.isHidden = self.canvas.chromeHidden
             self.tray.isHidden = self.canvas.chromeHidden
+            if self.canvas.chromeHidden { self.targetList.close() }
             self.refreshAsks()
             self.refreshTiles()
         }
         // Above the toolbar and tray, so the navigator is never covered.
-        for view in [tiles, nothingHere, navigator] {
+        for view in [tiles, nothingHere, targetList, navigator] {
             view.translatesAutoresizingMaskIntoConstraints = false
             container.addSubview(view)
         }
         let navigatorWidth = navigator.widthAnchor.constraint(equalToConstant: 560)
         navigatorWidth.priority = .defaultHigh
+        let listSize = [targetList.widthAnchor.constraint(equalToConstant: TargetList.size.width),
+                        targetList.heightAnchor.constraint(equalToConstant: TargetList.size.height)]
+        // Below the window's own size constraints: a small window shrinks the list, not the reverse.
+        for constraint in listSize { constraint.priority = NSLayoutConstraint.Priority(480) }
+        NSLayoutConstraint.activate(listSize + [
+            targetList.centerXAnchor.constraint(equalTo: tray.centerXAnchor),
+            targetList.bottomAnchor.constraint(equalTo: tray.topAnchor, constant: -8),
+            targetList.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -24),
+            targetList.topAnchor.constraint(greaterThanOrEqualTo: container.topAnchor, constant: 12),
+        ])
         NSLayoutConstraint.activate([
             nothingHere.centerXAnchor.constraint(equalTo: container.centerXAnchor),
             tiles.centerXAnchor.constraint(equalTo: container.centerXAnchor),
@@ -271,7 +285,7 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
             navigatorWidth,
             navigator.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -40),
         ])
-        container.addSubview(tilePreview, positioned: .below, relativeTo: navigator)
+        container.addSubview(tilePreview, positioned: .below, relativeTo: targetList)
         tiles.onGo = { [weak self] in self?.canvas.fly(to: $0, joining: $1) }
         tiles.onFit = { [weak self] in
             self?.refreshTiles()
@@ -318,7 +332,15 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         canvas.onContentInViewChange = { [weak self] inView in self?.nothingHere.isHidden = inView }
 
         tray.onReveal = { [weak self] mention in self?.canvas.revealMention(mention.target) }
-        tray.targets.terminals = { [weak self] in self?.targetMenu(replacing: $0) }
+        tray.targets.onList = { [weak self] in self?.listTargets(replacing: $0) }
+        targetList.line = tray.targets
+        targetList.tile = { [weak self] in self?.canvas.tiles[$0] }
+        let send = tray.onSend
+        tray.onSend = { [weak self] in
+            self?.targetList.close()
+            send?()
+        }
+        targetList.onPick = { [weak self] in self?.pickTarget($0) }
         tray.targets.onRemove = { [weak self] in self?.toggleTarget($0) }
         tray.targets.onOnly = { [weak self] in self?.onlyTarget($0) }
         tray.targets.onHover = { [weak self] id, x in self?.previewTile(id, x: x) }
@@ -468,6 +490,7 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         fitSize = canvas.contentView.frame.size
         tilesFit = canvas.tilesFit
         showTilesZoom()
+        updateTargetList()
     }
 
     private func showTilesZoom() {
@@ -495,7 +518,7 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
     }
 
     private func previewTile(_ id: ObjectID?, x: CGFloat) {
-        guard let id, let tile = canvas.tiles[id], let object = board.objects[id], let container = tilePreview.superview else { return tilePreview.hide() }
+        guard !targetList.isOpen, let id, let tile = canvas.tiles[id], let object = board.objects[id], let container = tilePreview.superview else { return tilePreview.hide() }
         let kind = object.type == .html ? "HTML" : object.type.rawValue.capitalized
         let state = switch canvas.needsYouItems.first(where: { $0.id == id })?.reason {
         case .blocked: "Needs you"
@@ -547,14 +570,12 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         let typing = trayKeyboard.flatMap { targets.isEmpty || targets.contains($0) ? nil : $0 }
         tray.showTargets((targets + (typing.map { [$0] } ?? [])).compactMap { board.objects[$0] }.map { terminal in
             let id = terminal.id, name = terminalName(id)
-            let label = PromptTarget.label(terminal, shownTitle: canvas.tiles[id]?.title)
             return TargetPicker.Item(
-                id: id,
-                // A shell titled with its directory goes by the folder's name.
-                name: label.hasPrefix("/") || label.hasPrefix("~/") ? (label as NSString).lastPathComponent : label,
+                id: id, name: shortName(terminal),
                 color: Self.agentColor(terminal), typing: id == typing,
                 help: "\(id == target?.id ? title ?? name : name)\n\(CanvasBasics.trayTarget)")
         }, of: board.objects.values.count { $0.type == .terminal })
+        updateTargetList()
         composer.refreshQuestion()
         refreshGetStarted(target: target)
     }
@@ -658,7 +679,7 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         chooseTarget(id)
     }
 
-    /// Picked from a chip's menu: `id` takes that target's place.
+    /// Picked from a chip's list: `id` takes that target's place.
     private func replaceTarget(_ old: ObjectID, with id: ObjectID) {
         let targets = ComposerState.unique(composer.targets.map { $0 == old ? id : $0 })
         guard let first = targets.first else { return }
@@ -666,18 +687,57 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         chooseTarget(first)
     }
 
-    /// The board's terminals, those running an agent first, each named as its header names it;
-    /// the composer's targets are checked. "+ Add" on the tray's "To" line opens it; Edit ▸ Send Mentions
-    /// To is the same list for the keyboard. With `old`, picking one puts it in that target's place.
-    private func targetMenu(replacing old: ObjectID?) -> NSMenu? {
-        let menu = NSMenu(title: "Send Mentions To")
-        fillTargetMenu(menu, replacing: old)
-        // Hidden until ⌥ is down, they count in the menu's size, which places it on the line.
-        for item in menu.items where item.isAlternate { menu.removeItem(item) }
-        return menu.numberOfItems > 0 ? menu : nil
+    /// "+ Add" or a chip on the "To" line: the board's terminals, above the composer. The same
+    /// click again closes them.
+    private func listTargets(replacing old: ObjectID?) {
+        if targetList.isOpen, replacedTarget == old { return targetList.close() }
+        replacedTarget = old
+        let rows = targetRows()
+        guard !rows.isEmpty else { return }
+        tilePreview.hide()
+        targetList.open(rows, highlighted: old ?? rows.first { !$0.picked }?.id)
     }
 
-    func fillTargetMenu(_ menu: NSMenu, replacing old: ObjectID? = nil) {
+    /// Adding keeps the list open for the next one; replacing is done after one.
+    private func pickTarget(_ id: ObjectID) {
+        guard let old = replacedTarget else { return toggleTarget(id) }
+        targetList.close()
+        replaceTarget(old, with: id)
+    }
+
+    private func updateTargetList() {
+        guard targetList.isOpen else { return }
+        if let old = replacedTarget, !composer.targets.contains(old) { return targetList.close() }
+        targetList.update(targetRows())
+    }
+
+    private func targetRows() -> [TargetList.Row] {
+        let targets = composer.targets
+        return PromptTarget.menuOrder(board.objects).map { terminal in
+            let id = terminal.id, lifecycle = terminal.props["lifecycle"]
+            let state = PromptTarget.runsAgent(terminal) ? lifecycle?["state"]?.string : nil
+            let blocked = state == LifecycleState.blocked.rawValue
+            // An idle agent's message is its last turn's.
+            let message = state == nil || state == LifecycleState.idle.rawValue ? nil : lifecycle?["message"]?.string.flatMap { $0.isEmpty ? nil : $0 }
+            return TargetList.Row(
+                id: id, name: shortName(terminal), color: Self.agentColor(terminal),
+                folder: terminal.props["cwd"]?.string.map { ($0 as NSString).abbreviatingWithTildeInPath } ?? "",
+                status: [blocked ? "Needs you" : state?.capitalized ?? "Shell", message].compactMap { $0 }.joined(separator: ": "),
+                blocked: blocked, picked: replacedTarget.map { $0 == id } ?? targets.contains(id))
+        }
+    }
+
+    /// A terminal's name on the "To" line and its list: a shell titled with its directory goes by
+    /// the folder's name.
+    private func shortName(_ terminal: CanvasObject) -> String {
+        let label = PromptTarget.label(terminal, shownTitle: canvas.tiles[terminal.id]?.title)
+        return label.hasPrefix("/") || label.hasPrefix("~/") ? (label as NSString).lastPathComponent : label
+    }
+
+    /// The board's terminals, those running an agent first, each named as its header names it;
+    /// the composer's targets are checked. Edit ▸ Send Mentions To, the `targetList`'s
+    /// counterpart in the menu bar.
+    func fillTargetMenu(_ menu: NSMenu) {
         menu.removeAllItems()
         menu.autoenablesItems = false
         var agents = true
@@ -688,11 +748,8 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
             agents = isAgent
             let name = terminalName(terminal.id)
             let id = terminal.id
-            let item = MenuAction.item(name) { [weak self] in
-                if let old { self?.replaceTarget(old, with: id) } else { self?.toggleTarget(id) }
-            }
-            item.state = (old.map { $0 == id } ?? targets.contains(id)) ? .on : .off
-            item.identifier = NSUserInterfaceItemIdentifier(id)
+            let item = MenuAction.item(name) { [weak self] in self?.toggleTarget(id) }
+            item.state = targets.contains(id) ? .on : .off
             if let color = Self.agentColor(terminal) {
                 item.image = NSImage(size: NSSize(width: 8, height: 8), flipped: false) { rect in
                     color.setFill()
@@ -704,7 +761,6 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
             let only = MenuAction.item("Only \(name)") { [weak self] in self?.onlyTarget(id) }
             only.keyEquivalentModifierMask = .option
             only.isAlternate = true
-            only.identifier = item.identifier
             only.image = item.image
             only.state = targets == [id] ? .on : .off
             menu.addItem(only)
@@ -1841,6 +1897,7 @@ final class CanvasWindow: NSWindow {
     /// ⌘-scroll anywhere on the canvas zooms it (`handleScroll`), and a middle-button drag pans it
     /// (`middleDragPans`). Every event monitor has seen the event by now.
     override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, (windowController as? CanvasWindowController)?.targetList.handleKey(event) == true { return }
         if handleSpacePan(event) { return }
         if event.type == .keyDown, let controller = windowController as? CanvasWindowController { controller.keyTyped(event) }
         if event.type == .scrollWheel, handleScroll(event, at: event.locationInWindow) { return }

@@ -649,7 +649,7 @@ final class NothingHerePill: NSVisualEffectView {
 /// itself, never a row's label, and tracks it without AppKit's table tracking, which selected
 /// nothing and sent no action for such a click (persona study B18: "Clicking a row in ⌘P Go to…
 /// did nothing; arrows + Return worked").
-private final class NavigatorTable: NSTableView {
+final class NavigatorTable: NSTableView {
     var onClick: ((Int) -> Void)?
     private var pressed: Int?
 
