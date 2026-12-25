@@ -35,13 +35,8 @@ final class TileBar: NSVisualEffectView {
 
     init() {
         super.init(frame: .zero)
-        material = .popover
-        blendingMode = .withinWindow
-        state = .active
-        wantsLayer = true
-        layer?.cornerRadius = 10
-        layer?.borderWidth = 1
-        layer?.borderColor = NSColor.separatorColor.cgColor
+        // The look of the composer it sits on, whose width it shares.
+        ComposerBar.styleBar(self)
 
         let previous = button("chevron.left", "Previous tile", #selector(goPrevious))
         let next = button("chevron.right", "Next tile", #selector(goNext))
@@ -62,10 +57,15 @@ final class TileBar: NSVisualEffectView {
         ticks.onClick = { [weak self] index in self?.go(index) }
         ticks.onStep = { [weak self] forward in self?.step(forward) }
 
-        let stack = NSStackView(views: [previous, ticks, next, count, fit, zoom])
+        ticks.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        let gap = NSView()
+        gap.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        gap.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+
+        let stack = NSStackView(views: [previous, ticks, next, gap, count, fit, zoom])
         stack.orientation = .horizontal
         stack.spacing = 6
-        stack.edgeInsets = NSEdgeInsets(top: 3, left: 6, bottom: 3, right: 10)
+        stack.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 0, right: 12)
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
         NSLayoutConstraint.activate([
@@ -73,10 +73,14 @@ final class TileBar: NSVisualEffectView {
             stack.trailingAnchor.constraint(equalTo: trailingAnchor),
             stack.topAnchor.constraint(equalTo: topAnchor),
             stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+            height,
         ])
     }
 
     required init?(coder: NSCoder) { fatalError("unused") }
+
+    private lazy var height = heightAnchor.constraint(equalToConstant: ComposerBar.unfocusedHeight)
+    private static var font: NSFont { ChromeText.font(.monospacedDigitSystemFont(ofSize: 12, weight: .medium)) }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
@@ -126,18 +130,19 @@ final class TileBar: NSVisualEffectView {
     }
 
     func chromeTextChanged() {
+        height.constant = ComposerBar.unfocusedHeight
         showCount()
         showZoom()
     }
 
     private func showCount() {
-        count.font = ChromeText.font(.monospacedDigitSystemFont(ofSize: 11, weight: .regular))
+        count.font = Self.font
         count.stringValue = current.map { "\($0 + 1)/\(items.count)" } ?? (items.count == 1 ? "1 tile" : "\(items.count) tiles")
     }
 
     private func showZoom() {
         zoom.attributedTitle = NSAttributedString(string: "\(percent)%", attributes: [
-            .font: ChromeText.font(.monospacedDigitSystemFont(ofSize: 11, weight: .regular)), .foregroundColor: NSColor.secondaryLabelColor,
+            .font: Self.font, .foregroundColor: NSColor.secondaryLabelColor,
         ])
     }
 

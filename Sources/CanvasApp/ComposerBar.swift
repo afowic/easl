@@ -43,13 +43,20 @@ final class ComposerBar: NSVisualEffectView, NSTextViewDelegate {
     /// What the target label says, to draw it again at a new chrome text size.
     private var targetShown: (title: String?, extra: [String], hasTerminal: Bool) = (nil, [], false)
 
+    /// The panel both bottom bars (this and `TileBar`) draw on: the drawing toolbar's.
+    static func styleBar(_ bar: NSVisualEffectView) {
+        bar.material = .popover
+        bar.blendingMode = .withinWindow
+        bar.state = .active
+        bar.wantsLayer = true
+        bar.layer?.cornerRadius = 10
+        bar.layer?.borderWidth = 1
+        bar.layer?.borderColor = NSColor.separatorColor.cgColor
+    }
+
     override init(frame: NSRect) {
         super.init(frame: frame)
-        material = .hudWindow
-        blendingMode = .withinWindow
-        state = .active
-        wantsLayer = true
-        layer?.cornerRadius = 10
+        Self.styleBar(self)
         text.isRichText = true
         text.importsGraphics = false
         text.allowsUndo = true

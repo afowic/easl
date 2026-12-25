@@ -264,7 +264,7 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
             nothingHere.centerXAnchor.constraint(equalTo: container.centerXAnchor),
             tiles.centerXAnchor.constraint(equalTo: container.centerXAnchor),
             tiles.bottomAnchor.constraint(equalTo: tray.topAnchor, constant: -8),
-            tiles.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -40),
+            tiles.widthAnchor.constraint(equalTo: tray.widthAnchor),
             nothingHere.bottomAnchor.constraint(equalTo: tiles.topAnchor, constant: -10),
             navigator.centerXAnchor.constraint(equalTo: container.centerXAnchor),
             navigator.topAnchor.constraint(equalTo: container.topAnchor, constant: 60),
