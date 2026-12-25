@@ -212,8 +212,7 @@ final class CanvasView: NSScrollView {
     /// settles it).
     var promptTarget: ObjectID? { didSet { onPromptTargetChange?() } }
     var onPromptTargetChange: (() -> Void)?
-    /// The prompt target, or the terminal holding the keyboard, retitled itself (an agent's OSC
-    /// title); the tray names them by that.
+    /// A terminal retitled itself (an agent's OSC title); the tray names them by that.
     var onPromptTargetTitle: (() -> Void)?
     var onSelectionChange: (() -> Void)?
     /// The viewport moved or zoomed (every step of a pan or pinch).
@@ -556,8 +555,7 @@ final class CanvasView: NSScrollView {
             }
             terminal.onTitle = { [weak self] title in
                 self?.tiles[id]?.setTitle(title)
-                // The tray names the target and, when typing goes elsewhere, the terminal typing goes to.
-                if self?.promptTarget == id || self?.focusedTerminal == id { self?.onPromptTargetTitle?() }
+                self?.onPromptTargetTitle?()
                 // The foreground program changed, maybe: it names the terminal's objects.
                 self?.syncAuthors(of: id)
             }

@@ -264,7 +264,7 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
             nothingHere.centerXAnchor.constraint(equalTo: container.centerXAnchor),
             tiles.centerXAnchor.constraint(equalTo: container.centerXAnchor),
             tiles.bottomAnchor.constraint(equalTo: tray.topAnchor, constant: -8),
-            tiles.widthAnchor.constraint(equalTo: tray.widthAnchor),
+            tiles.widthAnchor.constraint(lessThanOrEqualTo: tray.widthAnchor),
             nothingHere.bottomAnchor.constraint(equalTo: tiles.topAnchor, constant: -10),
             navigator.centerXAnchor.constraint(equalTo: container.centerXAnchor),
             navigator.topAnchor.constraint(equalTo: container.topAnchor, constant: 60),
@@ -316,7 +316,9 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         canvas.onContentInViewChange = { [weak self] inView in self?.nothingHere.isHidden = inView }
 
         tray.onReveal = { [weak self] mention in self?.canvas.revealMention(mention.target) }
-        tray.targetMenu = { [weak self] in self?.targetMenu() }
+        tray.targets.allTerminals = { [weak self] in self?.targetMenu() }
+        tray.targets.onPick = { [weak self] id, adding in adding ? self?.toggleTarget(id) : self?.onlyTarget(id) }
+        tray.targets.onHover = { [weak self] id, x in self?.previewTile(id, x: x) }
         NotificationCenter.default.addObserver(self, selector: #selector(chromeTextChanged), name: ChromeText.didChange, object: nil)
         tray.onFocusChange = { [weak self] in self?.refreshTray() }
         composer.promptTarget = { [weak self] in self?.canvas.promptTarget }
@@ -424,7 +426,7 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         case .objectUpdated(let object) where object.type == .terminal:
             // An agent starting or exiting in a terminal can move the target.
             settlePromptTarget()
-            if composer.targets.contains(object.id) { refreshTray() }
+            refreshTray()
             refreshTab()
         case .objectUpdated(let object) where object.type == .question:
             refreshAsks()
@@ -530,8 +532,18 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         if let affinity, affinity.target == target?.id { targetName?.name += " · works in \(affinity.checkout)" }
         trayKeyboard = canvas.focusedTerminal
         let title = KeyboardFocus.trayTarget(targetName, keyboard: trayKeyboard.flatMap { board.objects[$0] }.map(named))
-        let extra = composer.targets.dropFirst().map(terminalName)
-        tray.showTarget(title: title, extra: Array(extra), hasTerminal: board.objects.values.contains { $0.type == .terminal })
+        let targets = composer.targets
+        tray.showTargets(PromptTarget.menuOrder(board.objects).map { terminal in
+            let id = terminal.id, picked = targets.contains(id), name = terminalName(id)
+            let label = PromptTarget.label(terminal, shownTitle: canvas.tiles[id]?.title)
+            return TargetPicker.Item(
+                id: id,
+                // A shell titled with its directory goes by the folder's name.
+                name: label.hasPrefix("/") || label.hasPrefix("~/") ? (label as NSString).lastPathComponent : label,
+                color: PromptTarget.runsAgent(terminal) ? TileFrameView.badgeColor(terminal.props["lifecycle"]?["state"]?.string) : nil,
+                picked: picked, typing: id == trayKeyboard && !targets.isEmpty && !picked,
+                help: "\(id == target?.id ? title ?? name : name)\n\(CanvasBasics.trayTarget)")
+        })
         composer.refreshQuestion()
         refreshGetStarted(target: target)
     }
@@ -574,7 +586,7 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
 
     private var trayTitleWork: DispatchWorkItem?
 
-    /// The target's shown title changed. An agent retitles its terminal many times a second (a
+    /// A terminal's shown title changed. An agent retitles its terminal many times a second (a
     /// spinner), so the tray catches up at most once a second.
     private func scheduleTrayTitle() {
         guard trayTitleWork == nil else { return }
@@ -603,7 +615,7 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         settlePromptTarget()
     }
 
-    /// A click in the target menu checks or unchecks a terminal: the composer sends to every
+    /// A ⇧-click on a pill, or a click in the target menu, picks or drops a terminal: the composer sends to every
     /// checked one. The first is the tray's target (its integration drains the tray); unchecking
     /// it makes the next one the target; the last one stays checked.
     private func toggleTarget(_ id: ObjectID) {
@@ -622,14 +634,14 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         }
     }
 
-    /// ⌥-click in the target menu: that terminal alone.
+    /// A click on a pill, or ⌥-click in the target menu: that terminal alone.
     private func onlyTarget(_ id: ObjectID) {
         composer.setAlsoTo([])
         chooseTarget(id)
     }
 
     /// The board's terminals, those running an agent first, each named as its header names it;
-    /// the composer's targets are checked. The tray's "→ name ▾" opens it; Edit ▸ Send Mentions
+    /// the composer's targets are checked. The "+N" after the tray's pills opens it; Edit ▸ Send Mentions
     /// To is the same list for the keyboard (`fillTargetMenu`).
     private func targetMenu() -> NSMenu? {
         let menu = NSMenu(title: "Send Mentions To")

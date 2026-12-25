@@ -8,6 +8,7 @@ Each version's section is its GitHub release's notes.
 - Opening a video that a tile already plays reuses that tile even when its path is stored as a `file:` URL.
 - **Allow Diagonal Board Scrolling** in the View menu lets a trackpad pan the board diagonally instead of along one direction at a time. It is off by default and applies to all open boards. Scrolling inside tiles is unchanged.
 - A tile bar above the composer steps through the board's tiles. It has one tick per tile, colored when the tile needs you or its agent is working. Hover a tick to preview its tile, click it to fly there, or scroll over the bar to go through the tiles. Hyper-← and Hyper-→ (⌃⌥⇧⌘) do the same from the keyboard. After the last tile comes the first. The bar also has previous and next buttons, a button that switches between the whole board and one tile, and a zoom menu from 25% to 150%, which Hyper-↑ and Hyper-↓ step through. **Hide Board Chrome** hides it. The composer has the same outlined panel as the tile bar and the drawing toolbar.
+- The composer shows its terminals as pills instead of a menu. Click one to send there, ⇧-click to add or remove one, and hover to preview it. Terminals that don't fit are behind **+N**.
 
 ## 0.3.13
 

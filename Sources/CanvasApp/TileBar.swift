@@ -35,7 +35,7 @@ final class TileBar: NSVisualEffectView {
 
     init() {
         super.init(frame: .zero)
-        // The look of the composer it sits on, whose width it shares.
+        // The look of the composer it sits on; its width is its contents', up to the composer's.
         ComposerBar.styleBar(self)
 
         let previous = button("chevron.left", "Previous tile", #selector(goPrevious))
@@ -58,14 +58,13 @@ final class TileBar: NSVisualEffectView {
         ticks.onStep = { [weak self] forward in self?.step(forward) }
 
         ticks.setContentHuggingPriority(.defaultHigh, for: .horizontal)
-        let gap = NSView()
-        gap.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
-        gap.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        count.alignment = .right
+        zoom.alignment = .right
 
-        let stack = NSStackView(views: [previous, ticks, next, gap, count, fit, zoom])
+        let stack = NSStackView(views: [previous, ticks, next, count, fit, zoom])
         stack.orientation = .horizontal
         stack.spacing = 6
-        stack.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 0, right: 12)
+        stack.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 0, right: 10)
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
         NSLayoutConstraint.activate([
@@ -73,13 +72,17 @@ final class TileBar: NSVisualEffectView {
             stack.trailingAnchor.constraint(equalTo: trailingAnchor),
             stack.topAnchor.constraint(equalTo: topAnchor),
             stack.bottomAnchor.constraint(equalTo: bottomAnchor),
-            height,
+            height, countWidth, zoomWidth,
         ])
     }
 
     required init?(coder: NSCoder) { fatalError("unused") }
 
     private lazy var height = heightAnchor.constraint(equalToConstant: ComposerBar.unfocusedHeight)
+    /// Both labels keep the width of their longest text, so stepping and zooming don't resize the bar.
+    private lazy var countWidth = count.widthAnchor.constraint(equalToConstant: 0)
+    private lazy var zoomWidth = zoom.widthAnchor.constraint(equalToConstant: 0)
+    private static func width(_ text: String) -> CGFloat { ceil((text as NSString).size(withAttributes: [.font: font]).width) + 4 }
     private static var font: NSFont { ChromeText.font(.monospacedDigitSystemFont(ofSize: 12, weight: .medium)) }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -137,10 +140,13 @@ final class TileBar: NSVisualEffectView {
 
     private func showCount() {
         count.font = Self.font
-        count.stringValue = current.map { "\($0 + 1)/\(items.count)" } ?? (items.count == 1 ? "1 tile" : "\(items.count) tiles")
+        let total = items.count == 1 ? "1 tile" : "\(items.count) tiles"
+        count.stringValue = current.map { "\($0 + 1)/\(items.count)" } ?? total
+        countWidth.constant = max(Self.width(total), Self.width("\(items.count)/\(items.count)"))
     }
 
     private func showZoom() {
+        zoomWidth.constant = Self.width("100%")
         zoom.attributedTitle = NSAttributedString(string: "\(percent)%", attributes: [
             .font: Self.font, .foregroundColor: NSColor.secondaryLabelColor,
         ])
@@ -230,7 +236,6 @@ final class TileBar: NSVisualEffectView {
 /// they draw closer together.
 private final class TickStrip: NSView {
     private static let pitch: CGFloat = 10
-    private static let maxWidth: CGFloat = 420
 
     var onHover: ((Int?) -> Void)?
     var onClick: ((Int) -> Void)?
@@ -247,7 +252,7 @@ private final class TickStrip: NSView {
     required init?(coder: NSCoder) { fatalError("unused") }
 
     override var intrinsicContentSize: NSSize {
-        NSSize(width: min(Self.maxWidth, CGFloat(colors.count) * Self.pitch), height: 24)
+        NSSize(width: CGFloat(colors.count) * Self.pitch, height: 24)
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
