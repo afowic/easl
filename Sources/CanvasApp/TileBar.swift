@@ -12,7 +12,8 @@ final class TileBar: NSVisualEffectView {
         let color: NSColor?
     }
 
-    var onGo: ((ObjectID) -> Void)?
+    /// `joining`: a further step of one scroll across the tiles.
+    var onGo: ((_ tile: ObjectID, _ joining: Bool) -> Void)?
     var onFit: (() -> Void)?
     var onZoom: ((CGFloat) -> Void)?
     /// The tick under the pointer and its center in window coordinates; nil when none is.
@@ -20,8 +21,14 @@ final class TileBar: NSVisualEffectView {
 
     private var items: [Item] = []
     private var current: Int?
+    /// The last tile current: what focusing goes back to once nothing is selected.
+    private var last: ObjectID?
     private var percent = 0
-    private var maxPercent = 100
+    private var fitted = false
+    /// Precise scrolling not yet worth a step, and when the last step by scrolling was.
+    private var scrolled: CGFloat = 0
+    private var scrollStepped: TimeInterval = 0
+    private let fit = NSButton()
     private let ticks = TickStrip()
     private let count = NSTextField(labelWithString: "")
     private let zoom = NSButton()
@@ -38,7 +45,8 @@ final class TileBar: NSVisualEffectView {
 
         let previous = button("chevron.left", "Previous tile", #selector(goPrevious))
         let next = button("chevron.right", "Next tile", #selector(goNext))
-        let fit = button("arrow.up.left.and.arrow.down.right", "Zoom to Fit", #selector(fitBoard))
+        style(fit, #selector(toggleFit))
+        showFit()
         zoom.isBordered = false
         zoom.refusesFirstResponder = true
         zoom.toolTip = "Board zoom"
@@ -74,17 +82,25 @@ final class TileBar: NSVisualEffectView {
 
     private func button(_ symbol: String, _ title: String, _ action: Selector) -> NSButton {
         let button = NSButton()
-        button.isBordered = false
+        style(button, action)
+        show(symbol, title, on: button)
+        return button
+    }
+
+    private func show(_ symbol: String, _ title: String, on button: NSButton) {
         button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+        button.toolTip = title
+    }
+
+    private func style(_ button: NSButton, _ action: Selector) {
+        button.isBordered = false
         button.imagePosition = .imageOnly
         button.contentTintColor = .secondaryLabelColor
-        button.toolTip = title
         button.refusesFirstResponder = true
         button.target = self
         button.action = action
         button.widthAnchor.constraint(equalToConstant: 24).isActive = true
         button.heightAnchor.constraint(equalToConstant: 24).isActive = true
-        return button
     }
 
     func show(_ items: [Item], current id: ObjectID?) {
@@ -92,12 +108,17 @@ final class TileBar: NSVisualEffectView {
         guard items != self.items || current != self.current else { return }
         self.items = items
         self.current = current
+        if current != nil { last = id }
         ticks.show(items.map(\.color), current: current)
         showCount()
     }
 
-    func show(zoom value: CGFloat, max: CGFloat) {
-        maxPercent = Int((max * 100).rounded())
+    /// `fitted`: the view is where Zoom to Fit puts it, so the button focuses a tile instead.
+    func show(zoom value: CGFloat, fitted: Bool) {
+        if fitted != self.fitted {
+            self.fitted = fitted
+            showFit()
+        }
         let percent = Int((value * 100).rounded())
         guard percent != self.percent else { return }
         self.percent = percent
@@ -120,9 +141,17 @@ final class TileBar: NSVisualEffectView {
         ])
     }
 
-    private func go(_ index: Int) {
+    private func showFit() {
+        if fitted {
+            show("arrow.up.left.and.arrow.down.right", "Focus tile", on: fit)
+        } else {
+            show("arrow.down.right.and.arrow.up.left", "Show whole board", on: fit)
+        }
+    }
+
+    private func go(_ index: Int, joining: Bool = false) {
         guard items.indices.contains(index) else { return }
-        onGo?(items[index].id)
+        onGo?(items[index].id, joining)
     }
 
     /// With no tile current, › starts at the first and ‹ at the last. Stops at either end.
@@ -132,11 +161,43 @@ final class TileBar: NSVisualEffectView {
 
     @objc private func goPrevious() { step(false) }
     @objc private func goNext() { step(true) }
-    @objc private func fitBoard() { onFit?() }
+
+    @objc private func toggleFit() {
+        guard fitted else { onFit?(); return }
+        go(current ?? items.firstIndex { $0.id == last } ?? 0)
+    }
+
+    /// Scrolling down or right steps forward: a tile per wheel notch, or per `scrollStep` points
+    /// of a trackpad. Momentum is dropped, so the bar stops with the fingers.
+    override func scrollWheel(with event: NSEvent) {
+        guard event.momentumPhase.isEmpty, !items.isEmpty else { return }
+        if event.phase == .began { scrolled = 0 }
+        let dx = event.scrollingDeltaX, dy = event.scrollingDeltaY
+        let delta = -(abs(dx) > abs(dy) ? dx : dy)
+        guard delta != 0 else { return }
+        let steps: Int
+        if event.hasPreciseScrollingDeltas {
+            if delta * scrolled < 0 { scrolled = 0 }
+            scrolled += delta
+            steps = Int(scrolled / Self.scrollStep)
+            scrolled -= CGFloat(steps) * Self.scrollStep
+        } else {
+            steps = delta > 0 ? 1 : -1
+        }
+        guard steps != 0 else { return }
+        let target = max(0, min(items.count - 1, (current ?? (steps > 0 ? -1 : items.count)) + steps))
+        guard target != current else { return }
+        // The preview would cover the tile flown to.
+        onHover?(nil, 0)
+        go(target, joining: event.timestamp - scrollStepped < 1)
+        scrollStepped = event.timestamp
+    }
+
+    private static let scrollStep: CGFloat = 30
 
     @objc private func showZoomMenu() {
         let menu = NSMenu()
-        for level in [10, 25, 50, 75, 100, 200, 400] where level <= maxPercent {
+        for level in [25, 50, 75, 100, 125, 150] {
             let item = MenuAction.item("\(level)%") { [weak self] in self?.onZoom?(CGFloat(level) / 100) }
             item.state = level == percent ? .on : .off
             menu.addItem(item)

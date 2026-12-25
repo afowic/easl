@@ -2137,10 +2137,17 @@ final class CanvasView: NSScrollView {
 
     /// Zoom to Fit from the tile bar: flown to.
     func flyToFit() {
-        boardFit.map(fly)
+        if let jump = boardFit { fly(jump) }
     }
 
-    private var boardFit: Layout.Jump? {
+    /// Whether the view is at `jump`, within what AppKit rounds.
+    func isAt(_ jump: Layout.Jump) -> Bool {
+        let now = currentJump
+        return abs(now.zoom - jump.zoom) < 0.001 && abs(now.origin.x - jump.origin.x) * now.zoom < 1 && abs(now.origin.y - jump.origin.y) * now.zoom < 1
+    }
+
+    /// Where Zoom to Fit puts the view.
+    var boardFit: Layout.Jump? {
         let rects = selectableRects().map(\.rect) + groups.values.filter { !$0.isHidden }.map(\.frame)
         guard let target = Layout.fitTarget(rects, viewport: clearArea.size, padding: Self.fitPadding, minZoom: minMagnification) else { return nil }
         return Layout.fit(target, in: clearArea, padding: Self.fitPadding, zoom: minMagnification...Self.jumpMaxZoom)
@@ -2157,9 +2164,10 @@ final class CanvasView: NSScrollView {
 
     /// `go(to:)` from the tile bar: flown to, so where the tile sits on the board stays clear. The
     /// canvas keeps the keyboard (Return enters the tile), so stepping past a note doesn't open it.
-    func fly(to id: ObjectID) {
+    /// `joining` makes it part of the last flight's step of Back.
+    func fly(to id: ObjectID, joining: Bool = false) {
         guard let rect = landing(id, padding: Self.fitPadding) else { return }
-        fly(Layout.fit(rect, in: clearArea, padding: Self.fitPadding, zoom: minMagnification...Self.jumpMaxZoom, readable: Self.readableZoom))
+        fly(Layout.fit(rect, in: clearArea, padding: Self.fitPadding, zoom: minMagnification...Self.jumpMaxZoom, readable: Self.readableZoom), joining: joining)
         setSelection([id], cause: .boardGesture)
     }
 
@@ -2418,11 +2426,11 @@ final class CanvasView: NSScrollView {
     /// Moves the view to `jump` over a third of a second, zooming on the way; at once with Reduce
     /// Motion. A newer flight or pan replaces it, and any other move of the view (a scroll, a
     /// pinch, Back) ends it there. Navigate Back returns to where it left from, even mid-flight.
-    private func fly(_ jump: Layout.Jump) {
+    private func fly(_ jump: Layout.Jump, joining: Bool = false) {
         let size = contentView.frame.size
         let end = Viewport(rect: Frame(x: jump.origin.x - CanvasDocumentView.origin.x, y: jump.origin.y - CanvasDocumentView.origin.y,
                                        w: size.width / jump.zoom, h: size.height / jump.zoom), zoom: jump.zoom)
-        navigation.record(NavigationHistory.Entry(from: flightEnd ?? viewport, to: end, reaim: nil))
+        navigation.record(NavigationHistory.Entry(from: flightEnd ?? viewport, to: end, reaim: nil), joining: joining)
         panAnimation?.cancel()
         flightEnd = nil
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return apply(jump) }

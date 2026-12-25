@@ -22,6 +22,9 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
     private let tiles = TileBar()
     private let tilePreview = TilePreview()
     private var tilesStale = false
+    /// Where Zoom to Fit would put the view, for a canvas of `fitSize`.
+    private var boardFit: Layout.Jump?
+    private var fitSize = NSSize.zero
     /// The walk-through's progress while Get Started is open.
     private var guide: GetStarted.Progress?
     private let registry: BoardRegistry
@@ -269,13 +272,18 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
             navigator.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -40),
         ])
         container.addSubview(tilePreview, positioned: .below, relativeTo: navigator)
-        tiles.onGo = { [weak self] in self?.canvas.fly(to: $0) }
-        tiles.onFit = { [weak self] in self?.canvas.flyToFit() }
-        tiles.onZoom = { [weak self] in self?.canvas.zoom(to: $0) }
+        tiles.onGo = { [weak self] in self?.canvas.fly(to: $0, joining: $1) }
+        tiles.onFit = { [weak self] in
+            self?.refreshTiles()
+            self?.canvas.flyToFit()
+        }
+        tiles.onZoom = { [weak self] in self?.zoomBoard(to: $0) }
         tiles.onHover = { [weak self] id, x in self?.previewTile(id, x: x) }
         canvas.onViewportChange = { [weak self] in
             guard let self else { return }
-            self.tiles.show(zoom: self.canvas.magnification, max: self.canvas.maxMagnification)
+            // Where the board fits depends on the window's size.
+            if self.canvas.contentView.frame.size != self.fitSize { self.scheduleTiles() }
+            self.showTilesZoom()
         }
         let drawingSelection = canvas.onSelectionChange
         canvas.onSelectionChange = { [weak self] in
@@ -328,7 +336,6 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         refreshEmptyHint()
         refreshAsks()
         refreshTiles()
-        tiles.show(zoom: canvas.magnification, max: canvas.maxMagnification)
         if let remote { showRemote(remote, in: container) }
     }
 
@@ -448,6 +455,22 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         tiles.isHidden = canvas.chromeHidden || shown.isEmpty
         tiles.show(shown.map { TileBar.Item(id: $0.id, color: Self.tickColor($0, needs: needs[$0.id])) },
                    current: canvas.focusedTile ?? (canvas.selection.count == 1 ? canvas.selection.first : nil))
+        fitSize = canvas.contentView.frame.size
+        boardFit = canvas.boardFit
+        showTilesZoom()
+    }
+
+    private func showTilesZoom() {
+        tiles.show(zoom: canvas.magnification, fitted: boardFit.map(canvas.isAt) ?? false)
+    }
+
+    /// The tile bar's zoom menu. Its levels past 100% turn on View ▸ Allow Board Zoom Past 100%.
+    private func zoomBoard(to scale: CGFloat) {
+        if scale > canvas.maxMagnification {
+            (NSApp.delegate as? AppDelegate)?.toggleBoardZoomPast100(nil)
+            canvas.showNotice("Turned on View ▸ Allow Board Zoom Past 100%")
+        }
+        canvas.zoom(to: scale)
     }
 
     private static func tickColor(_ tile: CanvasObject, needs: NeedsYouItem.Reason?) -> NSColor? {

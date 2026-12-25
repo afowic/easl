@@ -46,9 +46,15 @@ public struct NavigationHistory: Sendable {
     public var canGoForward: Bool { !forward.isEmpty }
 
     /// Records a navigation. One that neither moved the view, re-aimed a tile nor stepped to
-    /// another object is no step.
-    public mutating func record(_ entry: Entry) {
+    /// another object is no step. `joining` extends the last step when it ended where this one
+    /// starts, so one scroll across the tile bar is one Back.
+    public mutating func record(_ entry: Entry, joining: Bool = false) {
         var entry = entry
+        if joining, let last = back.last, last.reaim == nil, last.to.matches(entry.from) {
+            back[back.count - 1].to = entry.to
+            forward.removeAll()
+            return
+        }
         if let reaim = entry.reaim, reaim.before == reaim.after { entry.reaim = nil }
         guard entry.reaim != nil || !entry.from.matches(entry.to) || entry.selectedBefore != entry.selectedAfter else { return }
         back.append(entry)
