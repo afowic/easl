@@ -154,7 +154,7 @@ final class TileBar: NSVisualEffectView {
         onGo?(items[index].id, joining)
     }
 
-    private func step(_ forward: Bool) {
+    func step(_ forward: Bool) {
         guard !items.isEmpty else { return }
         go(index(after: forward ? 1 : -1))
     }
@@ -202,9 +202,17 @@ final class TileBar: NSVisualEffectView {
 
     private static let scrollStep: CGFloat = 30
 
+    private static let zoomLevels = [25, 50, 75, 100, 125, 150]
+
+    /// To the nearest zoom level above or below the current zoom; stays put past the last one.
+    func stepZoom(_ up: Bool) {
+        guard let level = up ? Self.zoomLevels.first(where: { $0 > percent }) : Self.zoomLevels.last(where: { $0 < percent }) else { return }
+        onZoom?(CGFloat(level) / 100)
+    }
+
     @objc private func showZoomMenu() {
         let menu = NSMenu()
-        for level in [25, 50, 75, 100, 125, 150] {
+        for level in Self.zoomLevels {
             let item = MenuAction.item("\(level)%") { [weak self] in self?.onZoom?(CGFloat(level) / 100) }
             item.state = level == percent ? .on : .off
             menu.addItem(item)

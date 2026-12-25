@@ -1167,6 +1167,13 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
 
     /// View ▸ Back (⌘[): the view and re-aimed tile before the last navigation. A page with the
     /// keyboard goes back itself, as in Safari.
+    /// The tile bar's < and >.
+    @objc func previousTile(_ sender: Any?) { tiles.step(false) }
+    @objc func nextTile(_ sender: Any?) { tiles.step(true) }
+    /// The next level up or down in the tile bar's zoom menu.
+    @objc func zoomInToPreset(_ sender: Any?) { tiles.stepZoom(true) }
+    @objc func zoomOutToPreset(_ sender: Any?) { tiles.stepZoom(false) }
+
     @objc func navigateBack(_ sender: Any?) {
         if let page = focusedPage {
             page.credit.user()
@@ -1516,8 +1523,8 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
     }
 
     private static let navigationActions: Set<String> = [
-        "showNavigator", "zoomToFit", "zoomToActual", "zoomIn", "zoomOut",
-        "navigateBack", "navigateForward", "leaveTile",
+        "showNavigator", "zoomToFit", "zoomToActual", "zoomIn", "zoomOut", "zoomInToPreset", "zoomOutToPreset",
+        "navigateBack", "navigateForward", "previousTile", "nextTile", "leaveTile",
     ]
 
     /// ⌥⌘-arrow, by key code (the characters an arrow reports vary with modifiers). Ghostty's

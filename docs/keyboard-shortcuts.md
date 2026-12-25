@@ -58,9 +58,13 @@ All existing shortcuts are unchanged. **New** marks a default added with Keyboar
 | View | Leave Tile | ⌘Esc |
 | View | Back | ⌘[ |
 | View | Forward | ⌘] |
+| View | Previous Tile | ⌃⌥⇧⌘← **New** |
+| View | Next Tile | ⌃⌥⇧⌘→ **New** |
 | View | Actual Size | ⌘0 |
 | View | Zoom In | ⌘= |
 | View | Zoom Out | ⌘- |
+| View | Zoom In to Preset | ⌃⌥⇧⌘↑ **New** |
+| View | Zoom Out to Preset | ⌃⌥⇧⌘↓ **New** |
 | View | Zoom to Fit | ⌘9 |
 | View | Increase Chrome Text Size | ⌥⌘= |
 | View | Decrease Chrome Text Size | ⌥⌘- |
