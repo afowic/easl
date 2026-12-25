@@ -25,7 +25,7 @@ public enum CanvasBasics {
         }
     }
 
-    public static let trayTarget = "Your prompt and mentions go to these terminals: an agent you last typed in, else the only agent on the board. Click a terminal to send there, ⇧-click to add or remove one (or Edit › Send Mentions To). A keyboard icon marks the terminal you're typing in when prompts go elsewhere."
+    public static let trayTarget = "Your prompt and mentions go to these terminals: an agent you last typed in, else the only agent on the board. Click one to send to another instead; + Add lists them all (as does Edit › Send Mentions To). A keyboard icon marks the terminal you're typing in when prompts go elsewhere."
     public static let followTile = "Follows the file and line this agent last read or edited. Pin keeps the current view as a tile of its own."
     public static let followHistory = "Where the agent has been, newest first; a pencil marks an edit. Click one to show it."
     public static let marker = "An agent (or a program) asks you to look here. Click to go; it clears once you've seen it."

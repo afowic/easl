@@ -331,6 +331,7 @@ private final class TickStrip: NSView {
 final class TilePreview: NSVisualEffectView {
     private static let picture = NSSize(width: 240, height: 150)
     private static let padding: CGFloat = 8
+    static let width = picture.width + 2 * padding
     private let image = NSImageView()
     private let title = NSTextField(labelWithString: "")
     private let detail = NSTextField(labelWithString: "")
@@ -364,7 +365,7 @@ final class TilePreview: NSVisualEffectView {
         detail.stringValue = text
         detail.font = ChromeText.font(.systemFont(ofSize: 11))
         let line = ChromeText.scaled(16), pad = Self.padding, size = Self.picture
-        let width = size.width + 2 * pad
+        let width = Self.width
         frame = NSRect(x: max(pad, min(x - width / 2, superview.bounds.width - width - pad)).rounded(), y: bottom,
                        width: width, height: size.height + 2 * line + 3 * pad)
         detail.frame = NSRect(x: pad, y: pad, width: size.width, height: line)

@@ -2,7 +2,7 @@ import AppKit
 import CanvasCore
 
 /// The composer (docs/design.md, Composer): the bar at the bottom of the board window where the
-/// user writes a prompt for the terminals picked at its right (`TargetPicker`). Each staged mention is an inline
+/// user writes a prompt for the terminals its "To" line names (`TargetPicker`). Each staged mention is an inline
 /// token (`TokenAttachment`) showing the `[n]` it is sent as and what it points at; a click on a
 /// token shows that (`onReveal`). One line without the keyboard; with it, the prompt grows to
 /// half the window's height. A blocked target's question shows above the text. The bar edits
@@ -15,7 +15,7 @@ final class ComposerBar: NSVisualEffectView, NSTextViewDelegate {
     private let question = NSTextField(labelWithString: "")
     private let deliveryStatus = NSTextField(labelWithString: "")
     private let dismissDelivery = NSButton(title: "Dismiss", target: nil, action: nil)
-    /// The board's terminals, those the prompt goes to filled.
+    /// The "To" line, above everything else in the bar.
     let targets = TargetPicker()
     /// The draft as last shown or synced, to tell what an edit changed.
     private(set) var shown = ComposerDraft()
@@ -37,8 +37,6 @@ final class ComposerBar: NSVisualEffectView, NSTextViewDelegate {
     static var font: NSFont { ChromeText.font(.systemFont(ofSize: 13)) }
     static var unfocusedHeight: CGFloat { ChromeText.scaled(34) }
     private static let insets = (left: CGFloat(12), right: CGFloat(12), vertical: CGFloat(8))
-    /// The pills sit as far from the bar's end as from its top and bottom.
-    private static let targetInset: CGFloat = 6
     private static var questionHeight: CGFloat { ChromeText.scaled(18) }
     private static var labelFont: NSFont { ChromeText.font(.systemFont(ofSize: 12, weight: .medium)) }
 
@@ -106,7 +104,7 @@ final class ComposerBar: NSVisualEffectView, NSTextViewDelegate {
         dismissDelivery.isHidden = true
         for view in [question, deliveryStatus, dismissDelivery, placeholder, scroll, targets] as [NSView] { addSubview(view) }
         setContentCompressionResistancePriority(NSLayoutConstraint.Priority(490), for: .horizontal)
-        showTargets([])
+        showTargets([], of: 0)
         NotificationCenter.default.addObserver(self, selector: #selector(refresh), name: AppShortcuts.didChange, object: nil)
     }
 
@@ -224,13 +222,13 @@ final class ComposerBar: NSVisualEffectView, NSTextViewDelegate {
         refresh()
     }
 
-    func showTargets(_ items: [TargetPicker.Item]) {
-        targets.show(items)
+    func showTargets(_ items: [TargetPicker.Item], of terminals: Int) {
+        targets.show(items, of: terminals)
         refresh()
     }
 
     /// View › Chrome Text Size changed: the text, its tokens, the question, the placeholder and
-    /// the pills redraw at the new size, and the bar takes its new height. The text keeps
+    /// the "To" line redraw at the new size, and the bar takes its new height. The text keeps
     /// its undo history (only its font changes).
     func chromeTextChanged() {
         placeholder.font = Self.font
@@ -286,20 +284,21 @@ final class ComposerBar: NSVisualEffectView, NSTextViewDelegate {
     }
 
     override var intrinsicContentSize: NSSize {
-        let questionRow = (question.isHidden ? 0 : Self.questionHeight) + (deliveryStatus.isHidden ? 0 : Self.questionHeight)
-        guard hasKeyboard else { return NSSize(width: NSView.noIntrinsicMetric, height: Self.unfocusedHeight + questionRow) }
-        let desired = max(Self.unfocusedHeight, max(textHeight, lineHeight * 2) + Self.insets.vertical * 2) + questionRow
-        let cap = max(Self.unfocusedHeight + questionRow, (window?.contentView?.bounds.height ?? 0) / 2)
+        let rows = TargetPicker.height + (question.isHidden ? 0 : Self.questionHeight) + (deliveryStatus.isHidden ? 0 : Self.questionHeight)
+        guard hasKeyboard else { return NSSize(width: NSView.noIntrinsicMetric, height: Self.unfocusedHeight + rows) }
+        let desired = max(Self.unfocusedHeight, max(textHeight, lineHeight * 2) + Self.insets.vertical * 2) + rows
+        let cap = max(Self.unfocusedHeight + rows, (window?.contentView?.bounds.height ?? 0) / 2)
         return NSSize(width: NSView.noIntrinsicMetric, height: min(desired, cap))
     }
 
     override func layout() {
         super.layout()
         let insets = Self.insets
-        var top: CGFloat = 0
+        targets.frame = NSRect(x: 0, y: 0, width: bounds.width, height: TargetPicker.height)
+        var top = targets.frame.maxY
         if !question.isHidden {
-            question.frame = NSRect(x: insets.left, y: 6, width: bounds.width - insets.left - insets.right, height: Self.questionHeight - 2)
-            top = Self.questionHeight
+            question.frame = NSRect(x: insets.left, y: top + 6, width: bounds.width - insets.left - insets.right, height: Self.questionHeight - 2)
+            top += Self.questionHeight
         }
         if !deliveryStatus.isHidden {
             let dismissWidth = dismissDelivery.isHidden ? 0 : dismissDelivery.intrinsicContentSize.width
@@ -307,11 +306,8 @@ final class ComposerBar: NSVisualEffectView, NSTextViewDelegate {
             deliveryStatus.frame = NSRect(x: insets.left, y: top + 6, width: max(0, bounds.width - insets.left - insets.right - (dismissWidth > 0 ? dismissWidth + 8 : 0)), height: Self.questionHeight - 2)
             top += Self.questionHeight
         }
-        let targetSize = targets.arrange(within: bounds.width * 0.55)
         let rowHeight = bounds.height - top
-        let firstLine = hasKeyboard ? insets.vertical + lineHeight / 2 : rowHeight / 2
-        targets.frame = NSRect(origin: NSPoint(x: bounds.maxX - Self.targetInset - targetSize.width, y: top + (firstLine - targetSize.height / 2).rounded()), size: targetSize)
-        let textWidth = max(0, targets.frame.minX - 12 - insets.left)
+        let textWidth = max(0, bounds.width - insets.left - insets.right)
         let widthChanged = text.frame.width != textWidth
         text.maxSize = NSSize(width: textWidth, height: .greatestFiniteMagnitude)
         text.setFrameSize(NSSize(width: textWidth, height: text.frame.height))

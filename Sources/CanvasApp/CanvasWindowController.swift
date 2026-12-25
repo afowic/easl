@@ -316,8 +316,9 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         canvas.onContentInViewChange = { [weak self] inView in self?.nothingHere.isHidden = inView }
 
         tray.onReveal = { [weak self] mention in self?.canvas.revealMention(mention.target) }
-        tray.targets.allTerminals = { [weak self] in self?.targetMenu() }
-        tray.targets.onPick = { [weak self] id, adding in adding ? self?.toggleTarget(id) : self?.onlyTarget(id) }
+        tray.targets.terminals = { [weak self] in self?.targetMenu(replacing: $0) }
+        tray.targets.onRemove = { [weak self] in self?.toggleTarget($0) }
+        tray.targets.onOnly = { [weak self] in self?.onlyTarget($0) }
         tray.targets.onHover = { [weak self] id, x in self?.previewTile(id, x: x) }
         NotificationCenter.default.addObserver(self, selector: #selector(chromeTextChanged), name: ChromeText.didChange, object: nil)
         tray.onFocusChange = { [weak self] in self?.refreshTray() }
@@ -475,9 +476,12 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         canvas.zoom(to: scale)
     }
 
+    /// A color per kind of stop ⌘J makes (`NeedsYouItem.Reason`), and one for a working agent. An
+    /// agent waiting for the user is red however it asks; other tiles have none.
     private static func tickColor(_ tile: CanvasObject, needs: NeedsYouItem.Reason?) -> NSColor? {
         switch needs {
-        case .blocked, .question, .marked: .systemOrange
+        case .blocked, .question: .systemRed
+        case .marked: .systemYellow
         case .done: .systemGreen
         case nil: tile.props["lifecycle"]?["state"]?.string == LifecycleState.working.rawValue ? .systemBlue : nil
         }
@@ -533,19 +537,26 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         trayKeyboard = canvas.focusedTerminal
         let title = KeyboardFocus.trayTarget(targetName, keyboard: trayKeyboard.flatMap { board.objects[$0] }.map(named))
         let targets = composer.targets
-        tray.showTargets(PromptTarget.menuOrder(board.objects).map { terminal in
-            let id = terminal.id, picked = targets.contains(id), name = terminalName(id)
+        let typing = trayKeyboard.flatMap { targets.isEmpty || targets.contains($0) ? nil : $0 }
+        tray.showTargets((targets + (typing.map { [$0] } ?? [])).compactMap { board.objects[$0] }.map { terminal in
+            let id = terminal.id, name = terminalName(id)
             let label = PromptTarget.label(terminal, shownTitle: canvas.tiles[id]?.title)
             return TargetPicker.Item(
                 id: id,
                 // A shell titled with its directory goes by the folder's name.
                 name: label.hasPrefix("/") || label.hasPrefix("~/") ? (label as NSString).lastPathComponent : label,
-                color: PromptTarget.runsAgent(terminal) ? TileFrameView.badgeColor(terminal.props["lifecycle"]?["state"]?.string) : nil,
-                picked: picked, typing: id == trayKeyboard && !targets.isEmpty && !picked,
+                color: Self.agentColor(terminal), typing: id == typing,
                 help: "\(id == target?.id ? title ?? name : name)\n\(CanvasBasics.trayTarget)")
-        })
+        }, of: board.objects.values.count { $0.type == .terminal })
         composer.refreshQuestion()
         refreshGetStarted(target: target)
+    }
+
+    /// An agent terminal's lifecycle color, red when blocked as its tick is; nil for a plain shell.
+    private static func agentColor(_ terminal: CanvasObject) -> NSColor? {
+        guard PromptTarget.runsAgent(terminal) else { return nil }
+        let state = terminal.props["lifecycle"]?["state"]?.string
+        return state == LifecycleState.blocked.rawValue ? .systemRed : TileFrameView.badgeColor(state)
     }
 
     /// The terminal with the keyboard when the tray last named it (`KeyboardFocus.trayTarget`).
@@ -615,7 +626,7 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         settlePromptTarget()
     }
 
-    /// A ⇧-click on a pill, or a click in the target menu, picks or drops a terminal: the composer sends to every
+    /// A click in the target menu, or on a chip's ✕, adds or drops a terminal: the composer sends to every
     /// checked one. The first is the tray's target (its integration drains the tray); unchecking
     /// it makes the next one the target; the last one stays checked.
     private func toggleTarget(_ id: ObjectID) {
@@ -634,22 +645,32 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         }
     }
 
-    /// A click on a pill, or ⌥-click in the target menu: that terminal alone.
+    /// ⌥-click in the target menu, or a click on the terminal being typed in: that terminal alone.
     private func onlyTarget(_ id: ObjectID) {
         composer.setAlsoTo([])
         chooseTarget(id)
     }
 
+    /// Picked from a chip's menu: `id` takes that target's place.
+    private func replaceTarget(_ old: ObjectID, with id: ObjectID) {
+        let targets = ComposerState.unique(composer.targets.map { $0 == old ? id : $0 })
+        guard let first = targets.first else { return }
+        composer.setAlsoTo(Array(targets.dropFirst()))
+        chooseTarget(first)
+    }
+
     /// The board's terminals, those running an agent first, each named as its header names it;
-    /// the composer's targets are checked. The "+N" after the tray's pills opens it; Edit ▸ Send Mentions
-    /// To is the same list for the keyboard (`fillTargetMenu`).
-    private func targetMenu() -> NSMenu? {
+    /// the composer's targets are checked. "+ Add" on the tray's "To" line opens it; Edit ▸ Send Mentions
+    /// To is the same list for the keyboard. With `old`, picking one puts it in that target's place.
+    private func targetMenu(replacing old: ObjectID?) -> NSMenu? {
         let menu = NSMenu(title: "Send Mentions To")
-        fillTargetMenu(menu)
+        fillTargetMenu(menu, replacing: old)
+        // Hidden until ⌥ is down, they count in the menu's size, which places it on the line.
+        for item in menu.items where item.isAlternate { menu.removeItem(item) }
         return menu.numberOfItems > 0 ? menu : nil
     }
 
-    func fillTargetMenu(_ menu: NSMenu) {
+    func fillTargetMenu(_ menu: NSMenu, replacing old: ObjectID? = nil) {
         menu.removeAllItems()
         menu.autoenablesItems = false
         var agents = true
@@ -660,12 +681,24 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
             agents = isAgent
             let name = terminalName(terminal.id)
             let id = terminal.id
-            let item = MenuAction.item(name) { [weak self] in self?.toggleTarget(id) }
-            item.state = targets.contains(id) ? .on : .off
+            let item = MenuAction.item(name) { [weak self] in
+                if let old { self?.replaceTarget(old, with: id) } else { self?.toggleTarget(id) }
+            }
+            item.state = (old.map { $0 == id } ?? targets.contains(id)) ? .on : .off
+            item.identifier = NSUserInterfaceItemIdentifier(id)
+            if let color = Self.agentColor(terminal) {
+                item.image = NSImage(size: NSSize(width: 8, height: 8), flipped: false) { rect in
+                    color.setFill()
+                    NSBezierPath(ovalIn: rect).fill()
+                    return true
+                }
+            }
             menu.addItem(item)
             let only = MenuAction.item("Only \(name)") { [weak self] in self?.onlyTarget(id) }
             only.keyEquivalentModifierMask = .option
             only.isAlternate = true
+            only.identifier = item.identifier
+            only.image = item.image
             only.state = targets == [id] ? .on : .off
             menu.addItem(only)
         }
