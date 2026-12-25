@@ -18,6 +18,10 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
     private var getStarted: GetStartedPanel?
     /// The open-asks count beside the drawing toolbar (`AsksChip`).
     private let asks = AsksChip()
+    /// Steps through the board's tiles, above the composer.
+    private let tiles = TileBar()
+    private let tilePreview = TilePreview()
+    private var tilesStale = false
     /// The walk-through's progress while Get Started is open.
     private var guide: GetStarted.Progress?
     private let registry: BoardRegistry
@@ -224,7 +228,7 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
             // pass here; attention pills ask on every pan step, sometimes from inside layout.
             if tray?.frame.isEmpty ?? false { container.layoutSubtreeIfNeeded() }
             let top = drawing?.toolbar.map { $0.isHidden ? 0 : container.bounds.maxY - $0.frame.minY } ?? 0
-            let bottom = tray.map { $0.isHidden ? 0 : $0.frame.maxY } ?? 0
+            let bottom = tray.map { tray in tray.isHidden ? 0 : self.map { $0.tiles.isHidden ? tray.frame.maxY : $0.tiles.frame.maxY } ?? tray.frame.maxY } ?? 0
             // Get Started's fixed width at its fixed leading offset, laid out or not.
             let left = self?.getStarted?.isOpen == true ? GetStartedPanel.leading + GetStartedPanel.width : 0
             return NSEdgeInsets(top: top, left: left, bottom: bottom, right: 0)
@@ -244,9 +248,10 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
             self.drawing?.toolbar?.isHidden = self.canvas.chromeHidden
             self.tray.isHidden = self.canvas.chromeHidden
             self.refreshAsks()
+            self.refreshTiles()
         }
         // Above the toolbar and tray, so the navigator is never covered.
-        for view in [nothingHere, navigator] {
+        for view in [tiles, nothingHere, navigator] {
             view.translatesAutoresizingMaskIntoConstraints = false
             container.addSubview(view)
         }
@@ -254,12 +259,29 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         navigatorWidth.priority = .defaultHigh
         NSLayoutConstraint.activate([
             nothingHere.centerXAnchor.constraint(equalTo: container.centerXAnchor),
-            nothingHere.bottomAnchor.constraint(equalTo: tray.topAnchor, constant: -10),
+            tiles.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            tiles.bottomAnchor.constraint(equalTo: tray.topAnchor, constant: -8),
+            tiles.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -40),
+            nothingHere.bottomAnchor.constraint(equalTo: tiles.topAnchor, constant: -10),
             navigator.centerXAnchor.constraint(equalTo: container.centerXAnchor),
             navigator.topAnchor.constraint(equalTo: container.topAnchor, constant: 60),
             navigatorWidth,
             navigator.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -40),
         ])
+        container.addSubview(tilePreview, positioned: .below, relativeTo: navigator)
+        tiles.onGo = { [weak self] in self?.canvas.fly(to: $0) }
+        tiles.onFit = { [weak self] in self?.canvas.flyToFit() }
+        tiles.onZoom = { [weak self] in self?.canvas.zoom(to: $0) }
+        tiles.onHover = { [weak self] id, x in self?.previewTile(id, x: x) }
+        canvas.onViewportChange = { [weak self] in
+            guard let self else { return }
+            self.tiles.show(zoom: self.canvas.magnification, max: self.canvas.maxMagnification)
+        }
+        let drawingSelection = canvas.onSelectionChange
+        canvas.onSelectionChange = { [weak self] in
+            drawingSelection?()
+            self?.scheduleTiles()
+        }
         navigator.onGo = { [weak self] target in
             switch target {
             case .allContent: self?.canvas.zoomToFit()
@@ -305,6 +327,8 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         refreshTab()
         refreshEmptyHint()
         refreshAsks()
+        refreshTiles()
+        tiles.show(zoom: canvas.magnification, max: canvas.maxMagnification)
         if let remote { showRemote(remote, in: container) }
     }
 
@@ -370,12 +394,14 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         tray.chromeTextChanged()
         refreshTray()
         refreshAsks()
+        tiles.chromeTextChanged()
     }
 
     func apply(_ event: BoardEvent) {
         guard !canvas.discarded else { return }
         canvas.apply(event)
         drawing?.apply(event)
+        scheduleTiles()
         switch event {
         case .trayChanged(let tray):
             retargetByWorktree(tray)
@@ -405,6 +431,45 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
     /// The open-asks count: questions waiting on the user (hidden with the board's chrome).
     private func refreshAsks() {
         asks.show(canvas.chromeHidden ? [] : board.waitingQuestions())
+    }
+
+    /// Events come in bursts (a drag, a layout, a working agent), as do selection and keyboard
+    /// changes: the tile bar catches up once.
+    private func scheduleTiles() {
+        guard !tilesStale else { return }
+        tilesStale = true
+        DispatchQueue.main.async { [weak self] in self?.refreshTiles() }
+    }
+
+    private func refreshTiles() {
+        tilesStale = false
+        let shown = TileOrder.rows(board.objects.values.filter { TileFactory.hasTile($0.type) && !$0.isHidden })
+        let needs = Dictionary(canvas.needsYouItems.map { ($0.id, $0.reason) }, uniquingKeysWith: min)
+        tiles.isHidden = canvas.chromeHidden || shown.isEmpty
+        tiles.show(shown.map { TileBar.Item(id: $0.id, color: Self.tickColor($0, needs: needs[$0.id])) },
+                   current: canvas.focusedTile ?? (canvas.selection.count == 1 ? canvas.selection.first : nil))
+    }
+
+    private static func tickColor(_ tile: CanvasObject, needs: NeedsYouItem.Reason?) -> NSColor? {
+        switch needs {
+        case .blocked, .question, .marked: .systemOrange
+        case .done: .systemGreen
+        case nil: tile.props["lifecycle"]?["state"]?.string == LifecycleState.working.rawValue ? .systemBlue : nil
+        }
+    }
+
+    private func previewTile(_ id: ObjectID?, x: CGFloat) {
+        guard let id, let tile = canvas.tiles[id], let object = board.objects[id], let container = tilePreview.superview else { return tilePreview.hide() }
+        let kind = object.type == .html ? "HTML" : object.type.rawValue.capitalized
+        let state = switch canvas.needsYouItems.first(where: { $0.id == id })?.reason {
+        case .blocked: "Needs you"
+        case .question: "Open ask"
+        case .marked: "Marked"
+        case .done: "Done"
+        case nil: object.type == .terminal ? object.props["lifecycle"]?["state"]?.string?.capitalized : nil
+        }
+        tilePreview.show(tile, detail: state.map { "\(kind) · \($0)" } ?? (tile.title == kind ? "" : kind),
+                         x: container.convert(NSPoint(x: x, y: 0), from: nil).x, bottom: tiles.frame.maxY + 8)
     }
 
     /// The composer's terminals (`ComposerController.send`): `agent.prompt` from the user, set by
@@ -626,6 +691,7 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         }
         if canvas.focusedTerminal != trayKeyboard { refreshTray() }
         if let tile = canvas.focusedTile { canvas.keyboardUsed(tile) }
+        scheduleTiles()
     }
 
     /// A key typed (not a ⌘ shortcut) on its way to the tile holding the keyboard: typing there

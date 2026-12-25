@@ -216,6 +216,8 @@ final class CanvasView: NSScrollView {
     /// title); the tray names them by that.
     var onPromptTargetTitle: (() -> Void)?
     var onSelectionChange: (() -> Void)?
+    /// The viewport moved or zoomed (every step of a pan or pinch).
+    var onViewportChange: (() -> Void)?
     /// Tab (true: ⇧Tab) with the canvas holding the keyboard: an open panel (Get Started) takes
     /// it at its first (last) button; false when none is open.
     var onTab: ((Bool) -> Bool)?
@@ -2126,12 +2128,22 @@ final class CanvasView: NSScrollView {
     /// Everything, or when that can't be read at minimum zoom, the largest cluster of objects
     /// (`Layout.fitTarget`): a few strays far away don't shrink the board to nothing.
     func zoomToFit() {
-        let rects = selectableRects().map(\.rect) + groups.values.filter { !$0.isHidden }.map(\.frame)
-        guard let target = Layout.fitTarget(rects, viewport: clearArea.size, padding: Self.fitPadding, minZoom: minMagnification) else { return }
+        guard let jump = boardFit else { return }
         navigating {
-            fit(target)
+            apply(jump)
             return nil
         }
+    }
+
+    /// Zoom to Fit from the tile bar: flown to.
+    func flyToFit() {
+        boardFit.map(fly)
+    }
+
+    private var boardFit: Layout.Jump? {
+        let rects = selectableRects().map(\.rect) + groups.values.filter { !$0.isHidden }.map(\.frame)
+        guard let target = Layout.fitTarget(rects, viewport: clearArea.size, padding: Self.fitPadding, minZoom: minMagnification) else { return nil }
+        return Layout.fit(target, in: clearArea, padding: Self.fitPadding, zoom: minMagnification...Self.jumpMaxZoom)
     }
 
     func go(to id: ObjectID) {
@@ -2141,6 +2153,14 @@ final class CanvasView: NSScrollView {
             return nil
         }
         setSelection([id], cause: .user)
+    }
+
+    /// `go(to:)` from the tile bar: flown to, so where the tile sits on the board stays clear. The
+    /// canvas keeps the keyboard (Return enters the tile), so stepping past a note doesn't open it.
+    func fly(to id: ObjectID) {
+        guard let rect = landing(id, padding: Self.fitPadding) else { return }
+        fly(Layout.fit(rect, in: clearArea, padding: Self.fitPadding, zoom: minMagnification...Self.jumpMaxZoom, readable: Self.readableZoom))
+        setSelection([id], cause: .boardGesture)
     }
 
     /// What landing on `id` (Go to, ⌘J, an ⌥⌘-arrow step, Return) shows: an agent's terminal
@@ -2392,6 +2412,40 @@ final class CanvasView: NSScrollView {
         }
     }
 
+    /// Where the flight under way lands, nil when none is.
+    private var flightEnd: Viewport?
+
+    /// Moves the view to `jump` over a third of a second, zooming on the way; at once with Reduce
+    /// Motion. A newer flight or pan replaces it, and any other move of the view (a scroll, a
+    /// pinch, Back) ends it there. Navigate Back returns to where it left from, even mid-flight.
+    private func fly(_ jump: Layout.Jump) {
+        let size = contentView.frame.size
+        let end = Viewport(rect: Frame(x: jump.origin.x - CanvasDocumentView.origin.x, y: jump.origin.y - CanvasDocumentView.origin.y,
+                                       w: size.width / jump.zoom, h: size.height / jump.zoom), zoom: jump.zoom)
+        navigation.record(NavigationHistory.Entry(from: flightEnd ?? viewport, to: end, reaim: nil))
+        panAnimation?.cancel()
+        flightEnd = nil
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return apply(jump) }
+        guard jump != currentJump else { return }
+        flightEnd = end
+        let start = currentJump, steps = 21
+        panAnimation = Task { @MainActor [weak self] in
+            var last = start
+            for step in 1...steps {
+                try? await Task.sleep(for: .milliseconds(16))
+                guard !Task.isCancelled, let self else { return }
+                guard self.currentJump == last else { break }
+                let t = CGFloat(step) / CGFloat(steps), eased = t * t * (3 - 2 * t)
+                // The visible rect moves in a straight line: its size is 1/zoom.
+                self.apply(step == steps ? jump : Layout.Jump(
+                    zoom: 1 / (1 / start.zoom + (1 / jump.zoom - 1 / start.zoom) * eased),
+                    origin: CGPoint(x: start.origin.x + (jump.origin.x - start.origin.x) * eased, y: start.origin.y + (jump.origin.y - start.origin.y) * eased)))
+                last = self.currentJump
+            }
+            self?.flightEnd = nil
+        }
+    }
+
     /// Code a page's or note's link opened: one step of Navigate Back. A tile that already
     /// showed the lines is gone to (`goToShown`); a new or re-aimed one is shown with the least pan.
     private func showOpenedCode(_ id: ObjectID, existing: Bool) {
@@ -2629,6 +2683,7 @@ final class CanvasView: NSScrollView {
         scheduleViewportSave()
         scheduleActivitySettle()
         scheduleLiveness()
+        onViewportChange?()
     }
 
     // MARK: Viewport state (view.get, board.history)

@@ -1,0 +1,302 @@
+import AppKit
+import CanvasCore
+
+/// The bar above the composer that steps through the board's tiles like slides: ‹ and ›, one tick
+/// per tile in `TileOrder`, the position, Zoom to Fit and the zoom level. Hovering a tick previews
+/// its tile, a click flies there. A tick's color is what its tile's title dot or marker says.
+@MainActor
+final class TileBar: NSVisualEffectView {
+    struct Item: Equatable {
+        let id: ObjectID
+        /// Nil for a tile with nothing to say.
+        let color: NSColor?
+    }
+
+    var onGo: ((ObjectID) -> Void)?
+    var onFit: (() -> Void)?
+    var onZoom: ((CGFloat) -> Void)?
+    /// The tick under the pointer and its center in window coordinates; nil when none is.
+    var onHover: ((_ tile: ObjectID?, _ x: CGFloat) -> Void)?
+
+    private var items: [Item] = []
+    private var current: Int?
+    private var percent = 0
+    private var maxPercent = 100
+    private let ticks = TickStrip()
+    private let count = NSTextField(labelWithString: "")
+    private let zoom = NSButton()
+
+    init() {
+        super.init(frame: .zero)
+        material = .popover
+        blendingMode = .withinWindow
+        state = .active
+        wantsLayer = true
+        layer?.cornerRadius = 10
+        layer?.borderWidth = 1
+        layer?.borderColor = NSColor.separatorColor.cgColor
+
+        let previous = button("chevron.left", "Previous tile", #selector(goPrevious))
+        let next = button("chevron.right", "Next tile", #selector(goNext))
+        let fit = button("arrow.up.left.and.arrow.down.right", "Zoom to Fit", #selector(fitBoard))
+        zoom.isBordered = false
+        zoom.refusesFirstResponder = true
+        zoom.toolTip = "Board zoom"
+        zoom.target = self
+        zoom.action = #selector(showZoomMenu)
+        count.textColor = .secondaryLabelColor
+        ticks.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        ticks.onHover = { [weak self] index in
+            guard let self else { return }
+            guard let index else { return self.onHover?(nil, 0) ?? () }
+            self.onHover?(self.items[index].id, self.ticks.convert(NSPoint(x: self.ticks.center(index), y: 0), to: nil).x)
+        }
+        ticks.onClick = { [weak self] index in self?.go(index) }
+        ticks.onStep = { [weak self] forward in self?.step(forward) }
+
+        let stack = NSStackView(views: [previous, ticks, next, count, fit, zoom])
+        stack.orientation = .horizontal
+        stack.spacing = 6
+        stack.edgeInsets = NSEdgeInsets(top: 3, left: 6, bottom: 3, right: 10)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
+            stack.topAnchor.constraint(equalTo: topAnchor),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("unused") }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    private func button(_ symbol: String, _ title: String, _ action: Selector) -> NSButton {
+        let button = NSButton()
+        button.isBordered = false
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+        button.imagePosition = .imageOnly
+        button.contentTintColor = .secondaryLabelColor
+        button.toolTip = title
+        button.refusesFirstResponder = true
+        button.target = self
+        button.action = action
+        button.widthAnchor.constraint(equalToConstant: 24).isActive = true
+        button.heightAnchor.constraint(equalToConstant: 24).isActive = true
+        return button
+    }
+
+    func show(_ items: [Item], current id: ObjectID?) {
+        let current = id.flatMap { id in items.firstIndex { $0.id == id } }
+        guard items != self.items || current != self.current else { return }
+        self.items = items
+        self.current = current
+        ticks.show(items.map(\.color), current: current)
+        showCount()
+    }
+
+    func show(zoom value: CGFloat, max: CGFloat) {
+        maxPercent = Int((max * 100).rounded())
+        let percent = Int((value * 100).rounded())
+        guard percent != self.percent else { return }
+        self.percent = percent
+        showZoom()
+    }
+
+    func chromeTextChanged() {
+        showCount()
+        showZoom()
+    }
+
+    private func showCount() {
+        count.font = ChromeText.font(.monospacedDigitSystemFont(ofSize: 11, weight: .regular))
+        count.stringValue = current.map { "\($0 + 1)/\(items.count)" } ?? (items.count == 1 ? "1 tile" : "\(items.count) tiles")
+    }
+
+    private func showZoom() {
+        zoom.attributedTitle = NSAttributedString(string: "\(percent)%", attributes: [
+            .font: ChromeText.font(.monospacedDigitSystemFont(ofSize: 11, weight: .regular)), .foregroundColor: NSColor.secondaryLabelColor,
+        ])
+    }
+
+    private func go(_ index: Int) {
+        guard items.indices.contains(index) else { return }
+        onGo?(items[index].id)
+    }
+
+    /// With no tile current, › starts at the first and ‹ at the last. Stops at either end.
+    private func step(_ forward: Bool) {
+        go(current.map { $0 + (forward ? 1 : -1) } ?? (forward ? 0 : items.count - 1))
+    }
+
+    @objc private func goPrevious() { step(false) }
+    @objc private func goNext() { step(true) }
+    @objc private func fitBoard() { onFit?() }
+
+    @objc private func showZoomMenu() {
+        let menu = NSMenu()
+        for level in [10, 25, 50, 75, 100, 200, 400] where level <= maxPercent {
+            let item = MenuAction.item("\(level)%") { [weak self] in self?.onZoom?(CGFloat(level) / 100) }
+            item.state = level == percent ? .on : .off
+            menu.addItem(item)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: zoom.isFlipped ? 0 : zoom.bounds.maxY), in: zoom)
+    }
+}
+
+/// The ticks. One view draws them all, so a board of hundreds costs one layer; past `maxWidth`
+/// they draw closer together.
+private final class TickStrip: NSView {
+    private static let pitch: CGFloat = 10
+    private static let maxWidth: CGFloat = 420
+
+    var onHover: ((Int?) -> Void)?
+    var onClick: ((Int) -> Void)?
+    var onStep: ((Bool) -> Void)?
+    private var colors: [NSColor?] = []
+    private var current: Int?
+    private var hovered: Int?
+
+    init() {
+        super.init(frame: .zero)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+    }
+
+    required init?(coder: NSCoder) { fatalError("unused") }
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: min(Self.maxWidth, CGFloat(colors.count) * Self.pitch), height: 24)
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    func show(_ colors: [NSColor?], current: Int?) {
+        let resized = colors.count != self.colors.count
+        self.colors = colors
+        self.current = current
+        if resized {
+            invalidateIntrinsicContentSize()
+            // The tick under a still pointer is another tile's now.
+            hover(nil)
+        }
+        needsDisplay = true
+    }
+
+    private var step: CGFloat { bounds.width / CGFloat(max(1, colors.count)) }
+
+    func center(_ index: Int) -> CGFloat { (CGFloat(index) + 0.5) * step }
+
+    private func index(_ event: NSEvent) -> Int? {
+        let point = convert(event.locationInWindow, from: nil)
+        guard bounds.contains(point), !colors.isEmpty else { return nil }
+        return min(colors.count - 1, Int(point.x / step))
+    }
+
+    private func hover(_ index: Int?) {
+        guard index != hovered else { return }
+        hovered = index
+        needsDisplay = true
+        onHover?(index)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let width = min(3, max(1, step * 0.4))
+        for (index, color) in colors.enumerated() {
+            let raised = index == current || index == hovered
+            let height: CGFloat = raised ? 18 : 10
+            (raised ? NSColor.labelColor : color ?? .secondaryLabelColor).setFill()
+            let tick = NSRect(x: center(index) - width / 2, y: (bounds.height - height) / 2, width: width, height: height)
+            NSBezierPath(roundedRect: tick, xRadius: width / 2, yRadius: width / 2).fill()
+            // The raised tick keeps its status as a dot below it.
+            if raised, let color {
+                color.setFill()
+                NSBezierPath(ovalIn: NSRect(x: center(index) - 1.5, y: 0, width: 3, height: 3)).fill()
+            }
+        }
+    }
+
+    override func mouseEntered(with event: NSEvent) { hover(index(event)) }
+    override func mouseMoved(with event: NSEvent) { hover(index(event)) }
+    override func mouseExited(with event: NSEvent) { hover(nil) }
+    override func mouseDown(with event: NSEvent) {
+        guard let index = index(event) else { return }
+        // The preview would cover the tile flown to; it is back on the next tick hovered.
+        onHover?(nil)
+        onClick?(index)
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        hover(nil)
+    }
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .incrementor }
+    override func accessibilityLabel() -> String? { "Tiles" }
+    override func accessibilityValue() -> Any? { current.map { "\($0 + 1) of \(colors.count)" } ?? "\(colors.count) tiles" }
+    override func accessibilityPerformIncrement() -> Bool { onStep?(true); return true }
+    override func accessibilityPerformDecrement() -> Bool { onStep?(false); return true }
+}
+
+/// What a hovered tick shows above the bar: the tile's picture, its title, and why it needs the
+/// user. It takes no clicks.
+@MainActor
+final class TilePreview: NSVisualEffectView {
+    private static let picture = NSSize(width: 240, height: 150)
+    private static let padding: CGFloat = 8
+    private let image = NSImageView()
+    private let title = NSTextField(labelWithString: "")
+    private let detail = NSTextField(labelWithString: "")
+    private var loading: Task<Void, Never>?
+
+    init() {
+        super.init(frame: .zero)
+        material = .popover
+        blendingMode = .withinWindow
+        state = .active
+        wantsLayer = true
+        layer?.cornerRadius = 10
+        layer?.borderWidth = 1
+        layer?.borderColor = NSColor.separatorColor.cgColor
+        image.imageScaling = .scaleProportionallyUpOrDown
+        for label in [title, detail] { label.lineBreakMode = .byTruncatingTail }
+        detail.textColor = .secondaryLabelColor
+        for view in [image, title, detail] { addSubview(view) }
+        isHidden = true
+    }
+
+    required init?(coder: NSCoder) { fatalError("unused") }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    /// Shows `tile` centered on `x`, `bottom` points up, both in the superview's coordinates.
+    func show(_ tile: TileFrameView, detail text: String, x: CGFloat, bottom: CGFloat) {
+        guard let superview else { return }
+        title.stringValue = tile.title
+        title.font = ChromeText.font(.systemFont(ofSize: 12, weight: .medium))
+        detail.stringValue = text
+        detail.font = ChromeText.font(.systemFont(ofSize: 11))
+        let line = ChromeText.scaled(16), pad = Self.padding, size = Self.picture
+        let width = size.width + 2 * pad
+        frame = NSRect(x: max(pad, min(x - width / 2, superview.bounds.width - width - pad)).rounded(), y: bottom,
+                       width: width, height: size.height + 2 * line + 3 * pad)
+        detail.frame = NSRect(x: pad, y: pad, width: size.width, height: line)
+        title.frame = NSRect(x: pad, y: pad + line, width: size.width, height: line)
+        image.frame = NSRect(origin: NSPoint(x: pad, y: 2 * pad + 2 * line), size: size)
+        image.image = nil
+        isHidden = false
+        loading?.cancel()
+        loading = Task { [weak self, weak tile] in
+            // Sweeping across the ticks pictures only the one the pointer rests on.
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled, let picture = await tile?.thumbnail(), !Task.isCancelled else { return }
+            self?.image.image = picture
+        }
+    }
+
+    func hide() {
+        loading?.cancel()
+        isHidden = true
+    }
+}

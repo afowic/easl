@@ -695,6 +695,12 @@ final class TileFrameView: NSView {
         }
     }
 
+    /// A picture of the tile for the tile bar's preview: its card, or the live content now.
+    func thumbnail() async -> NSImage? {
+        if let image = card.image { return image }
+        return isLive && !hostBoardClosed ? await content.cardSnapshot() : nil
+    }
+
     /// A card shows the content as it was when the tile went offscreen or zoomed out, and code
     /// and changes tiles watch nothing meanwhile: `view.snapshot` redraws their cards from the
     /// model first (`cardSnapshot` reloads a model that isn't current), so it shows what the
