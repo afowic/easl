@@ -23,7 +23,7 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
     private let tilePreview = TilePreview()
     private var tilesStale = false
     /// Where Zoom to Fit would put the view, for a canvas of `fitSize`.
-    private var boardFit: Layout.Jump?
+    private var tilesFit: Layout.Jump?
     private var fitSize = NSSize.zero
     /// The walk-through's progress while Get Started is open.
     private var guide: GetStarted.Progress?
@@ -275,8 +275,10 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         tiles.onGo = { [weak self] in self?.canvas.fly(to: $0, joining: $1) }
         tiles.onFit = { [weak self] in
             self?.refreshTiles()
-            self?.canvas.flyToFit()
+            self?.canvas.flyToTilesFit()
         }
+        tiles.onLeaveGroup = { [weak self] in self?.canvas.exitGroup() }
+        canvas.onGroupChange = { [weak self] in self?.scheduleTiles() }
         tiles.onZoom = { [weak self] in self?.zoomBoard(to: $0) }
         tiles.onHover = { [weak self] id, x in self?.previewTile(id, x: x) }
         canvas.onViewportChange = { [weak self] in
@@ -453,18 +455,23 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
 
     private func refreshTiles() {
         tilesStale = false
-        let shown = TileOrder.rows(board.objects.values.filter { TileFactory.hasTile($0.type) && !$0.isHidden })
+        let group = canvas.enteredGroup
+        let members = group.map { StepOrder.members(of: $0, in: board.objects) }
+        let shown = TileOrder.rows(board.objects.values.filter {
+            TileFactory.hasTile($0.type) && !$0.isHidden && members?.contains($0.id) != false
+        })
         let needs = Dictionary(canvas.needsYouItems.map { ($0.id, $0.reason) }, uniquingKeysWith: min)
-        tiles.isHidden = canvas.chromeHidden || shown.isEmpty
+        tiles.isHidden = canvas.chromeHidden || (shown.isEmpty && group == nil)
+        tiles.show(group: group.map { board.objects[$0]?.props["title"]?.string.flatMap { $0.isEmpty ? nil : $0 } ?? "Group" })
         tiles.show(shown.map { TileBar.Item(id: $0.id, color: Self.tickColor($0, needs: needs[$0.id])) },
                    current: canvas.focusedTile ?? (canvas.selection.count == 1 ? canvas.selection.first : nil))
         fitSize = canvas.contentView.frame.size
-        boardFit = canvas.boardFit
+        tilesFit = canvas.tilesFit
         showTilesZoom()
     }
 
     private func showTilesZoom() {
-        tiles.show(zoom: canvas.magnification, fitted: boardFit.map(canvas.isAt) ?? false)
+        tiles.show(zoom: canvas.magnification, fitted: tilesFit.map(canvas.isAt) ?? false)
     }
 
     /// The tile bar's zoom menu. Its levels past 100% turn on View ▸ Allow Board Zoom Past 100%.

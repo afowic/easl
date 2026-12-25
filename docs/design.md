@@ -74,7 +74,7 @@ With `--own-terminals` (its Linux unit, `easld@.service`, sets it) easld starts 
 | Hold Hyper | Outline what would be mentioned under the cursor (a group's whole region over its title or empty interior) |
 | ⇧⌘M | Edit ▸ Mention: stage what the keyboard is on (a changes tile's hunk or lines, a code selection or range, a note's block, a page's selection, a terminal's selection or last command; else the selected tiles, or the selected group as a group mention; see Selection tray) |
 | ⌘I | Edit ▸ Write Prompt: the composer takes the keyboard from anywhere, a terminal or page included (the board window takes ⌘I first; as Cursor's composer key: ⌘K is Ghostty's clear screen, ⌘L a browser tile's address field, ⌘P Go to); Return is a newline, ⌘↩ sends, Esc gives the keyboard back, ↑/↓ in an empty composer walk the board's sent prompts (see Composer) |
-| ⌘G / double-click group | Named group; double-click enters it (zoom + dim the rest) |
+| ⌘G / double-click group | Named group; double-click its title to enter it (zoom, dim the rest, and keep the tile bar and Hyper-←/→ to its tiles and those of groups inside it). Esc or the group's name on the tile bar leaves it |
 | ⌘P | Go to… navigator (see Navigation) |
 | ⌘= (⌘+) / ⌘- / ⌘0 / ⌘9 | Zoom in and out (10, 15, 25, 33, 50, 67, 75, 90, 100%). With **View ▸ Allow Board Zoom Past 100%** on (off by default), also 110, 125, 150, 175, 200, 300, 400%. ⌘0 goes to actual size (100%, centered on any selection). ⌘9 fits the board. |
 | ⌃⌘= / ⌃⌘- / ⌃⌘0 | Zoom the content of the selected tiles (else the tile holding the keyboard) in / out / back to 100%, in place (see Size and zoom) |

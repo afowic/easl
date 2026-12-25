@@ -85,7 +85,7 @@ public enum StepOrder {
     }
 
     /// A group's members, and those of the groups among them.
-    private static func members(of group: ObjectID, in objects: [ObjectID: CanvasObject]) -> Set<ObjectID> {
+    public static func members(of group: ObjectID, in objects: [ObjectID: CanvasObject]) -> Set<ObjectID> {
         var found = Set<ObjectID>(), queue = [group]
         while let id = queue.popLast() {
             guard let object = objects[id], object.type == .group, let spec = GroupSpec(object.props) else { continue }

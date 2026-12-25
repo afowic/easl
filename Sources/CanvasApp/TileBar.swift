@@ -3,7 +3,8 @@ import CanvasCore
 
 /// The bar above the composer that steps through the board's tiles like slides: ‹ and ›, one tick
 /// per tile in `TileOrder`, the position, Zoom to Fit and the zoom level. Hovering a tick previews
-/// its tile, a click flies there. A tick's color is what its tile's title dot or marker says.
+/// its tile, a click flies there. In an entered group it lists only that group's tiles, after the
+/// group's name, which leaves the group. A tick's color is what its tile's title dot or marker says.
 @MainActor
 final class TileBar: NSVisualEffectView {
     struct Item: Equatable {
@@ -15,6 +16,7 @@ final class TileBar: NSVisualEffectView {
     /// `joining`: a further step of one scroll across the tiles.
     var onGo: ((_ tile: ObjectID, _ joining: Bool) -> Void)?
     var onFit: (() -> Void)?
+    var onLeaveGroup: (() -> Void)?
     var onZoom: ((CGFloat) -> Void)?
     /// The tick under the pointer and its center in window coordinates; nil when none is.
     var onHover: ((_ tile: ObjectID?, _ x: CGFloat) -> Void)?
@@ -28,6 +30,9 @@ final class TileBar: NSVisualEffectView {
     /// Precise scrolling not yet worth a step, and when the last step by scrolling was.
     private var scrolled: CGFloat = 0
     private var scrollStepped: TimeInterval = 0
+    /// The entered group's name; nil on the whole board.
+    private var group: String?
+    private let leave = NSButton()
     private let fit = NSButton()
     private let ticks = TickStrip()
     private let count = NSTextField(labelWithString: "")
@@ -47,6 +52,18 @@ final class TileBar: NSVisualEffectView {
         zoom.toolTip = "Board zoom"
         zoom.target = self
         zoom.action = #selector(showZoomMenu)
+        leave.isBordered = false
+        leave.refusesFirstResponder = true
+        leave.isHidden = true
+        leave.toolTip = "Leave group (Esc)"
+        leave.target = self
+        leave.action = #selector(leaveGroup)
+        leave.imagePosition = .imageTrailing
+        leave.contentTintColor = .secondaryLabelColor
+        leave.lineBreakMode = .byTruncatingTail
+        leave.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 9, weight: .semibold))
+        leave.widthAnchor.constraint(lessThanOrEqualToConstant: 180).isActive = true
         count.textColor = .secondaryLabelColor
         ticks.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         ticks.onHover = { [weak self] index in
@@ -61,10 +78,11 @@ final class TileBar: NSVisualEffectView {
         count.alignment = .right
         zoom.alignment = .right
 
-        let stack = NSStackView(views: [previous, ticks, next, count, fit, zoom])
+        let stack = NSStackView(views: [leave, previous, ticks, next, count, fit, zoom])
         stack.orientation = .horizontal
         stack.spacing = 6
-        stack.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 0, right: 10)
+        stack.setCustomSpacing(4, after: leave)
+        stack.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 10)
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
         NSLayoutConstraint.activate([
@@ -120,7 +138,21 @@ final class TileBar: NSVisualEffectView {
         showCount()
     }
 
-    /// `fitted`: the view is where Zoom to Fit puts it, so the button focuses a tile instead.
+    func show(group name: String?) {
+        guard name != group else { return }
+        group = name
+        leave.isHidden = name == nil
+        showGroup()
+        showFit()
+    }
+
+    private func showGroup() {
+        guard let group else { return }
+        leave.attributedTitle = NSAttributedString(string: group, attributes: [.font: Self.font, .foregroundColor: NSColor.labelColor])
+        leave.setAccessibilityLabel("Leave group \(group)")
+    }
+
+    /// `fitted`: the view shows the whole board, or the whole entered group, so the button focuses a tile instead.
     func show(zoom value: CGFloat, fitted: Bool) {
         if fitted != self.fitted {
             self.fitted = fitted
@@ -134,6 +166,7 @@ final class TileBar: NSVisualEffectView {
 
     func chromeTextChanged() {
         height.constant = ComposerBar.unfocusedHeight
+        showGroup()
         showCount()
         showZoom()
     }
@@ -156,7 +189,7 @@ final class TileBar: NSVisualEffectView {
         if fitted {
             show("arrow.up.left.and.arrow.down.right", "Focus tile", on: fit)
         } else {
-            show("arrow.down.right.and.arrow.up.left", "Show whole board", on: fit)
+            show("arrow.down.right.and.arrow.up.left", group == nil ? "Show whole board" : "Show whole group", on: fit)
         }
     }
 
@@ -177,6 +210,7 @@ final class TileBar: NSVisualEffectView {
         return index < 0 ? index + items.count : index
     }
 
+    @objc private func leaveGroup() { onLeaveGroup?() }
     @objc private func goPrevious() { step(false) }
     @objc private func goNext() { step(true) }
 

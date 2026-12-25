@@ -169,7 +169,8 @@ final class CanvasView: NSScrollView {
     private(set) var selection: Set<ObjectID> = []
     private(set) var selectionSerial: UInt64 = 0
     /// The group being worked in: zoomed to, everything else dimmed.
-    private(set) var enteredGroup: ObjectID?
+    private(set) var enteredGroup: ObjectID? { didSet { if enteredGroup != oldValue { onGroupChange?() } } }
+    var onGroupChange: (() -> Void)?
     /// Read by drawing-layer extensions (e.g. hiding handles while rendering an object image).
     private(set) var shapeLayer: NSView?
 
@@ -2133,9 +2134,14 @@ final class CanvasView: NSScrollView {
         }
     }
 
-    /// Zoom to Fit from the tile bar: flown to.
-    func flyToFit() {
-        if let jump = boardFit { fly(jump) }
+    /// The tile bar's whole view: the entered group's, else Zoom to Fit's.
+    var tilesFit: Layout.Jump? {
+        guard let group = enteredGroup.flatMap({ groups[$0] }), !group.isHidden else { return boardFit }
+        return Layout.fit(group.region, in: clearArea, padding: Self.fitPadding, zoom: minMagnification...Self.jumpMaxZoom)
+    }
+
+    func flyToTilesFit() {
+        if let jump = tilesFit { fly(jump) }
     }
 
     /// Whether the view is at `jump`, within what AppKit rounds.
@@ -2145,7 +2151,7 @@ final class CanvasView: NSScrollView {
     }
 
     /// Where Zoom to Fit puts the view.
-    var boardFit: Layout.Jump? {
+    private var boardFit: Layout.Jump? {
         let rects = selectableRects().map(\.rect) + groups.values.filter { !$0.isHidden }.map(\.frame)
         guard let target = Layout.fitTarget(rects, viewport: clearArea.size, padding: Self.fitPadding, minZoom: minMagnification) else { return nil }
         return Layout.fit(target, in: clearArea, padding: Self.fitPadding, zoom: minMagnification...Self.jumpMaxZoom)
