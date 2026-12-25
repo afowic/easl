@@ -154,9 +154,16 @@ final class TileBar: NSVisualEffectView {
         onGo?(items[index].id, joining)
     }
 
-    /// With no tile current, › starts at the first and ‹ at the last. Stops at either end.
     private func step(_ forward: Bool) {
-        go(current.map { $0 + (forward ? 1 : -1) } ?? (forward ? 0 : items.count - 1))
+        guard !items.isEmpty else { return }
+        go(index(after: forward ? 1 : -1))
+    }
+
+    /// The tile `steps` on from the current one, going round past either end. With no tile current,
+    /// forward starts at the first and back at the last.
+    private func index(after steps: Int) -> Int {
+        let index = ((current ?? (steps > 0 ? -1 : items.count)) + steps) % items.count
+        return index < 0 ? index + items.count : index
     }
 
     @objc private func goPrevious() { step(false) }
@@ -185,7 +192,7 @@ final class TileBar: NSVisualEffectView {
             steps = delta > 0 ? 1 : -1
         }
         guard steps != 0 else { return }
-        let target = max(0, min(items.count - 1, (current ?? (steps > 0 ? -1 : items.count)) + steps))
+        let target = index(after: steps)
         guard target != current else { return }
         // The preview would cover the tile flown to.
         onHover?(nil, 0)
