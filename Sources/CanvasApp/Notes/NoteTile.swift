@@ -112,7 +112,6 @@ final class NoteTile: NSView, TileContent {
         banner.lineBreakMode = .byWordWrapping
         banner.maximumNumberOfLines = 2
         banner.isHidden = true
-        addSubview(banner)
 
         fences = NoteMarkdown.anchoredFences(in: document)
         renderDisplay()
@@ -825,7 +824,7 @@ final class NoteTile: NSView, TileContent {
     /// pushes the editor's text down instead of covering the first lines, where the user typed.
     private func showBanner(_ text: String) {
         banner.stringValue = text
-        banner.isHidden = false
+        banner.show(true, in: self)
         placeBanner()
         guard viewportObserver == nil, let clip = canvas?.contentView else { return }
         viewportObserver = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: clip, queue: .main) { [weak self] _ in
@@ -834,7 +833,7 @@ final class NoteTile: NSView, TileContent {
     }
 
     private func hideBanner() {
-        banner.isHidden = true
+        banner.show(false, in: self)
         setEditorTopInset(0)
         if let viewportObserver { NotificationCenter.default.removeObserver(viewportObserver) }
         viewportObserver = nil
@@ -930,7 +929,7 @@ final class NoteTile: NSView, TileContent {
     private func attachScrollViews() {
         for scroll in [displayScroll, editorScroll] where scroll.superview !== self {
             scroll.frame = bounds
-            addSubview(scroll, positioned: .below, relativeTo: banner)
+            addSubview(scroll, positioned: .below, relativeTo: nil)
         }
     }
 

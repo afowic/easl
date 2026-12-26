@@ -107,10 +107,54 @@ enum NoteMath {
         return latex.isEmpty ? nil : latex
     }
 
+    private struct Formula: Hashable {
+        let latex: String
+        let fontSize: CGFloat
+        let display: Bool
+    }
+
+    /// A formula laid out: its label, and its bounds on the text's baseline.
+    @MainActor
+    private final class Typeset {
+        let label: MTMathUILabel
+        let bounds: CGRect
+
+        init(label: MTMathUILabel, bounds: CGRect) {
+            self.label = label
+            self.bounds = bounds
+        }
+    }
+
+    /// Recent formulas. A note renders again each time it comes into view or leaves it, and
+    /// typesetting its formulas is most of that work.
+    @MainActor private static let typesets: NSCache<CacheKey<Formula>, Typeset> = {
+        let cache = NSCache<CacheKey<Formula>, Typeset>()
+        cache.countLimit = 2000
+        return cache
+    }()
+
     /// A formula as a text attachment, or nil when SwiftMath can't typeset it. The picture draws
     /// in `NSColor.labelColor` at draw time, so it follows light and dark.
     @MainActor
     static func attachment(latex: String, fontSize: CGFloat, display: Bool) -> NSTextAttachment? {
+        let key = CacheKey(Formula(latex: latex, fontSize: fontSize, display: display))
+        guard let typeset = typesets.object(forKey: key) ?? typeset(latex: latex, fontSize: fontSize, display: display) else { return nil }
+        typesets.setObject(typeset, forKey: key)
+        let label = typeset.label
+        let image = NSImage(size: typeset.bounds.size, flipped: false) { _ in
+            guard NSGraphicsContext.current?.cgContext != nil else { return false }
+            label.textColor = NSColor.labelColor
+            label.draw(label.bounds)
+            return true
+        }
+        let attachment = NSTextAttachment()
+        attachment.image = image
+        attachment.bounds = typeset.bounds
+        return attachment
+    }
+
+    @MainActor
+    private static func typeset(latex: String, fontSize: CGFloat, display: Bool) -> Typeset? {
         guard let nativeLatex = NativeMathInput.prepare(latex) else { return nil }
         let label = MTMathUILabel()
         label.fontSize = fontSize
@@ -125,16 +169,7 @@ enum NoteMath {
         guard let list = label.displayList else { return nil }
         let size = CGSize(width: list.width, height: list.ascent + list.descent)
         guard size.width > 0, size.height > 0 else { return nil }
-        let image = NSImage(size: size, flipped: false) { _ in
-            guard NSGraphicsContext.current?.cgContext != nil else { return false }
-            label.textColor = NSColor.labelColor
-            label.draw(label.bounds)
-            return true
-        }
-        let attachment = NSTextAttachment()
-        attachment.image = image
-        attachment.bounds = CGRect(x: 0, y: -list.descent, width: size.width, height: size.height)
-        return attachment
+        return Typeset(label: label, bounds: CGRect(x: 0, y: -list.descent, width: size.width, height: size.height))
     }
 
     // SwiftMath 1.7.3 recursively parses arguments, groups, infix denominators and table
@@ -453,4 +488,14 @@ enum NoteMath {
         default: return nil
         }
     }
+}
+
+/// A value as an `NSCache` key.
+private final class CacheKey<Value: Hashable>: NSObject {
+    private let value: Value
+
+    init(_ value: Value) { self.value = value }
+
+    override var hash: Int { value.hashValue }
+    override func isEqual(_ object: Any?) -> Bool { (object as? Self)?.value == value }
 }

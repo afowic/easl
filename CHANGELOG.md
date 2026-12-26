@@ -2,6 +2,11 @@
 
 Each version's section is its GitHub release's notes.
 
+## 0.5.1
+
+- Stepping through the tile bar, zooming and panning drop fewer frames on boards with many tiles. Moves follow the display's refresh rate, and tiles zoom as pictures instead of redrawing at each step.
+- Notes with math come into view faster: formulas already typeset are reused. Still images decode in the background instead of in the middle of a pan.
+
 ## 0.5.0
 
 - `easld` rejects unknown props from agents and scripts without changing the board. Use `props.markdown` for notes, `props.path` for images and videos, and `props.html` for HTML tiles. Create and upsert require that content; update can leave existing content alone. If one batch op fails, none are applied. Viewer edits and saved boards still accept legacy props.

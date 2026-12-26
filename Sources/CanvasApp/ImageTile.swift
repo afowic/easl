@@ -214,6 +214,8 @@ final class ImageTile: NSView, TileContent {
                     let firstImage = NSImage(cgImage: first.image, size: read.size)
                     image = firstImage
                     animation = Animation(frames: frames, image: firstImage, delay: first.delay)
+                } else if let bitmap = await offPool({ Self.bitmap(of: read.data) }) {
+                    image = NSImage(cgImage: bitmap, size: read.size)
                 } else {
                     image = NSImage(data: read.data)
                 }
@@ -299,6 +301,22 @@ final class ImageTile: NSView, TileContent {
         animationTimer = nil
         animationTask?.cancel()
         animationTask = nil
+    }
+
+    /// The pixels of an ordinary still picture, ready to show: `NSImage(data:)` decodes on the main
+    /// thread when it first draws, in the middle of a pan. Nil for the rest (vectors, rotated,
+    /// deep-color or multi-frame pictures), which `NSImage` reads.
+    nonisolated private static func bitmap(of data: Data) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              CGImageSourceGetCount(source) == 1,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              properties[kCGImagePropertyOrientation] as? Int ?? 1 == 1,
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil), image.bitsPerComponent <= 8,
+              let space = image.colorSpace?.model == .rgb ? image.colorSpace : CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) else { return nil }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return context.makeImage()
     }
 
     /// Mean relative luminance of an image drawn into 8×8 pixels; nil when most of it is
