@@ -205,6 +205,18 @@ struct NavigationHistoryTests {
         #expect(history.goForward()?.selection == "obj_2")
     }
 
+    @Test func aScrollAcrossTilesIsOneBackEvenAfterAnotherJump() {
+        var history = NavigationHistory()
+        history.record(.init(from: view(0), to: view(500), reaim: nil))
+        history.record(.init(from: view(500), to: view(600), reaim: nil), joining: false)
+        history.record(.init(from: view(600), to: view(700), reaim: nil), joining: true)
+        history.record(.init(from: view(700), to: view(800), reaim: nil), joining: true)
+        #expect(history.goBack()?.viewport == view(500))
+        #expect(history.goForward()?.viewport == view(800))
+        history.record(.init(from: view(2000), to: view(2100), reaim: nil), joining: true)
+        #expect(history.goBack()?.viewport == view(2000), "the view moved in between, so it is its own step")
+    }
+
     @Test func theOldestStepsGoPastTheLimit() {
         var history = NavigationHistory(limit: 3)
         for step in 0..<5 { history.record(.init(from: view(Double(step) * 100), to: view(Double(step) * 100 + 50), reaim: nil)) }

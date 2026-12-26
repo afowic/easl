@@ -169,7 +169,8 @@ final class CanvasView: NSScrollView {
     private(set) var selection: Set<ObjectID> = []
     private(set) var selectionSerial: UInt64 = 0
     /// The group being worked in: zoomed to, everything else dimmed.
-    private(set) var enteredGroup: ObjectID?
+    private(set) var enteredGroup: ObjectID? { didSet { if enteredGroup != oldValue { onGroupChange?() } } }
+    var onGroupChange: (() -> Void)?
     /// Read by drawing-layer extensions (e.g. hiding handles while rendering an object image).
     private(set) var shapeLayer: NSView?
 
@@ -212,10 +213,11 @@ final class CanvasView: NSScrollView {
     /// settles it).
     var promptTarget: ObjectID? { didSet { onPromptTargetChange?() } }
     var onPromptTargetChange: (() -> Void)?
-    /// The prompt target, or the terminal holding the keyboard, retitled itself (an agent's OSC
-    /// title); the tray names them by that.
+    /// A terminal retitled itself (an agent's OSC title); the tray names them by that.
     var onPromptTargetTitle: (() -> Void)?
     var onSelectionChange: (() -> Void)?
+    /// The viewport moved or zoomed (every step of a pan or pinch).
+    var onViewportChange: (() -> Void)?
     /// Tab (true: ⇧Tab) with the canvas holding the keyboard: an open panel (Get Started) takes
     /// it at its first (last) button; false when none is open.
     var onTab: ((Bool) -> Bool)?
@@ -554,8 +556,7 @@ final class CanvasView: NSScrollView {
             }
             terminal.onTitle = { [weak self] title in
                 self?.tiles[id]?.setTitle(title)
-                // The tray names the target and, when typing goes elsewhere, the terminal typing goes to.
-                if self?.promptTarget == id || self?.focusedTerminal == id { self?.onPromptTargetTitle?() }
+                self?.onPromptTargetTitle?()
                 // The foreground program changed, maybe: it names the terminal's objects.
                 self?.syncAuthors(of: id)
             }
@@ -1330,7 +1331,7 @@ final class CanvasView: NSScrollView {
     func enterSelection() -> Bool {
         guard selection.count == 1, let id = selection.first, let tile = tiles[id], let type = board.objects[id]?.type, Self.enterable.contains(type) else { return false }
         if !tile.isLive || magnification * tile.zoom < tile.content.liveZoom, let rect = docFrame(id) {
-            apply(Layout.center(rect, in: clearArea, zoom: 1, padding: Self.jumpPadding))
+            apply(centered(rect, zoom: 1))
         } else if let rect = landing(id, padding: Self.jumpPadding / magnification) {
             reveal(rect: rect)
         }
@@ -1884,6 +1885,21 @@ final class CanvasView: NSScrollView {
         return CGRect(x: min(left, size.width - width), y: min(top, size.height - height), width: width, height: height)
     }
 
+    /// The largest part of `clearArea` centered on the viewport: what one focused tile is fitted
+    /// into, so it lands in the middle of the window and not of what the chrome leaves.
+    private var centeredArea: CGRect {
+        let size = contentView.frame.size, clear = clearArea
+        return CGRect(origin: .zero, size: size).insetBy(
+            dx: min(max(clear.minX, size.width - clear.maxX), size.width / 4),
+            dy: min(max(clear.minY, size.height - clear.maxY), size.height / 4))
+    }
+
+    /// `rect` at `zoom` in the middle of the window, whatever its size.
+    private func centered(_ rect: NSRect, zoom: CGFloat) -> Layout.Jump {
+        let size = contentView.frame.size
+        return Layout.Jump(zoom: zoom, origin: CGPoint(x: rect.midX - size.width / 2 / zoom, y: rect.midY - size.height / 2 / zoom))
+    }
+
     /// Where a board opens: the top of its content, or of its largest cluster when the content
     /// doesn't fit at this zoom (the middle of a board with a stray tile far away is empty canvas).
     func centerOnContent() {
@@ -2052,9 +2068,16 @@ final class CanvasView: NSScrollView {
         scroll(to: NSPoint(x: anchor.x - (anchor.x - origin.x) * old / zoom, y: anchor.y - (anchor.y - origin.y) * old / zoom))
     }
 
+    /// Zooms to `scale` with the focused tile (the one holding the keyboard, else the one selected
+    /// object) in the middle of the window; around the view's center without one, or when the
+    /// user has panned away from it.
     func zoom(to scale: CGFloat) {
-        let visible = documentVisibleRect
-        setMagnification(min(maxMagnification, max(minMagnification, scale)), centeredAt: NSPoint(x: visible.midX, y: visible.midY))
+        let zoom = min(maxMagnification, max(minMagnification, scale)), visible = documentVisibleRect
+        if let id = focusedTile ?? (selection.count == 1 ? selection.first : nil), let rect = docFrame(id),
+           flightEnd != nil || rect.intersects(visible) {
+            return apply(centered(rect, zoom: zoom))
+        }
+        setMagnification(zoom, centeredAt: NSPoint(x: visible.midX, y: visible.midY))
         scheduleLiveness()
     }
 
@@ -2092,12 +2115,14 @@ final class CanvasView: NSScrollView {
         return view.bounds.intersection(view.convert(Self.docRect(clearViewport), from: document))
     }
 
-    /// ⌘0: 100%. With a selection, the selection at 100%, centered clear of the chrome (its top
-    /// when taller than the view); without one, around the viewport's center.
+    /// ⌘0: 100%. With one object selected, it at 100% in the middle of the window; with several,
+    /// they at 100%, centered clear of the chrome (their top when taller than the view); without one, around the viewport's center.
     func zoomToActualSize() {
         let rects = selection.compactMap(docFrame)
         navigating {
-            if let first = rects.first {
+            if rects.count == 1 {
+                apply(centered(rects[0], zoom: 1))
+            } else if let first = rects.first {
                 apply(Layout.center(rects.dropFirst().reduce(first) { $0.union($1) }, in: clearArea, zoom: 1, padding: Self.jumpPadding))
             } else {
                 zoom(to: 1)
@@ -2126,21 +2151,52 @@ final class CanvasView: NSScrollView {
     /// Everything, or when that can't be read at minimum zoom, the largest cluster of objects
     /// (`Layout.fitTarget`): a few strays far away don't shrink the board to nothing.
     func zoomToFit() {
-        let rects = selectableRects().map(\.rect) + groups.values.filter { !$0.isHidden }.map(\.frame)
-        guard let target = Layout.fitTarget(rects, viewport: clearArea.size, padding: Self.fitPadding, minZoom: minMagnification) else { return }
+        guard let jump = boardFit else { return }
         navigating {
-            fit(target)
+            apply(jump)
             return nil
         }
+    }
+
+    /// The tile bar's whole view: the entered group's, else Zoom to Fit's.
+    var tilesFit: Layout.Jump? {
+        guard let group = enteredGroup.flatMap({ groups[$0] }), !group.isHidden else { return boardFit }
+        return Layout.fit(group.region, in: clearArea, padding: Self.fitPadding, zoom: minMagnification...Self.jumpMaxZoom)
+    }
+
+    func flyToTilesFit() {
+        if let jump = tilesFit { fly(jump) }
+    }
+
+    /// Whether the view is at `jump`, within what AppKit rounds.
+    func isAt(_ jump: Layout.Jump) -> Bool {
+        let now = currentJump
+        return abs(now.zoom - jump.zoom) < 0.001 && abs(now.origin.x - jump.origin.x) * now.zoom < 1 && abs(now.origin.y - jump.origin.y) * now.zoom < 1
+    }
+
+    /// Where Zoom to Fit puts the view.
+    private var boardFit: Layout.Jump? {
+        let rects = selectableRects().map(\.rect) + groups.values.filter { !$0.isHidden }.map(\.frame)
+        guard let target = Layout.fitTarget(rects, viewport: clearArea.size, padding: Self.fitPadding, minZoom: minMagnification) else { return nil }
+        return Layout.fit(target, in: clearArea, padding: Self.fitPadding, zoom: minMagnification...Self.jumpMaxZoom)
     }
 
     func go(to id: ObjectID) {
         guard let rect = landing(id, padding: Self.fitPadding) else { return }
         navigating {
-            fit(rect, readable: true)
+            apply(Layout.fit(rect, in: centeredArea, padding: Self.fitPadding, zoom: minMagnification...Self.jumpMaxZoom, readable: Self.readableZoom))
             return nil
         }
         setSelection([id], cause: .user)
+    }
+
+    /// `go(to:)` from the tile bar: flown to, so where the tile sits on the board stays clear. The
+    /// canvas keeps the keyboard (Return enters the tile), so stepping past a note doesn't open it.
+    /// `joining` makes it part of the last flight's step of Back.
+    func fly(to id: ObjectID, joining: Bool = false) {
+        guard let rect = docFrame(id) else { return }
+        fly(Layout.fit(rect, in: centeredArea, padding: Self.fitPadding, zoom: minMagnification...Self.jumpMaxZoom), joining: joining)
+        setSelection([id], cause: .boardGesture)
     }
 
     /// What landing on `id` (Go to, ⌘J, an ⌥⌘-arrow step, Return) shows: an agent's terminal
@@ -2211,7 +2267,7 @@ final class CanvasView: NSScrollView {
     /// "Zoom in" on the canvas: this tile at 100%, centered, selected, and focused if it types.
     func focus(tile id: ObjectID) {
         guard let rect = docFrame(id) else { return }
-        apply(Layout.center(rect, in: clearArea, zoom: 1, padding: Self.jumpPadding))
+        apply(centered(rect, zoom: 1))
         setSelection([id], cause: .user)
     }
 
@@ -2389,6 +2445,40 @@ final class CanvasView: NSScrollView {
                 let t = CGFloat(step) / CGFloat(steps), eased = 1 - pow(1 - t, 3)
                 self.scroll(to: CGPoint(x: start.x + (end.x - start.x) * eased, y: start.y + (end.y - start.y) * eased))
             }
+        }
+    }
+
+    /// Where the flight under way lands, nil when none is.
+    private var flightEnd: Viewport?
+
+    /// Moves the view to `jump` over a third of a second, zooming on the way; at once with Reduce
+    /// Motion. A newer flight or pan replaces it, and any other move of the view (a scroll, a
+    /// pinch, Back) ends it there. Navigate Back returns to where it left from, even mid-flight.
+    private func fly(_ jump: Layout.Jump, joining: Bool = false) {
+        let size = contentView.frame.size
+        let end = Viewport(rect: Frame(x: jump.origin.x - CanvasDocumentView.origin.x, y: jump.origin.y - CanvasDocumentView.origin.y,
+                                       w: size.width / jump.zoom, h: size.height / jump.zoom), zoom: jump.zoom)
+        navigation.record(NavigationHistory.Entry(from: flightEnd ?? viewport, to: end, reaim: nil), joining: joining)
+        panAnimation?.cancel()
+        flightEnd = nil
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return apply(jump) }
+        guard jump != currentJump else { return }
+        flightEnd = end
+        let start = currentJump, steps = 21
+        panAnimation = Task { @MainActor [weak self] in
+            var last = start
+            for step in 1...steps {
+                try? await Task.sleep(for: .milliseconds(16))
+                guard !Task.isCancelled, let self else { return }
+                guard self.currentJump == last else { break }
+                let t = CGFloat(step) / CGFloat(steps), eased = t * t * (3 - 2 * t)
+                // The visible rect moves in a straight line: its size is 1/zoom.
+                self.apply(step == steps ? jump : Layout.Jump(
+                    zoom: 1 / (1 / start.zoom + (1 / jump.zoom - 1 / start.zoom) * eased),
+                    origin: CGPoint(x: start.origin.x + (jump.origin.x - start.origin.x) * eased, y: start.origin.y + (jump.origin.y - start.origin.y) * eased)))
+                last = self.currentJump
+            }
+            self?.flightEnd = nil
         }
     }
 
@@ -2629,6 +2719,7 @@ final class CanvasView: NSScrollView {
         scheduleViewportSave()
         scheduleActivitySettle()
         scheduleLiveness()
+        onViewportChange?()
     }
 
     // MARK: Viewport state (view.get, board.history)
@@ -2659,6 +2750,11 @@ final class CanvasView: NSScrollView {
 
     @objc private func magnifyStarted() {
         magnifying = true
+        for tile in tiles.values where tile.isLive {
+            guard let note = tile.content as? NoteTile else { continue }
+            note.prepareMotionPreview()
+            note.beginMotionPreview(pinching: true)
+        }
     }
 
     @objc private func magnifyEnded() {
@@ -2702,6 +2798,12 @@ final class CanvasView: NSScrollView {
     /// Whether it left live/card flips for a later pass.
     private func scenePass() -> Bool {
         var deferred = false
+        let moving = CACurrentMediaTime() - viewportMovedAt < Self.movingInterval
+        // Layout of math notes and large WebKit surfaces can take several frames.
+        let enlarged = magnification > 1
+        func waitsForSettle(_ tile: TileFrameView) -> Bool {
+            moving && (tile.content is NoteTile || (enlarged && tile.content is HtmlTile))
+        }
         if geometryDirty {
             geometryDirty = false
             objectsMoved()
@@ -2715,10 +2817,24 @@ final class CanvasView: NSScrollView {
             for tile in tiles.values {
                 if closed, !(tile.content is NoteTile || tile.content is CodeTile || tile.content is TerminalTile || tile.content is QuestionTile || tile.content is ChangesTile) { continue }
                 let live = shouldBeLive(tile, scale: scale, holder: holder)
-                if live != tile.isLive { flips.append((tile, live)) }
+                if tile.isLive, let note = tile.content as? NoteTile {
+                    if moving, enlarged, tile.objectID != holder {
+                        note.beginMotionPreview(pinching: false)
+                        deferred = true
+                    } else {
+                        note.endMotionPreview()
+                    }
+                }
+                if live != tile.isLive {
+                    if tile.objectID != holder, waitsForSettle(tile) {
+                        deferred = true
+                    } else {
+                        flips.append((tile, live))
+                    }
+                }
                 tile.zoomedOut = tile.objectID != holder && RenderMath.isZoomedOut(magnification: scale, zoom: tile.zoom)
             }
-            if flips.count > Self.flipsPerMovingPass, CACurrentMediaTime() - viewportMovedAt < Self.movingInterval {
+            if flips.count > Self.flipsPerMovingPass, moving {
                 // Tiles coming into view first, those in the middle before those at the edges.
                 let visible = documentVisibleRect
                 let key = { (flip: (tile: TileFrameView, live: Bool)) -> (Int, CGFloat) in
@@ -2729,6 +2845,15 @@ final class CanvasView: NSScrollView {
                 deferred = true
             }
             for flip in flips { flip.tile.setLive(flip.live) }
+            // Capture at most one note per settled pass, never on the first pan frame.
+            if enlarged, !moving {
+                for tile in tiles.values where tile.isLive {
+                    if let note = tile.content as? NoteTile, note.prepareMotionPreview() {
+                        deferred = true
+                        break
+                    }
+                }
+            }
             // A web page's viewport follows its view's device-pixel size (`BrowserTile.webViewFrame`).
             if !closed, scale != settledMagnification {
                 settledMagnification = scale
@@ -2736,7 +2861,11 @@ final class CanvasView: NSScrollView {
             }
         }
         let nearViewport = documentVisibleRect.insetBy(dx: -Self.cardMargin, dy: -Self.cardMargin)
-        for tile in tiles.values { tile.updateProximity(to: nearViewport, admitColdCards: !magnifying) }
+        for tile in tiles.values {
+            let deferCard = !tile.isLive && waitsForSettle(tile) && tile.frame.intersects(nearViewport)
+            tile.updateProximity(to: nearViewport, admitColdCards: !magnifying && !deferCard)
+            if deferCard && !magnifying { deferred = true }
+        }
         layoutPills()
         updateSeen()
         updateContentInView()

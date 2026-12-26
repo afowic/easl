@@ -59,7 +59,8 @@ final class VideoTile: NSView, TileContent {
         player.allowsExternalPlayback = false
         playerView.frame = bounds
         playerView.autoresizingMask = [.width, .height]
-        playerView.controlsStyle = .inline
+        // Inline controls can recurse in AVKit's visibility layout on card-to-live transitions.
+        playerView.controlsStyle = .floating
         playerView.videoGravity = .resizeAspect
         addSubview(playerView)
         displayObservation = playerView.observe(\.isReadyForDisplay, options: [.new]) { [weak self] _, _ in

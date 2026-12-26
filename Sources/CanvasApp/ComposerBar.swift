@@ -2,7 +2,7 @@ import AppKit
 import CanvasCore
 
 /// The composer (docs/design.md, Composer): the bar at the bottom of the board window where the
-/// user writes a prompt for the terminals its "→ target" names. Each staged mention is an inline
+/// user writes a prompt for the terminals its "To" line names (`TargetPicker`). Each staged mention is an inline
 /// token (`TokenAttachment`) showing the `[n]` it is sent as and what it points at; a click on a
 /// token shows that (`onReveal`). One line without the keyboard; with it, the prompt grows to
 /// half the window's height. A blocked target's question shows above the text. The bar edits
@@ -15,8 +15,8 @@ final class ComposerBar: NSVisualEffectView, NSTextViewDelegate {
     private let question = NSTextField(labelWithString: "")
     private let deliveryStatus = NSTextField(labelWithString: "")
     private let dismissDelivery = NSButton(title: "Dismiss", target: nil, action: nil)
-    /// "→ name ▾": a click opens `targetMenu` (the board's terminals, several can be checked).
-    private let target = NSButton(title: "", target: nil, action: nil)
+    /// The "To" line, above everything else in the bar.
+    let targets = TargetPicker()
     /// The draft as last shown or synced, to tell what an edit changed.
     private(set) var shown = ComposerDraft()
     private var answering: String?
@@ -32,7 +32,6 @@ final class ComposerBar: NSVisualEffectView, NSTextViewDelegate {
     var onReveal: ((Mention) -> Void)?
     /// It took or gave up the keyboard.
     var onFocusChange: (() -> Void)?
-    var targetMenu: (() -> NSMenu?)?
 
     /// The text's font, at the chrome text size (`ChromeText`), as are the bar's heights.
     static var font: NSFont { ChromeText.font(.systemFont(ofSize: 13)) }
@@ -40,16 +39,21 @@ final class ComposerBar: NSVisualEffectView, NSTextViewDelegate {
     private static let insets = (left: CGFloat(12), right: CGFloat(12), vertical: CGFloat(8))
     private static var questionHeight: CGFloat { ChromeText.scaled(18) }
     private static var labelFont: NSFont { ChromeText.font(.systemFont(ofSize: 12, weight: .medium)) }
-    /// What the target label says, to draw it again at a new chrome text size.
-    private var targetShown: (title: String?, extra: [String], hasTerminal: Bool) = (nil, [], false)
+
+    /// The panel both bottom bars (this and `TileBar`) draw on: the drawing toolbar's.
+    static func styleBar(_ bar: NSVisualEffectView) {
+        bar.material = .popover
+        bar.blendingMode = .withinWindow
+        bar.state = .active
+        bar.wantsLayer = true
+        bar.layer?.cornerRadius = 10
+        bar.layer?.borderWidth = 1
+        bar.layer?.borderColor = NSColor.separatorColor.cgColor
+    }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        material = .hudWindow
-        blendingMode = .withinWindow
-        state = .active
-        wantsLayer = true
-        layer?.cornerRadius = 10
+        Self.styleBar(self)
         text.isRichText = true
         text.importsGraphics = false
         text.allowsUndo = true
@@ -98,17 +102,9 @@ final class ComposerBar: NSVisualEffectView, NSTextViewDelegate {
         dismissDelivery.setAccessibilityLabel("Dismiss previous delivery warning")
         dismissDelivery.toolTip = "Hide this warning in this window without resending or discarding the held prompt."
         dismissDelivery.isHidden = true
-        target.isBordered = false
-        target.setButtonType(.momentaryChange)
-        target.alignment = .right
-        target.lineBreakMode = .byTruncatingMiddle
-        target.toolTip = CanvasBasics.trayTarget
-        target.target = self
-        target.action = #selector(targetClicked(_:))
-        target.setContentCompressionResistancePriority(.required, for: .horizontal)
-        for view in [question, deliveryStatus, dismissDelivery, placeholder, scroll, target] as [NSView] { addSubview(view) }
+        for view in [question, deliveryStatus, dismissDelivery, placeholder, scroll, targets] as [NSView] { addSubview(view) }
         setContentCompressionResistancePriority(NSLayoutConstraint.Priority(490), for: .horizontal)
-        showTarget(title: nil, extra: [], hasTerminal: false)
+        showTargets([], of: 0)
         NotificationCenter.default.addObserver(self, selector: #selector(refresh), name: AppShortcuts.didChange, object: nil)
     }
 
@@ -226,23 +222,13 @@ final class ComposerBar: NSVisualEffectView, NSTextViewDelegate {
         refresh()
     }
 
-    /// `title`: the tray's target (nil: none yet); `extra`: the other terminals picked in the
-    /// menu, which get the prompt too.
-    func showTarget(title: String?, extra: [String], hasTerminal: Bool) {
-        targetShown = (title, extra, hasTerminal)
-        let also = extra.isEmpty ? "" : extra.count == 1 ? " + \(extra[0])" : " + \(extra.count) more"
-        let label = title.map { "→ \($0)\(also) ▾" } ?? (hasTerminal ? "→ choose a terminal ▾" : "→ no terminal yet (⌘T)")
-        target.attributedTitle = NSAttributedString(string: label, attributes: [
-            .font: Self.labelFont,
-            .foregroundColor: NSColor.secondaryLabelColor,
-        ])
-        target.toolTip = extra.isEmpty ? CanvasBasics.trayTarget : "Sends to \(([title].compactMap { $0 } + extra).joined(separator: ", ")). \(CanvasBasics.trayTarget)"
-        target.isEnabled = hasTerminal
+    func showTargets(_ items: [TargetPicker.Item], of terminals: Int) {
+        targets.show(items, of: terminals)
         refresh()
     }
 
     /// View › Chrome Text Size changed: the text, its tokens, the question, the placeholder and
-    /// the target label redraw at the new size, and the bar takes its new height. The text keeps
+    /// the "To" line redraw at the new size, and the bar takes its new height. The text keeps
     /// its undo history (only its font changes).
     func chromeTextChanged() {
         placeholder.font = Self.font
@@ -253,7 +239,7 @@ final class ComposerBar: NSVisualEffectView, NSTextViewDelegate {
             text.layoutManager?.invalidateLayout(forCharacterRange: NSRange(location: 0, length: storage.length), actualCharacterRange: nil)
         }
         text.typingAttributes = Self.attributes
-        showTarget(title: targetShown.title, extra: targetShown.extra, hasTerminal: targetShown.hasTerminal)
+        refresh()
         text.needsDisplay = true
     }
 
@@ -298,20 +284,21 @@ final class ComposerBar: NSVisualEffectView, NSTextViewDelegate {
     }
 
     override var intrinsicContentSize: NSSize {
-        let questionRow = (question.isHidden ? 0 : Self.questionHeight) + (deliveryStatus.isHidden ? 0 : Self.questionHeight)
-        guard hasKeyboard else { return NSSize(width: NSView.noIntrinsicMetric, height: Self.unfocusedHeight + questionRow) }
-        let desired = max(Self.unfocusedHeight, max(textHeight, lineHeight * 2) + Self.insets.vertical * 2) + questionRow
-        let cap = max(Self.unfocusedHeight + questionRow, (window?.contentView?.bounds.height ?? 0) / 2)
+        let rows = TargetPicker.height + (question.isHidden ? 0 : Self.questionHeight) + (deliveryStatus.isHidden ? 0 : Self.questionHeight)
+        guard hasKeyboard else { return NSSize(width: NSView.noIntrinsicMetric, height: Self.unfocusedHeight + rows) }
+        let desired = max(Self.unfocusedHeight, max(textHeight, lineHeight * 2) + Self.insets.vertical * 2) + rows
+        let cap = max(Self.unfocusedHeight + rows, (window?.contentView?.bounds.height ?? 0) / 2)
         return NSSize(width: NSView.noIntrinsicMetric, height: min(desired, cap))
     }
 
     override func layout() {
         super.layout()
         let insets = Self.insets
-        var top: CGFloat = 0
+        targets.frame = NSRect(x: 0, y: 0, width: bounds.width, height: TargetPicker.height)
+        var top = targets.frame.maxY
         if !question.isHidden {
-            question.frame = NSRect(x: insets.left, y: 6, width: bounds.width - insets.left - insets.right, height: Self.questionHeight - 2)
-            top = Self.questionHeight
+            question.frame = NSRect(x: insets.left, y: top + 6, width: bounds.width - insets.left - insets.right, height: Self.questionHeight - 2)
+            top += Self.questionHeight
         }
         if !deliveryStatus.isHidden {
             let dismissWidth = dismissDelivery.isHidden ? 0 : dismissDelivery.intrinsicContentSize.width
@@ -319,12 +306,8 @@ final class ComposerBar: NSVisualEffectView, NSTextViewDelegate {
             deliveryStatus.frame = NSRect(x: insets.left, y: top + 6, width: max(0, bounds.width - insets.left - insets.right - (dismissWidth > 0 ? dismissWidth + 8 : 0)), height: Self.questionHeight - 2)
             top += Self.questionHeight
         }
-        let targetSize = target.intrinsicContentSize
-        let targetWidth = min(ceil(targetSize.width), bounds.width * 0.45)
         let rowHeight = bounds.height - top
-        let firstLine = hasKeyboard ? insets.vertical + lineHeight / 2 : rowHeight / 2
-        target.frame = NSRect(x: bounds.maxX - insets.right - targetWidth, y: top + (firstLine - targetSize.height / 2).rounded(), width: targetWidth, height: targetSize.height)
-        let textWidth = max(0, target.frame.minX - 12 - insets.left)
+        let textWidth = max(0, bounds.width - insets.left - insets.right)
         let widthChanged = text.frame.width != textWidth
         text.maxSize = NSSize(width: textWidth, height: .greatestFiniteMagnitude)
         text.setFrameSize(NSSize(width: textWidth, height: text.frame.height))
@@ -378,11 +361,6 @@ final class ComposerBar: NSVisualEffectView, NSTextViewDelegate {
 
     @objc private func dismissDeliveryClicked(_ sender: NSButton) {
         onDismissDeliveryStatus?()
-    }
-
-    @objc private func targetClicked(_ sender: NSButton) {
-        guard let menu = targetMenu?() else { return }
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY + 4), in: sender)
     }
 }
 

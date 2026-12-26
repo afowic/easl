@@ -1663,6 +1663,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func resetChromeText(_ sender: Any?) { ChromeText.reset() }
     @objc func zoomOut(_ sender: Any?) { keyController?.zoomOut(sender) }
     @objc func zoomIn(_ sender: Any?) { keyController?.zoomIn(sender) }
+    @objc func zoomInToPreset(_ sender: Any?) { keyController?.zoomInToPreset(sender) }
+    @objc func zoomOutToPreset(_ sender: Any?) { keyController?.zoomOutToPreset(sender) }
     @objc func zoomToFit(_ sender: Any?) { keyController?.zoomToFit(sender) }
     @objc func showNavigator(_ sender: Any?) { keyController?.showNavigator(sender) }
     @objc func toggleBasics(_ sender: Any?) { keyController?.toggleBasics(sender) }
@@ -1695,6 +1697,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func removeLastMention(_ sender: Any?) { keyController?.removeLastMention(sender) }
     @objc func clearMentions(_ sender: Any?) { keyController?.clearMentions(sender) }
     @objc func goToNextNeedsYou(_ sender: Any?) { keyController?.goToNextNeedsYou(sender) }
+    @objc func previousTile(_ sender: Any?) { keyController?.previousTile(sender) }
+    @objc func nextTile(_ sender: Any?) { keyController?.nextTile(sender) }
     @objc func navigateBack(_ sender: Any?) { keyController?.navigateBack(sender) }
     @objc func navigateForward(_ sender: Any?) { keyController?.navigateForward(sender) }
     @objc func reviewChanges(_ sender: Any?) { keyController?.reviewChanges(sender) }
@@ -1963,10 +1967,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item("Leave Tile", #selector(leaveTile(_:))),
             item("Back", #selector(navigateBack(_:))),
             item("Forward", #selector(navigateForward(_:))),
+            item("Previous Tile", #selector(previousTile(_:))),
+            item("Next Tile", #selector(nextTile(_:))),
             .separator(),
             item("Actual Size", #selector(zoomToActual(_:))),
             item("Zoom In", #selector(zoomIn(_:))),
             item("Zoom Out", #selector(zoomOut(_:))),
+            item("Zoom In to Preset", #selector(zoomInToPreset(_:))),
+            item("Zoom Out to Preset", #selector(zoomOutToPreset(_:))),
             item("Zoom to Fit", #selector(zoomToFit(_:))),
             item("Allow Board Zoom Past 100%", #selector(toggleBoardZoomPast100(_:))),
             item("Allow Diagonal Board Scrolling", #selector(toggleDiagonalBoardScrolling(_:))),

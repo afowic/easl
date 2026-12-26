@@ -9,6 +9,7 @@ public struct ShortcutModifiers: OptionSet, Codable, Hashable, Sendable {
     public static let shift = Self(rawValue: 1 << 1)
     public static let option = Self(rawValue: 1 << 2)
     public static let control = Self(rawValue: 1 << 3)
+    public static let hyper: Self = [.control, .option, .shift, .command]
 }
 
 public struct ShortcutBinding: Codable, Hashable, Sendable {
@@ -51,7 +52,7 @@ public struct ShortcutBinding: Codable, Hashable, Sendable {
         if modifiers.contains(.command), ["\t", " "].contains(key) {
             return "This shortcut is reserved by macOS for switching apps or input sources and Spotlight."
         }
-        if modifiers.contains(.control), (0xf700...0xf703).contains(scalar.value) {
+        if modifiers.contains(.control), modifiers != .hyper, (0xf700...0xf703).contains(scalar.value) {
             return "Control-arrow shortcuts are reserved by macOS for Mission Control and Spaces."
         }
         if modifiers.contains([.command, .shift]), ["3", "4", "5", "6"].contains(key) {
@@ -167,9 +168,13 @@ public struct ShortcutAction: Equatable, Sendable {
         .init("leaveTile", "Leave Tile", "View", "\u{1b}"),
         .init("navigateBack", "Back", "View", "["),
         .init("navigateForward", "Forward", "View", "]"),
+        .init("previousTile", "Previous Tile", "View", "\u{f702}", .hyper),
+        .init("nextTile", "Next Tile", "View", "\u{f703}", .hyper),
         .init("zoomToActual", "Actual Size", "View", "0"),
         .init("zoomIn", "Zoom In", "View", "="),
         .init("zoomOut", "Zoom Out", "View", "-"),
+        .init("zoomInToPreset", "Zoom In to Preset", "View", "\u{f700}", .hyper),
+        .init("zoomOutToPreset", "Zoom Out to Preset", "View", "\u{f701}", .hyper),
         .init("zoomToFit", "Zoom to Fit", "View", "9"),
         .init("toggleBoardZoomPast100", "Allow Board Zoom Past 100%", "View"),
         .init("toggleDiagonalBoardScrolling", "Allow Diagonal Board Scrolling", "View"),
