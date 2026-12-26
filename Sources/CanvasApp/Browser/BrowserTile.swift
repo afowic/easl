@@ -44,7 +44,7 @@ final class BrowserTile: NSView, TileContent {
     /// shares the page's room and never covers the address bar.
     private let pageHost = NSView()
     /// Covers the web view while `view.snapshot` renders (WebKit draws outside `cacheDisplay`).
-    private let cover = NSImageView()
+    private let cover = PictureView(frame: .zero)
     private var cachedImage: NSImage?
     private var isLive = true
     private var releaseTimer: Timer?
@@ -179,7 +179,7 @@ final class BrowserTile: NSView, TileContent {
         chrome.setAddress(object.props["url"]?.string ?? "")
         addSubview(chrome)
         addSubview(pageHost)
-        cover.imageScaling = .scaleAxesIndependently
+        cover.stretches = true
         cover.autoresizingMask = [.width, .height]
         cover.isHidden = true
         failureView.isHidden = true
@@ -1025,8 +1025,11 @@ final class BrowserTile: NSView, TileContent {
         guard live != isLive else { return }
         isLive = live
         if live {
+            addSubview(chrome, positioned: .below, relativeTo: pageHost)
             attach()
         } else {
+            // The tile shows its card. AppKit renders even hidden symbols again at every zoom step.
+            chrome.removeFromSuperview()
             readyWaiters.removeAll()
             placePage()
         }

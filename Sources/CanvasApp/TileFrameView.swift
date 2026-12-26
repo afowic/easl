@@ -99,11 +99,9 @@ final class TileFrameView: NSView {
         authorLabel.isHidden = true
         titleBar.addSubview(badge)
         titleBar.addSubview(titleLabel)
-        titleBar.addSubview(authorLabel)
         statusLabel.font = ChromeText.font(Self.statusFont)
         statusLabel.alignment = .right
         statusLabel.isHidden = true
-        titleBar.addSubview(statusLabel)
         titleBar.addSubview(closeButton)
         closeBaseFont = closeButton.font ?? .systemFont(ofSize: NSFont.systemFontSize)
         closeButton.font = ChromeText.font(closeBaseFont)
@@ -111,22 +109,19 @@ final class TileFrameView: NSView {
         NotificationCenter.default.addObserver(self, selector: #selector(chromeTextChanged), name: ChromeText.didChange, object: nil)
         zoomControl.onStep = { [weak self] bigger in self?.stepZoom(bigger: bigger) }
         zoomControl.onReset = { [weak self] in self?.onZoom?(1) }
-        titleBar.addSubview(zoomControl)
         machineControl.isHidden = object.type != .browser
         machineControl.onChoose = { [weak self] machine in self?.onDrawingMachine?(machine) }
         machineControl.refusesFirstResponder = true
-        titleBar.addSubview(machineControl)
+        if !machineControl.isHidden { titleBar.addSubview(machineControl) }
         addSubview(titleBar)
         zoomView.addSubview(content)
         addSubview(zoomView)
-        card.imageScaling = .scaleProportionallyUpOrDown
         card.isHidden = true
         cardTitle.font = .systemFont(ofSize: 28, weight: .semibold)
         cardTitle.alignment = .center
         cardTitle.isHidden = true
         cardTitle.setAccessibilityElement(false)
         addSubview(card)
-        addSubview(cardTitle)
         cardTint.isHidden = true
         addSubview(cardTint)
         update(object)
@@ -331,7 +326,7 @@ final class TileFrameView: NSView {
         statusLabel.textColor = lifecycleError != nil || commandStatus.failed ? .systemRed : .secondaryLabelColor
         statusLabel.toolTip = lifecycleError ?? commandStatus.detail
         statusLabel.setAccessibilityLabel(lifecycleError.map { "Agent error: \($0)" } ?? status)
-        statusLabel.isHidden = status == nil
+        statusLabel.show(status != nil, in: titleBar)
         layoutTitle()
     }
 
@@ -401,7 +396,7 @@ final class TileFrameView: NSView {
         statusLabel.frame = NSRect(x: width - 32 - trailing - status, y: line.y, width: status, height: line.height)
         let frames = Self.titleFrames(width: width - (status > 0 ? status + 8 : 0) - trailing, title: titleLabel.stringValue, author: author, scale: ChromeText.scale)
         titleLabel.frame = frames.title
-        authorLabel.isHidden = frames.author == nil
+        authorLabel.show(frames.author != nil, in: titleBar)
         if let rect = frames.author { authorLabel.frame = rect }
     }
 
@@ -420,7 +415,7 @@ final class TileFrameView: NSView {
         let expanded = zoomable && (hovered || isSelected)
         zoomControl.show(zoom: zoom, expanded: expanded, canZoomOut: ObjectZoom.step(from: zoom, bigger: false) != nil,
                          canZoomIn: ObjectZoom.step(from: zoom, bigger: true) != nil)
-        zoomControl.isHidden = !zoomable || (!expanded && abs(zoom - 1) < 0.001)
+        zoomControl.show(zoomable && (expanded || abs(zoom - 1) >= 0.001), in: titleBar)
         layoutTitle()
     }
 
@@ -606,17 +601,19 @@ final class TileFrameView: NSView {
             if !self.card.isHidden || !self.cardTitle.isHidden { DevPerf.record("live.reveal.\(type(of: self.content))", since: asked) }
             self.card.image = nil
             self.card.isHidden = true
-            self.cardTitle.isHidden = true
+            self.showCardTitle(false)
         }
         content.whenLiveReady(reveal)
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.revealLimit) { reveal() }
     }
 
+    private func showCardTitle(_ shown: Bool) { cardTitle.show(shown, in: self, below: cardTint) }
+
     func startAsCard() {
         guard isLive else { return }
         isLive = false
         invalidateCard()
-        cardTitle.isHidden = false
+        showCardTitle(true)
         showContent(false)
         cardWanted = true
         updateTint()
@@ -658,7 +655,7 @@ final class TileFrameView: NSView {
                 let image = request.image(of: content)
                 card.image = isLive ? image : image.map { cardImage($0) }
                 card.isHidden = card.image == nil
-                cardTitle.isHidden = card.image != nil
+                showCardTitle(card.image == nil)
             }
             cardWanted = false
             showContent(false)
@@ -680,7 +677,7 @@ final class TileFrameView: NSView {
                     DevPerf.time("card.install.\(type(of: self.content))") {
                         self.card.image = image.map { self.cardImage($0) }
                         self.card.isHidden = self.card.image == nil
-                        self.cardTitle.isHidden = self.card.image != nil
+                        self.showCardTitle(self.card.image == nil)
                         self.showContent(false)
                     }
                 }
@@ -690,7 +687,7 @@ final class TileFrameView: NSView {
         // resources: after a second the tile goes to its title card.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
             guard let self, !self.isLive, self.cardRequest == request, self.contentLive else { return }
-            self.cardTitle.isHidden = false
+            self.showCardTitle(true)
             self.showContent(false)
         }
     }
@@ -718,7 +715,7 @@ final class TileFrameView: NSView {
             guard !self.hostBoardClosed, !self.isLive, let image else { return }
             self.card.image = self.cardImage(image)
             self.card.isHidden = false
-            self.cardTitle.isHidden = true
+            self.showCardTitle(false)
         }
         cardTask = task
         await withTaskCancellationHandler {
@@ -878,9 +875,11 @@ final class TileFrameView: NSView {
 
 /// A zoomed-out or offscreen tile's card image, named for accessibility like the live tile
 /// (its title, state, lines and caption), not an unlabelled image.
-private final class CardImageView: NSImageView {
+private final class CardImageView: PictureView {
     weak var tile: TileFrameView?
 
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .image }
     override func accessibilityLabel() -> String? { tile?.accessibilityLabel() }
 }
 

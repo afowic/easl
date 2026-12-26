@@ -333,6 +333,7 @@ final class CanvasView: NSScrollView {
         viewportSave?.cancel()
         activitySettle?.cancel()
         panAnimation?.cancel()
+        flight?.link.invalidate()
         mentionFlash?.cancel()
         if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
         mouseMonitor = nil
@@ -2075,7 +2076,7 @@ final class CanvasView: NSScrollView {
     func zoom(to scale: CGFloat) {
         let zoom = min(maxMagnification, max(minMagnification, scale)), visible = documentVisibleRect
         if let id = focusedTile ?? (selection.count == 1 ? selection.first : nil), let rect = docFrame(id),
-           flightEnd != nil || rect.intersects(visible) {
+           flight != nil || rect.intersects(visible) {
             return apply(centered(rect, zoom: zoom))
         }
         setMagnification(zoom, centeredAt: NSPoint(x: visible.midX, y: visible.midY))
@@ -2438,6 +2439,7 @@ final class CanvasView: NSScrollView {
     private func animatePan(to jump: Layout.Jump) {
         guard jump.zoom == magnification, jump != currentJump else { return }
         panAnimation?.cancel()
+        endFlight()
         let start = contentView.bounds.origin, end = jump.origin, steps = 15
         panAnimation = Task { @MainActor [weak self] in
             for step in 1...steps {
@@ -2449,8 +2451,19 @@ final class CanvasView: NSScrollView {
         }
     }
 
-    /// Where the flight under way lands, nil when none is.
-    private var flightEnd: Viewport?
+    /// A move of the view under way (`fly`).
+    private struct Flight {
+        let start: Layout.Jump, jump: Layout.Jump
+        /// Where it lands.
+        let end: Viewport
+        let link: CADisplayLink
+        /// When its first frame showed; its time runs from there, not from the step that asked.
+        var began: CFTimeInterval?
+        /// Where its last frame left the view: anywhere else, and something else has moved it.
+        var last: Layout.Jump
+    }
+    private var flight: Flight?
+    private static let flightDuration: CFTimeInterval = 0.35
 
     /// Moves the view to `jump` over a third of a second, zooming on the way; at once with Reduce
     /// Motion. A newer flight or pan replaces it, and any other move of the view (a scroll, a
@@ -2459,28 +2472,44 @@ final class CanvasView: NSScrollView {
         let size = contentView.frame.size
         let end = Viewport(rect: Frame(x: jump.origin.x - CanvasDocumentView.origin.x, y: jump.origin.y - CanvasDocumentView.origin.y,
                                        w: size.width / jump.zoom, h: size.height / jump.zoom), zoom: jump.zoom)
-        navigation.record(NavigationHistory.Entry(from: flightEnd ?? viewport, to: end, reaim: nil), joining: joining)
+        navigation.record(NavigationHistory.Entry(from: flight?.end ?? viewport, to: end, reaim: nil), joining: joining)
         panAnimation?.cancel()
-        flightEnd = nil
-        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return apply(jump) }
-        guard jump != currentJump else { return }
-        flightEnd = end
-        let start = currentJump, steps = 21
-        panAnimation = Task { @MainActor [weak self] in
-            var last = start
-            for step in 1...steps {
-                try? await Task.sleep(for: .milliseconds(16))
-                guard !Task.isCancelled, let self else { return }
-                guard self.currentJump == last else { break }
-                let t = CGFloat(step) / CGFloat(steps), eased = t * t * (3 - 2 * t)
-                // The visible rect moves in a straight line: its size is 1/zoom.
-                self.apply(step == steps ? jump : Layout.Jump(
-                    zoom: 1 / (1 / start.zoom + (1 / jump.zoom - 1 / start.zoom) * eased),
-                    origin: CGPoint(x: start.origin.x + (jump.origin.x - start.origin.x) * eased, y: start.origin.y + (jump.origin.y - start.origin.y) * eased)))
-                last = self.currentJump
-            }
-            self?.flightEnd = nil
+        // A display link doesn't fire for a window nobody sees.
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, window?.occlusionState.contains(.visible) == true, jump != currentJump else {
+            endFlight()
+            return apply(jump)
         }
+        flight?.link.invalidate()
+        let link = displayLink(target: self, selector: #selector(flightFrame(_:)))
+        flight = Flight(start: currentJump, jump: jump, end: end, link: link, last: currentJump)
+        if jump.zoom != magnification { previewLiveNotes() }
+        link.add(to: .main, forMode: .common)
+    }
+
+    @objc private func flightFrame(_ link: CADisplayLink) {
+        guard var flight, flight.link === link else { return link.invalidate() }
+        guard currentJump == flight.last else { return endFlight() }
+        let began = flight.began ?? link.timestamp
+        let t = CGFloat(min(1, (link.targetTimestamp - began) / Self.flightDuration)), eased = t * t * (3 - 2 * t)
+        let start = flight.start, jump = flight.jump
+        guard t < 1 else {
+            apply(jump)
+            return endFlight()
+        }
+        // The visible rect moves in a straight line: its size is 1/zoom.
+        apply(Layout.Jump(
+            zoom: 1 / (1 / start.zoom + (1 / jump.zoom - 1 / start.zoom) * eased),
+            origin: CGPoint(x: start.origin.x + (jump.origin.x - start.origin.x) * eased, y: start.origin.y + (jump.origin.y - start.origin.y) * eased)))
+        flight.began = began
+        flight.last = currentJump
+        self.flight = flight
+    }
+
+    private func endFlight() {
+        guard let flight else { return }
+        flight.link.invalidate()
+        self.flight = nil
+        scheduleLiveness()
     }
 
     /// Code a page's or note's link opened: one step of Navigate Back. A tile that already
@@ -2751,6 +2780,11 @@ final class CanvasView: NSScrollView {
 
     @objc private func magnifyStarted() {
         magnifying = true
+        previewLiveNotes()
+    }
+
+    /// Live notes move as pictures while the zoom changes, instead of drawing their text at each step.
+    private func previewLiveNotes() {
         for tile in tiles.values where tile.isLive {
             guard let note = tile.content as? NoteTile else { continue }
             note.prepareMotionPreview()
@@ -2809,8 +2843,8 @@ final class CanvasView: NSScrollView {
             geometryDirty = false
             objectsMoved()
         }
-        // Mid-pinch, LOD flips wait for the gesture to end.
-        if !magnifying {
+        // Mid-pinch and mid-flight, LOD flips wait for the end.
+        if !magnifying, flight == nil {
             let closed = remote?.mirror.availability == .closed
             let scale = magnification
             let holder = focusedTile
