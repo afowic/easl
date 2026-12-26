@@ -1,6 +1,7 @@
 package measure
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -41,6 +42,10 @@ func RefOf(props map[string]any) string {
 // ResolveRef is RefSource.resolve: ref in the repository of boardRoot, falling back to
 // lastKnownSha ("" for none) once the ref is gone. Errors are *RefFailure.
 func ResolveRef(ref, lastKnownSha, boardRoot string) (*RefSource, error) {
+	return ResolveRefContext(context.Background(), ref, lastKnownSha, boardRoot)
+}
+
+func ResolveRefContext(ctx context.Context, ref, lastKnownSha, boardRoot string) (*RefSource, error) {
 	if !IsRevision(ref) {
 		return nil, &RefFailure{Kind: "notRevision", Ref: ref}
 	}
@@ -49,28 +54,18 @@ func ResolveRef(ref, lastKnownSha, boardRoot string) (*RefSource, error) {
 	if here == nil {
 		return nil, &RefFailure{Kind: "notRepository", Ref: ref}
 	}
-	source := &RefSource{Ref: ref}
-	resolved := false
-	if live := LiveWorktree(ref, here); live != nil {
-		if sha, ok := revCommit("HEAD", live.Toplevel); ok {
-			source.SHA, source.State, source.Worktree, resolved = sha, "live", live.Toplevel, true
-		}
+	target, err := resolveRefTarget(ref, lastKnownSha, here, func(revision string, dir *Worktree) (string, error) {
+		sha, _ := revCommit(ctx, revision, dir.Toplevel)
+		return sha, nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	if !resolved {
-		if sha, ok := revCommit(ref, here.Toplevel); ok {
-			source.SHA, source.State, resolved = sha, "objects", true
-		}
-	}
-	if !resolved {
-		if lastKnownSha == "" || !IsRevision(lastKnownSha) {
-			return nil, &RefFailure{Kind: "unknownRef", Ref: ref}
-		}
-		sha, ok := revCommit(lastKnownSha, here.Toplevel)
-		if !ok {
-			return nil, &RefFailure{Kind: "unknownRef", Ref: ref}
-		}
-		source.SHA = sha
-		if merge, ok := mergeCommit(sha, here.DefaultBranch(), here.Toplevel); ok {
+	source := &RefSource{Ref: ref, SHA: target.sha, State: "objects"}
+	if target.live != nil {
+		source.State, source.Worktree = "live", target.live.Toplevel
+	} else if target.fallback {
+		if merge, ok := mergeCommit(ctx, target.sha, here.DefaultBranch(), here.Toplevel); ok {
 			source.State, source.Merge = "merged", merge
 		} else {
 			source.State = "missing"
@@ -82,19 +77,43 @@ func ResolveRef(ref, lastKnownSha, boardRoot string) (*RefSource, error) {
 	case "merged":
 		source.Commit = new(source.Merge)
 	}
-	checkout := WorktreeContaining(board)
-	if source.Worktree == "" || checkout == nil {
-		source.Root, source.Toplevel = board, board
-		if checkout != nil {
-			source.Toplevel = checkout.Toplevel
-		}
+	if source.Worktree == "" {
+		source.Root, source.Toplevel = board, here.Toplevel
 		return source, nil
 	}
 	source.Root, source.Toplevel = source.Worktree, source.Worktree
-	if place, ok := checkout.RelativePath(board); ok {
+	if place, ok := here.RelativePath(board); ok {
 		source.Root = filepath.Join(source.Worktree, place)
 	}
 	return source, nil
+}
+
+type refTarget struct {
+	sha      string
+	live     *Worktree
+	fallback bool
+}
+
+// resolveRefTarget locates the commit and live worktree without classifying branch ancestry.
+// A lookup returns an empty SHA when the revision can't be resolved.
+func resolveRefTarget(ref, lastKnownSha string, here *Worktree, commit func(string, *Worktree) (string, error)) (refTarget, error) {
+	if live := LiveWorktree(ref, here); live != nil {
+		sha, err := commit("HEAD", live)
+		if sha != "" || err != nil {
+			return refTarget{sha: sha, live: live}, err
+		}
+	}
+	sha, err := commit(ref, here)
+	if sha != "" || err != nil {
+		return refTarget{sha: sha}, err
+	}
+	if IsRevision(lastKnownSha) {
+		sha, err := commit(lastKnownSha, here)
+		if sha != "" || err != nil {
+			return refTarget{sha: sha, fallback: true}, err
+		}
+	}
+	return refTarget{}, &RefFailure{Kind: "unknownRef", Ref: ref}
 }
 
 // DescribeRefFailure is RefSource.describe: why a ref can't be read, in the API's words.
@@ -171,8 +190,8 @@ func (s *RefSource) Fence(f Fence) Fence {
 	return f
 }
 
-func revCommit(revision, dir string) (string, bool) {
-	data, err := RunGit([]string{"rev-parse", "--verify", "--quiet", "--end-of-options", revision + "^{commit}"}, dir, nil, 0, 0)
+func revCommit(ctx context.Context, revision, dir string) (string, bool) {
+	data, err := RunGitContext(ctx, []string{"rev-parse", "--verify", "--quiet", "--end-of-options", revision + "^{commit}"}, dir, nil, 128, 0)
 	if err != nil {
 		return "", false
 	}
@@ -180,21 +199,21 @@ func revCommit(revision, dir string) (string, bool) {
 	return sha, sha != ""
 }
 
-func mergeCommit(sha, branch, dir string) (string, bool) {
+func mergeCommit(ctx context.Context, sha, branch, dir string) (string, bool) {
 	if branch == "" {
 		return "", false
 	}
-	tip, ok := revCommit(branch, dir)
+	tip, ok := revCommit(ctx, branch, dir)
 	if !ok {
 		return "", false
 	}
-	if _, err := RunGit([]string{"merge-base", "--is-ancestor", sha, tip}, dir, nil, 0, 0); err != nil {
+	if _, err := RunGitContext(ctx, []string{"merge-base", "--is-ancestor", sha, tip}, dir, nil, 0, 0); err != nil {
 		return "", false
 	}
 	if sha == tip {
 		return sha, true
 	}
-	data, err := RunGit([]string{"rev-list", "--first-parent", "--ancestry-path", "--reverse", "--parents", sha + ".." + tip}, dir, nil, 0, 0)
+	data, err := RunGitContext(ctx, []string{"rev-list", "--first-parent", "--ancestry-path", "--reverse", "--parents", sha + ".." + tip}, dir, nil, sourceMaxOutput, 0)
 	if err != nil || !utf8.Valid(data) {
 		return "", false
 	}
@@ -223,13 +242,13 @@ type LinkReading struct {
 }
 
 // ReadingFor is Board.linkSource(props:): props' link root, or its ref resolved now.
-func ReadingFor(props map[string]any, boardRoot string) LinkReading {
+func ReadingFor(ctx context.Context, props map[string]any, boardRoot string) LinkReading {
 	ref := RefOf(props)
 	if ref == "" {
 		return LinkReading{Root: LinkRoot(props, boardRoot), Board: boardRoot}
 	}
 	refSha, _ := props["refSha"].(string)
-	source, err := ResolveRef(ref, refSha, boardRoot)
+	source, err := ResolveRefContext(ctx, ref, refSha, boardRoot)
 	if err != nil {
 		return LinkReading{Root: boardRoot, Board: boardRoot, FailedRef: ref}
 	}
@@ -245,6 +264,10 @@ func LinkRoot(props map[string]any, boardRoot string) string {
 		return boardRoot
 	}
 	value, _ := props["root"].(string)
+	return linkRoot(value, boardRoot)
+}
+
+func linkRoot(value, boardRoot string) string {
 	if value == "" {
 		return boardRoot
 	}
@@ -276,31 +299,21 @@ func (r LinkReading) Fence(f Fence) Fence {
 	return f
 }
 
-// CodeExcerptSource is the code tile's range read as object.get's rangeStatus reads it: through
-// its ref when it has one (a ref that can't be read is a missing excerpt saying why).
-func CodeExcerptSource(fence Fence, props map[string]any, boardRoot string) Excerpt {
-	ref := RefOf(props)
-	if ref == "" {
-		return ExcerptFor(fence, boardRoot, nil, nil)
-	}
-	refSha, _ := props["refSha"].(string)
-	source, err := ResolveRef(ref, refSha, boardRoot)
-	if err != nil {
-		path := ""
-		if fence.Path != nil {
-			path = *fence.Path
-		}
-		return Excerpt{Path: path, Lines: []string{}, Status: stale(DescribeRefFailure(err, ref)), Missing: true}
-	}
-	return ExcerptFor(source.Fence(fence), source.Root, nil, nil)
-}
-
 // CodeRangeStatus is object.get's `rangeStatus` for a code tile whose range anchors (without
 // the app's live tile): ok false for one that doesn't (CodeAnchor.fence nil).
 func CodeRangeStatus(props map[string]any, boardRoot string) (map[string]any, bool) {
+	return (*CodeSnapshot)(nil).RangeStatus(props, boardRoot)
+}
+
+func (s *CodeSnapshot) RangeStatus(props map[string]any, boardRoot string) (map[string]any, bool) {
 	fence, ok := CodeAnchorFence(props)
 	if !ok {
 		return nil, false
 	}
-	return CodeExcerptSource(fence, props, boardRoot).StatusJSON(), true
+	text, err := s.RangeText(props, boardRoot)
+	if err != nil {
+		return excerptFailure(*fence.Path, fence.Commit, nil, err).StatusJSON(), true
+	}
+	resolved := ResolveAnchor(fence, NoteLines(text), nil, nil)
+	return (Excerpt{Range: resolved.Range, Status: resolved.Status}).StatusJSON(), true
 }

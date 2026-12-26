@@ -2,6 +2,7 @@ package router
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"image"
 	"image/jpeg"
@@ -100,8 +101,10 @@ func (c *gateClient) Send(v any) bool {
 	return true
 }
 
-func (c *gateClient) IsOpen() bool          { return true }
-func (c *gateClient) Done() <-chan struct{} { return nil }
+func (c *gateClient) IsOpen() bool             { return true }
+func (c *gateClient) Done() <-chan struct{}    { return nil }
+func (c *gateClient) Go(f func()) bool         { go f(); return true }
+func (c *gateClient) Context() context.Context { return context.Background() }
 
 func TestHTMLMeasureReturnsTheClientSizeWithoutLockingTheBoard(t *testing.T) {
 	f := newFixture(t)
@@ -386,6 +389,35 @@ func TestViewRenderWritesTheDaemonFileAndRelaysTargetErrors(t *testing.T) {
 	}
 }
 
+func TestViewSnapshotWritesTheClientsPictureOnThisHost(t *testing.T) {
+	f := newFixture(t)
+	picture := pixelAnswer()
+	viewport := map[string]any{"rect": map[string]any{"x": 0.0, "y": 0.0, "w": 800.0, "h": 600.0}, "zoom": 1.0}
+	picture["result"].(map[string]any)["viewport"] = viewport
+	app := &scriptedClient{router: f.router, replies: []map[string]any{
+		picture, {"ok": true, "result": map[string]any{"path": "/elsewhere/window.png"}},
+	}}
+	attachApp(f, app, map[string]any{"app": "0.3.0", "host": "laptop", "serves": []any{"view.snapshot"}})
+	out := filepath.Join(t.TempDir(), "window.png")
+	want := map[string]any{
+		"path": out, "format": "png", "width": 1.0, "height": 1.0, "viewport": viewport, "scale": 2.0, "objects": []any{},
+	}
+	if got := f.result("view.snapshot", map[string]any{"board": f.board.ID(), "out": out}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("snapshot = %v", got)
+	}
+	if data, err := os.ReadFile(out); err != nil || base64.StdEncoding.EncodeToString(data) != pixelPNG {
+		t.Fatalf("wrote %d bytes, err %v", len(data), err)
+	}
+	asked := []map[string]any{{"board": f.board.ID(), "inline": true, "format": "png"}}
+	if !reflect.DeepEqual(askedParams(app), asked) {
+		t.Fatalf("asked %v", askedParams(app))
+	}
+	code, message := errorOf(f.call("view.snapshot", map[string]any{"board": f.board.ID()}))
+	if code != "internal" || !strings.Contains(message, "answered view.snapshot with no image data") {
+		t.Fatalf("a file on another machine: %s %s", code, message)
+	}
+}
+
 func TestViewRenderRoutesNamedBrowserToItsDrawingClient(t *testing.T) {
 	f := newFixture(t)
 	home := &scriptedClient{router: f.router, replies: []map[string]any{pixelAnswer(), pixelAnswer()}}
@@ -493,6 +525,26 @@ func jpegBytes(t *testing.T) []byte {
 		t.Fatal(err)
 	}
 	return buf.Bytes()
+}
+
+func TestRenderGoesToAPartialRendererOnlyWhileNoClientDrawsEverything(t *testing.T) {
+	f := newFixture(t)
+	id := idOf(f.result("object.create", note(0, map[string]any{"markdown": "draw"})))
+	partial := &scriptedClient{router: f.router, replies: []map[string]any{pixelAnswer(), pixelAnswer()}}
+	full := &scriptedClient{router: f.router, replies: []map[string]any{pixelAnswer()}}
+	attachApp(f, full, map[string]any{"serves": []any{"view.render"}})
+	focused := map[string]any{"serves": []any{"view.render.partial"}, "focused": f.board.ID()}
+	attachApp(f, partial, focused)
+	render := func() { f.result("view.render", map[string]any{"target": id, "inline": true}) }
+	render()
+	if len(full.asked) != 1 || len(partial.asked) != 0 {
+		t.Fatalf("the focused partial renderer took a request: full %d, partial %d", len(full.asked), len(partial.asked))
+	}
+	attachApp(f, full, map[string]any{"serves": []any{"view.get"}})
+	render()
+	if len(full.asked) != 1 || len(partial.asked) != 1 || partial.asked[0]["method"] != "view.render" {
+		t.Fatalf("full %d, partial %v", len(full.asked), partial.asked)
+	}
 }
 
 func TestClientListReportsAttachedClients(t *testing.T) {

@@ -42,7 +42,7 @@ func TestCloseInvalidatesASaveAlreadyWaitingToSnapshotTheOldBoard(t *testing.T) 
 		reg.Mu.Unlock()
 		t.Fatal(err)
 	}
-	original := old.Create(model.Note, map[string]any{"markdown": "original"}, &model.Frame{X: 0, Y: 0, W: 200, H: 100}, "", "")
+	original, _ := old.Create(model.Note, map[string]any{"markdown": "original"}, &model.Frame{X: 0, Y: 0, W: 200, H: 100}, "", "")
 	reg.Mu.Unlock()
 	select {
 	case <-gate.attempted:
@@ -50,7 +50,7 @@ func TestCloseInvalidatesASaveAlreadyWaitingToSnapshotTheOldBoard(t *testing.T) 
 		t.Fatal("the old board's save did not leave the debounce queue")
 	}
 	reg.Mu.Lock()
-	if err := reg.Close(old.ID(), nil); err != nil {
+	if err := reg.Close(old.ID(), nil, nil); err != nil {
 		reg.Mu.Unlock()
 		t.Fatal(err)
 	}
@@ -59,8 +59,8 @@ func TestCloseInvalidatesASaveAlreadyWaitingToSnapshotTheOldBoard(t *testing.T) 
 		reg.Mu.Unlock()
 		t.Fatal(err)
 	}
-	fresh := reopened.Create(model.Note, map[string]any{"markdown": "reopened"}, &model.Frame{X: 300, Y: 0, W: 200, H: 100}, "", "")
-	stale := old.Create(model.Note, map[string]any{"markdown": "stale"}, &model.Frame{X: 600, Y: 0, W: 200, H: 100}, "", "")
+	fresh, _ := reopened.Create(model.Note, map[string]any{"markdown": "reopened"}, &model.Frame{X: 300, Y: 0, W: 200, H: 100}, "", "")
+	stale, _ := old.Create(model.Note, map[string]any{"markdown": "stale"}, &model.Frame{X: 600, Y: 0, W: 200, H: 100}, "", "")
 	reg.Mu.Unlock()
 	close(gate.proceed)
 	reg.Flush()

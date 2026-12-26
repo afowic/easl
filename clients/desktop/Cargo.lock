@@ -719,6 +719,12 @@ checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
 
 [[package]]
 name = "cfg_aliases"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd16c4719339c4530435d38e511904438d07cce7950afa3718a84ac36c10e89e"
+
+[[package]]
+name = "cfg_aliases"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
@@ -762,7 +768,7 @@ dependencies = [
 [[package]]
 name = "collections"
 version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed?rev=d62d34e7670e83f6972ce583a54530bab66e8d9e#d62d34e7670e83f6972ce583a54530bab66e8d9e"
+source = "git+https://github.com/twaldin/zed?rev=c73bea9293780c5094df064b79d58c0d07f64038#c73bea9293780c5094df064b79d58c0d07f64038"
 dependencies = [
  "gpui_util",
  "indexmap",
@@ -1026,7 +1032,7 @@ dependencies = [
 [[package]]
 name = "derive_refineable"
 version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed?rev=d62d34e7670e83f6972ce583a54530bab66e8d9e#d62d34e7670e83f6972ce583a54530bab66e8d9e"
+source = "git+https://github.com/twaldin/zed?rev=c73bea9293780c5094df064b79d58c0d07f64038#c73bea9293780c5094df064b79d58c0d07f64038"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1137,13 +1143,42 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "easl-desktop"
-version = "0.1.0"
+version = "0.3.1"
 dependencies = [
+ "base64",
+ "block2 0.6.2",
+ "futures-channel",
  "gpui",
  "gpui_platform",
+ "gpui_wgpu",
+ "image",
+ "libc",
+ "objc2 0.6.3",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "objc2-user-notifications",
+ "oxideav-h264",
+ "portable-pty",
+ "raw-window-handle",
+ "regex",
+ "rustix",
+ "semver",
  "serde",
  "serde_json",
+ "sha2",
  "smol",
+ "tempfile",
+ "unicode-segmentation",
+ "vt100",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+ "windows 0.62.2",
+ "windows-registry",
+ "windows-sys 0.61.2",
+ "x11rb",
+ "xkbcommon",
+ "zbus",
 ]
 
 [[package]]
@@ -1163,7 +1198,7 @@ dependencies = [
  "rustc_version",
  "toml 0.9.8",
  "vswhom",
- "winreg",
+ "winreg 0.55.0",
 ]
 
 [[package]]
@@ -1731,7 +1766,7 @@ dependencies = [
 [[package]]
 name = "gpui"
 version = "0.2.2"
-source = "git+https://github.com/zed-industries/zed?rev=d62d34e7670e83f6972ce583a54530bab66e8d9e#d62d34e7670e83f6972ce583a54530bab66e8d9e"
+source = "git+https://github.com/twaldin/zed?rev=c73bea9293780c5094df064b79d58c0d07f64038#c73bea9293780c5094df064b79d58c0d07f64038"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -1796,7 +1831,7 @@ dependencies = [
 [[package]]
 name = "gpui_apple"
 version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed?rev=d62d34e7670e83f6972ce583a54530bab66e8d9e#d62d34e7670e83f6972ce583a54530bab66e8d9e"
+source = "git+https://github.com/twaldin/zed?rev=c73bea9293780c5094df064b79d58c0d07f64038#c73bea9293780c5094df064b79d58c0d07f64038"
 dependencies = [
  "anyhow",
  "async-task",
@@ -1835,7 +1870,7 @@ dependencies = [
 [[package]]
 name = "gpui_ios"
 version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed?rev=d62d34e7670e83f6972ce583a54530bab66e8d9e#d62d34e7670e83f6972ce583a54530bab66e8d9e"
+source = "git+https://github.com/twaldin/zed?rev=c73bea9293780c5094df064b79d58c0d07f64038#c73bea9293780c5094df064b79d58c0d07f64038"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -1856,7 +1891,7 @@ dependencies = [
 [[package]]
 name = "gpui_linux"
 version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed?rev=d62d34e7670e83f6972ce583a54530bab66e8d9e#d62d34e7670e83f6972ce583a54530bab66e8d9e"
+source = "git+https://github.com/twaldin/zed?rev=c73bea9293780c5094df064b79d58c0d07f64038#c73bea9293780c5094df064b79d58c0d07f64038"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -1900,7 +1935,7 @@ dependencies = [
 [[package]]
 name = "gpui_macos"
 version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed?rev=d62d34e7670e83f6972ce583a54530bab66e8d9e#d62d34e7670e83f6972ce583a54530bab66e8d9e"
+source = "git+https://github.com/twaldin/zed?rev=c73bea9293780c5094df064b79d58c0d07f64038#c73bea9293780c5094df064b79d58c0d07f64038"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -1941,7 +1976,7 @@ dependencies = [
 [[package]]
 name = "gpui_macros"
 version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed?rev=d62d34e7670e83f6972ce583a54530bab66e8d9e#d62d34e7670e83f6972ce583a54530bab66e8d9e"
+source = "git+https://github.com/twaldin/zed?rev=c73bea9293780c5094df064b79d58c0d07f64038#c73bea9293780c5094df064b79d58c0d07f64038"
 dependencies = [
  "heck 0.5.0",
  "proc-macro2",
@@ -1952,7 +1987,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform"
 version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed?rev=d62d34e7670e83f6972ce583a54530bab66e8d9e#d62d34e7670e83f6972ce583a54530bab66e8d9e"
+source = "git+https://github.com/twaldin/zed?rev=c73bea9293780c5094df064b79d58c0d07f64038#c73bea9293780c5094df064b79d58c0d07f64038"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",
@@ -1967,7 +2002,7 @@ dependencies = [
 [[package]]
 name = "gpui_shared_string"
 version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed?rev=d62d34e7670e83f6972ce583a54530bab66e8d9e#d62d34e7670e83f6972ce583a54530bab66e8d9e"
+source = "git+https://github.com/twaldin/zed?rev=c73bea9293780c5094df064b79d58c0d07f64038#c73bea9293780c5094df064b79d58c0d07f64038"
 dependencies = [
  "schemars",
  "serde",
@@ -1977,7 +2012,7 @@ dependencies = [
 [[package]]
 name = "gpui_util"
 version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed?rev=d62d34e7670e83f6972ce583a54530bab66e8d9e#d62d34e7670e83f6972ce583a54530bab66e8d9e"
+source = "git+https://github.com/twaldin/zed?rev=c73bea9293780c5094df064b79d58c0d07f64038#c73bea9293780c5094df064b79d58c0d07f64038"
 dependencies = [
  "anyhow",
  "log",
@@ -1987,7 +2022,7 @@ dependencies = [
 [[package]]
 name = "gpui_web"
 version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed?rev=d62d34e7670e83f6972ce583a54530bab66e8d9e#d62d34e7670e83f6972ce583a54530bab66e8d9e"
+source = "git+https://github.com/twaldin/zed?rev=c73bea9293780c5094df064b79d58c0d07f64038#c73bea9293780c5094df064b79d58c0d07f64038"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -2015,7 +2050,7 @@ dependencies = [
 [[package]]
 name = "gpui_wgpu"
 version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed?rev=d62d34e7670e83f6972ce583a54530bab66e8d9e#d62d34e7670e83f6972ce583a54530bab66e8d9e"
+source = "git+https://github.com/twaldin/zed?rev=c73bea9293780c5094df064b79d58c0d07f64038#c73bea9293780c5094df064b79d58c0d07f64038"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -2024,6 +2059,7 @@ dependencies = [
  "etagere",
  "gpui",
  "gpui_util",
+ "image",
  "itertools",
  "js-sys",
  "log",
@@ -2042,7 +2078,7 @@ dependencies = [
 [[package]]
 name = "gpui_windows"
 version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed?rev=d62d34e7670e83f6972ce583a54530bab66e8d9e#d62d34e7670e83f6972ce583a54530bab66e8d9e"
+source = "git+https://github.com/twaldin/zed?rev=c73bea9293780c5094df064b79d58c0d07f64038#c73bea9293780c5094df064b79d58c0d07f64038"
 dependencies = [
  "accesskit",
  "accesskit_windows",
@@ -2225,7 +2261,7 @@ dependencies = [
 [[package]]
 name = "http_client"
 version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed?rev=d62d34e7670e83f6972ce583a54530bab66e8d9e#d62d34e7670e83f6972ce583a54530bab66e8d9e"
+source = "git+https://github.com/twaldin/zed?rev=c73bea9293780c5094df064b79d58c0d07f64038#c73bea9293780c5094df064b79d58c0d07f64038"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2854,7 +2890,7 @@ dependencies = [
  "bit-set",
  "bitflags 2.13.1",
  "cfg-if",
- "cfg_aliases",
+ "cfg_aliases 0.2.2",
  "codespan-reporting",
  "half",
  "hashbrown 0.17.1",
@@ -2895,6 +2931,18 @@ name = "new_debug_unreachable"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
+
+[[package]]
+name = "nix"
+version = "0.28.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab2156c4fce2f8df6c499cc1c763e4394b7482525bf2a9701c9d79d215f519e4"
+dependencies = [
+ "bitflags 2.13.1",
+ "cfg-if",
+ "cfg_aliases 0.1.1",
+ "libc",
+]
 
 [[package]]
 name = "nom"
@@ -3407,6 +3455,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxideav-core"
+version = "0.1.44"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c7b2a6947a75b82bf8acc0e04caf64d3a7d97a77475bc79f7ea58e810e4c10da"
+dependencies = [
+ "bytemuck",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "oxideav-h264"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2e181447b06eaf0400b4dfe7a8d1d74f4b9df5b13da987f3be040f2ce33c180"
+dependencies = [
+ "oxideav-core",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3641,6 +3710,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8a2f0d8d040d7848a709caf78912debcc3f33ee4b3cac47d73d1e1069e83507"
 dependencies = [
  "portable-atomic",
+]
+
+[[package]]
+name = "portable-pty"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b4a596a2b3d2752d94f51fac2d4a96737b8705dddd311a32b9af47211f08671e"
+dependencies = [
+ "anyhow",
+ "bitflags 1.3.2",
+ "downcast-rs",
+ "filedescriptor",
+ "lazy_static",
+ "libc",
+ "log",
+ "nix",
+ "serial2",
+ "shared_library",
+ "shell-words",
+ "winapi",
+ "winreg 0.10.1",
 ]
 
 [[package]]
@@ -4012,7 +4102,7 @@ dependencies = [
 [[package]]
 name = "refineable"
 version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed?rev=d62d34e7670e83f6972ce583a54530bab66e8d9e#d62d34e7670e83f6972ce583a54530bab66e8d9e"
+source = "git+https://github.com/twaldin/zed?rev=c73bea9293780c5094df064b79d58c0d07f64038#c73bea9293780c5094df064b79d58c0d07f64038"
 dependencies = [
  "derive_refineable",
 ]
@@ -4158,7 +4248,7 @@ dependencies = [
 [[package]]
 name = "scheduler"
 version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed?rev=d62d34e7670e83f6972ce583a54530bab66e8d9e#d62d34e7670e83f6972ce583a54530bab66e8d9e"
+source = "git+https://github.com/twaldin/zed?rev=c73bea9293780c5094df064b79d58c0d07f64038#c73bea9293780c5094df064b79d58c0d07f64038"
 dependencies = [
  "async-task",
  "backtrace",
@@ -4338,6 +4428,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "serial2"
+version = "0.2.40"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e087a5520aa9f127dd61c694d679370e9eef3c3e44dd3888cff7bb5fd31f571"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "sha1_smol"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4353,6 +4454,22 @@ dependencies = [
  "cpufeatures",
  "digest",
 ]
+
+[[package]]
+name = "shared_library"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a9e7e0f2bfae24d8a5b5a66c5b257a83c7412304311512a0c054cd5e619da11"
+dependencies = [
+ "lazy_static",
+ "libc",
+]
+
+[[package]]
+name = "shell-words"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc6fe69c597f9c37bfeeeeeb33da3530379845f10be461a66d16d03eca2ded77"
 
 [[package]]
 name = "shlex"
@@ -4544,7 +4661,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "sum_tree"
 version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed?rev=d62d34e7670e83f6972ce583a54530bab66e8d9e#d62d34e7670e83f6972ce583a54530bab66e8d9e"
+source = "git+https://github.com/twaldin/zed?rev=c73bea9293780c5094df064b79d58c0d07f64038#c73bea9293780c5094df064b79d58c0d07f64038"
 dependencies = [
  "heapless",
  "rayon",
@@ -5123,6 +5240,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "vt100"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "054ff75fb8fa83e609e685106df4faeffdf3a735d3c74ebce97ec557d5d36fd9"
+dependencies = [
+ "itoa",
+ "unicode-width",
+ "vte",
+]
+
+[[package]]
+name = "vte"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5924018406ce0063cd67f8e008104968b74b563ee1b85dde3ed1f7cb87d3dbd"
+dependencies = [
+ "arrayvec",
+ "memchr",
+]
+
+[[package]]
 name = "waker-fn"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5386,7 +5524,7 @@ dependencies = [
  "bitflags 2.13.1",
  "bytemuck",
  "cfg-if",
- "cfg_aliases",
+ "cfg_aliases 0.2.2",
  "document-features",
  "hashbrown 0.17.1",
  "js-sys",
@@ -5415,7 +5553,7 @@ dependencies = [
  "bit-vec",
  "bitflags 2.13.1",
  "bytemuck",
- "cfg_aliases",
+ "cfg_aliases 0.2.2",
  "document-features",
  "hashbrown 0.17.1",
  "indexmap",
@@ -5493,7 +5631,7 @@ dependencies = [
  "block2 0.6.2",
  "bytemuck",
  "cfg-if",
- "cfg_aliases",
+ "cfg_aliases 0.2.2",
  "glow",
  "glutin_wgl_sys",
  "gpu-allocator",
@@ -5993,6 +6131,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ee1708bef14716a11bae175f579062d4554d95be2c6829f518df847b7b3fdd0"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "winreg"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "80d0f4e272c85def139476380b12f9ac60926689dd2e01d4923222f40580869d"
+dependencies = [
+ "winapi",
 ]
 
 [[package]]
@@ -6514,7 +6661,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 [[package]]
 name = "ztracing"
 version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed?rev=d62d34e7670e83f6972ce583a54530bab66e8d9e#d62d34e7670e83f6972ce583a54530bab66e8d9e"
+source = "git+https://github.com/twaldin/zed?rev=c73bea9293780c5094df064b79d58c0d07f64038#c73bea9293780c5094df064b79d58c0d07f64038"
 dependencies = [
  "tracing",
  "ztracing_macro",
@@ -6523,7 +6670,7 @@ dependencies = [
 [[package]]
 name = "ztracing_macro"
 version = "0.1.0"
-source = "git+https://github.com/zed-industries/zed?rev=d62d34e7670e83f6972ce583a54530bab66e8d9e#d62d34e7670e83f6972ce583a54530bab66e8d9e"
+source = "git+https://github.com/twaldin/zed?rev=c73bea9293780c5094df064b79d58c0d07f64038#c73bea9293780c5094df064b79d58c0d07f64038"
 
 [[package]]
 name = "zune-core"

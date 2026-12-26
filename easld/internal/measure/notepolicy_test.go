@@ -13,7 +13,7 @@ import (
 
 const outsideMarker = "DO_NOT_SHOW_OUTSIDE_HOST_68c1"
 
-func TestNoteReadsRefuseOutsidePathsAndKeepCodeReads(t *testing.T) {
+func TestNoteAndCodeRangeReadsRefuseOutsidePaths(t *testing.T) {
 	parent := t.TempDir()
 	board := filepath.Join(parent, "board")
 	if err := os.MkdirAll(board, 0o755); err != nil {
@@ -40,12 +40,8 @@ func TestNoteReadsRefuseOutsidePathsAndKeepCodeReads(t *testing.T) {
 		t.Fatalf("a source root without board authorization read text: %+v", unbound)
 	}
 
-	code := ExcerptFor(ParseFenceInfo("rs file="+outside+"#L1"), board, nil, nil)
-	if !reflect.DeepEqual(code.Lines, []string{outsideMarker}) || code.Status.Kind != "exact" {
-		t.Fatalf("code tile read %+v", code)
-	}
 	status, ok := CodeRangeStatus(map[string]any{"path": outside, "range": model.LineRange{Start: 1, End: 1}.JSON()}, board)
-	if !ok || status["state"] != "live" || status["reason"] != nil {
+	if !ok || status["state"] != "stale" || status["reason"] != pathRefused || status["range"] != nil {
 		t.Fatalf("code range status %v %v", ok, status)
 	}
 
@@ -87,7 +83,7 @@ func TestSwappedDirectoryCannotRedirectANoteRead(t *testing.T) {
 	if err := os.WriteFile(file, []byte("safe\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	data, err := readRegular(file)
+	data, err := readRegular(file, 0)
 	if err != nil || string(data) != "safe\n" {
 		t.Fatalf("before swap %q %v", data, err)
 	}
@@ -104,7 +100,7 @@ func TestSwappedDirectoryCannotRedirectANoteRead(t *testing.T) {
 	if err := os.Symlink(outside, pkg); err != nil {
 		t.Fatal(err)
 	}
-	data, err = readRegular(file)
+	data, err = readRegular(file, 0)
 	var se *SourceError
 	if err == nil || !errors.As(err, &se) || se.Kind != "refused" || strings.Contains(string(data), outsideMarker) {
 		t.Fatalf("after swap %q %v", data, err)
@@ -150,7 +146,7 @@ func TestNotePolicyKeepsWorktreesPinsAndOverrides(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(wt, "board", "inside.rs"), []byte("worktree line\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	live := ReadingFor(map[string]any{"ref": "feature"}, board)
+	live := ReadingFor(t.Context(), map[string]any{"ref": "feature"}, board)
 	if live.Board != board {
 		t.Fatalf("ref reading board %s", live.Board)
 	}

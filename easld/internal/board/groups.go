@@ -52,6 +52,29 @@ func groupMembers(o model.Object) []string {
 	return spec.Members
 }
 
+// MoveGroup translates a group's members and any group frames that cannot be derived from them.
+func (b *Board) MoveGroup(group model.Object, rev *int, frame model.Frame, caller string) (model.Object, error) {
+	if err := checkWriteRevision(group, rev); err != nil {
+		return group, err
+	}
+	dx, dy := frame.X-group.Frame.X, frame.Y-group.Frame.Y
+	if dx == 0 && dy == 0 {
+		return group, nil
+	}
+	moved := group
+	err := b.Atomically(func() error {
+		if _, err := b.Translate([]string{group.ID}, dx, dy, caller); err != nil {
+			return err
+		}
+		moved = b.objects[group.ID]
+		if moved.Frame.X == group.Frame.X && moved.Frame.Y == group.Frame.Y {
+			return Conflict("group %s did not move after refitting its members", group.ID)
+		}
+		return nil
+	})
+	return moved, err
+}
+
 // refitGroups re-bounds every group listing id, recursively, as part of the caller's change.
 func (b *Board) refitGroups(id string, actor Actor, caller string, visited map[string]bool) {
 	if b.history.replaying {
@@ -61,12 +84,20 @@ func (b *Board) refitGroups(id string, actor Actor, caller string, visited map[s
 		b.pendingRefits = append(b.pendingRefits, refit{id, actor, caller})
 		return
 	}
-	var parents []model.Object
-	for _, gid := range b.sortedIDs() {
-		g := b.objects[gid]
-		if g.Type == model.Group && !visited[g.ID] && contains(groupMembers(g), id) {
-			parents = append(parents, g)
+	direct := b.memberGroups[id]
+	if len(direct) == 0 {
+		return
+	}
+	var gids []string
+	for gid := range direct {
+		if !visited[gid] {
+			gids = append(gids, gid)
 		}
+	}
+	sort.Strings(gids)
+	parents := make([]model.Object, 0, len(gids))
+	for _, gid := range gids {
+		parents = append(parents, b.objects[gid])
 	}
 	for _, g := range parents {
 		frame, ok := b.fittedFrame(g)
@@ -104,23 +135,48 @@ func (b *Board) deferringRefits(body func() error) error {
 	return body()
 }
 
-// GroupsContaining is the groups (transitively) listing id, sorted.
-func (b *Board) GroupsContaining(id string) []string {
-	var found []string
-	queue := []string{id}
-	for len(queue) > 0 {
-		next := queue[len(queue)-1]
-		queue = queue[:len(queue)-1]
-		for _, gid := range b.sortedIDs() {
-			g := b.objects[gid]
-			if g.Type == model.Group && !contains(found, gid) && contains(groupMembers(g), next) {
-				found = append(found, gid)
-				queue = append(queue, gid)
+// refitStored fits each group to its members as a board file loads them: its frame alone, with
+// no revision, stamp or step, groups around groups after them, eight passes at most. Inside a
+// write running (Sending), each group it refits is kept to be put back.
+func (b *Board) refitStored() {
+	gids := sortedKeys(b.groups)
+	for range 8 {
+		changed := false
+		for _, id := range gids {
+			g := b.objects[id]
+			if f, ok := b.fittedFrame(g); ok && f != g.Frame && finite(f) {
+				b.touch(id)
+				was := g
+				g.Frame = f
+				b.indexed(&was, &g)
+				b.objects[id] = g
+				changed = true
 			}
 		}
+		if !changed {
+			break
+		}
+		b.edits++
 	}
-	sort.Strings(found)
-	return found
+}
+
+// GroupsContaining is the groups (transitively) listing id, sorted.
+func (b *Board) GroupsContaining(id string) []string {
+	if len(b.memberGroups[id]) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	b.collectGroupAncestors(id, seen)
+	return sortedKeys(seen)
+}
+
+func (b *Board) collectGroupAncestors(id string, seen map[string]bool) {
+	for gid := range b.memberGroups[id] {
+		if !seen[gid] {
+			seen[gid] = true
+			b.collectGroupAncestors(gid, seen)
+		}
+	}
 }
 
 // --- keys (Board+Keys.swift) ---
@@ -151,9 +207,15 @@ func (b *Board) reindexKey(id string, old, new map[string]any) {
 		if len(b.keyHolders[before]) == 0 {
 			delete(b.keyHolders, before)
 		}
+		if strings.HasPrefix(before, branchKey) {
+			b.regionsLen -= valueLen(id) + 1
+		}
 	}
 	if hasAfter {
 		b.holders(after)[id] = true
+		if strings.HasPrefix(after, branchKey) {
+			b.regionsLen += valueLen(id) + 1
+		}
 	}
 }
 

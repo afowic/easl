@@ -18,6 +18,19 @@ const (
 	ImageCaptionHeight   = 24.0
 )
 
+func ImageContextPath(path string) bool {
+	ext := filepath.Ext(path)
+	if ext == "" || ext == filepath.Base(path) {
+		return false
+	}
+	switch strings.ToLower(ext) {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".heif", ".tif", ".tiff", ".bmp", ".svg", ".pdf":
+		return true
+	default:
+		return false
+	}
+}
+
 // NeedsApp is the failure for what only the app can measure: AppKit/TextKit text layout,
 // WebKit, image formats ImageIO decodes that easld doesn't parse. The router decides what
 // a call that needs it answers.
@@ -71,7 +84,7 @@ func FittedImage(w, h, maxWidth float64) (float64, float64) {
 // app's ImageIO/NSImage read (SVG, PDF, HEIC/AVIF, ICO, PSD, ICNS, JPEG 2000).
 func ImageNaturalSize(file string) (w, h float64, ok bool, err error) {
 	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(file), "."))
-	f, openErr := os.Open(file)
+	f, openErr := OpenRegular(file)
 	if openErr != nil {
 		return 0, 0, false, nil
 	}

@@ -1,0 +1,3 @@
+# Run in sh on the board's host, also from a Windows build.
+src/terminal_pty/stage_image.sh text eol=lf
+src/changes_git.sh text eol=lf

@@ -1,22 +1,70 @@
 name: CI
 
+# Nothing here builds or reads these paths; desktop.yml covers clients/desktop.
 on:
   push:
     branches: [main]
+    paths-ignore: &unrelated
+      - "clients/desktop/**"
+      - ".github/workflows/desktop.yml"
+      - ".github/workflows/desktop-release.yml"
+      - "docs/**"
+      - "CHANGELOG.md"
   pull_request:
+    paths-ignore: *unrelated
+
+# A new push to a pull request stops the run it replaces. Every main commit keeps its own run.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: true
 
 jobs:
+  # Nothing in the Mac suite builds, runs or reads easld. The `easld` job checks its generated files.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      mac: ${{ steps.files.outputs.mac }}
+    steps:
+      # A pull request is checked out merged into its base: the first parent. Its `base.sha` can be older.
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+      - id: files
+        env:
+          PUSHED_ONTO: ${{ github.event_name == 'push' && github.event.before || '' }}
+        run: |
+          if [ -n "$PUSHED_ONTO" ]; then git fetch --depth=1 origin "$PUSHED_ONTO"; fi
+          files=$(git diff --name-only --no-renames "${PUSHED_ONTO:-HEAD^1}" HEAD)
+          printf '%s\n' "$files"
+          mac=false
+          if grep -qvE '^(easld/|clients/desktop/|docs/|CHANGELOG\.md$|\.github/workflows/desktop)' <<< "$files"; then mac=true; fi
+          echo "mac=$mac" >> "$GITHUB_OUTPUT"
+
+  # The Mac suite runs as three jobs, one per build: the default build and its core tests, the native
+  # debug build, and the native release build.
   test:
+    needs: changes
+    if: needs.changes.outputs.mac == 'true'
     runs-on: xcode-27
     steps:
-      - uses: actions/checkout@v5
-      - uses: oven-sh/setup-bun@v2
+      - &checkout
+        uses: actions/checkout@v5
+      - &bun
+        uses: oven-sh/setup-bun@v2
         with:
           bun-version: '1.4.3'
-      - name: Select Swift 6.4
+      - &swift
+        name: Select Swift 6.4
         run: scripts/select-ci-swift.sh
+      - &swift-packages
+        name: Cache Swift package clones
+        uses: actions/cache@v5
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm/repositories
+          key: swift-packages-${{ hashFiles('Package.resolved') }}
+          restore-keys: swift-packages-
       - name: Build
-        run: swift build -j 2
+        run: swift build -j 3
       - name: Test
         env:
           EASL_CI_TIMING_REPORT_ONLY: "1"
@@ -26,10 +74,31 @@ jobs:
           cores=$(sysctl -n hw.ncpu)
           width=$((cores * 4))
           printf 'hw.ncpu: %s\nCore parallelization width: %s\n' "$cores" "$width"
-          swift run -j 2 CanvasCoreTests --experimental-maximum-parallelization-width "$width"
+          swift run -j 3 CanvasCoreTests --experimental-maximum-parallelization-width "$width"
+      - name: Native board zoom limit and diagonal scrolling regression
+        run: |
+          work=$(mktemp -d /tmp/easl-zoom.XXXXXX)
+          export EASL_DEV_HOME="$work/home" EASL_DEV_APP="$work/fixture.app"
+          trap 'status=$?; if [ "$status" -ne 0 ] && [ -f "$EASL_DEV_HOME/app.log" ]; then tail -80 "$EASL_DEV_HOME/app.log"; fi; scripts/dev.sh stop; rm -rf "$work"; exit "$status"' EXIT
+          mkdir -p "$EASL_DEV_HOME" "$work/board"
+          printf '%s\n' '{"dismissed":true}' > "$EASL_DEV_HOME/get-started.json"
+          EASL_BUNDLE_APP="$EASL_DEV_APP" scripts/bundle.sh
+          scripts/dev.sh start "$work/board"
+          python3 Tests/BoardZoom/run.py
+          python3 Tests/BoardDiagonalScroll/run.py
+
+  native:
+    needs: changes
+    if: needs.changes.outputs.mac == 'true'
+    runs-on: xcode-27
+    steps:
+      - *checkout
+      - *bun
+      - *swift
+      - *swift-packages
       - name: Native composer editing regression
         run: |
-          swift build --build-system native -j 2 --product Easl
+          swift build --build-system native -j 3 --product Easl
           python3 Tests/ComposerInput/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
       - name: Native composer delivery regression
         run: python3 Tests/ComposerDelivery/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
@@ -43,17 +112,6 @@ jobs:
         run: python3 Tests/MoveEscape/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
       - name: Native Hyper hover regression
         run: python3 Tests/HyperHover/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
-      - name: Native board zoom limit and diagonal scrolling regression
-        run: |
-          work=$(mktemp -d /tmp/easl-zoom.XXXXXX)
-          export EASL_DEV_HOME="$work/home" EASL_DEV_APP="$work/fixture.app"
-          trap 'status=$?; if [ "$status" -ne 0 ] && [ -f "$EASL_DEV_HOME/app.log" ]; then tail -80 "$EASL_DEV_HOME/app.log"; fi; scripts/dev.sh stop; rm -rf "$work"; exit "$status"' EXIT
-          mkdir -p "$EASL_DEV_HOME" "$work/board"
-          printf '%s\n' '{"dismissed":true}' > "$EASL_DEV_HOME/get-started.json"
-          EASL_BUNDLE_APP="$EASL_DEV_APP" scripts/bundle.sh
-          scripts/dev.sh start "$work/board"
-          python3 Tests/BoardZoom/run.py
-          python3 Tests/BoardDiagonalScroll/run.py
       - name: Native browser initial admission regression
         run: python3 Tests/BrowserInitialAdmission/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
       - name: Native remote browser wheel negotiation regression
@@ -88,9 +146,31 @@ jobs:
         run: python3 Tests/VideoPlayback/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
       - name: Native note Mermaid regression
         run: python3 Tests/NoteMermaid/run.py --bin-path "$(swift build --build-system native --show-bin-path)"
+      - name: Python client tests
+        run: cd clients/python && python3 -m unittest
+      - name: TS client tests
+        run: bun test clients/ts
+      - name: CLI tests
+        run: bun test cli
+      - name: Agent hook tests
+        run: bun test extensions/agent-hooks
+      - name: Lead rotation script
+        run: bun test scripts/rotate-lead.test.ts
+      - name: Script tests
+        run: python3 -m unittest discover -s scripts
+
+  native-release:
+    needs: changes
+    if: needs.changes.outputs.mac == 'true'
+    runs-on: xcode-27
+    steps:
+      - *checkout
+      - *bun
+      - *swift
+      - *swift-packages
       - name: Native note Mermaid prose churn regression
         run: |
-          swift build --build-system native -c release -j 2 --product Easl -Xswiftc -enable-testing
+          swift build --build-system native -c release -j 3 --product Easl -Xswiftc -enable-testing
           python3 Tests/NoteMermaidChurn/run.py --bin-path "$(swift build --build-system native -c release --show-bin-path)" --ci-timing-report-only
       - name: Install zmx for native keyboard regressions
         id: install-zmx
@@ -112,7 +192,7 @@ jobs:
       - name: Build native selection and typing regression
         id: selection-typing-build
         if: ${{ !cancelled() && steps.install-zmx.outcome == 'success' }}
-        run: swift build --build-system native -c release -j 2 --product Easl -Xswiftc -enable-testing
+        run: swift build --build-system native -c release -j 3 --product Easl -Xswiftc -enable-testing
       - name: Native selection and typing regression
         id: selection-typing
         if: ${{ !cancelled() && steps.selection-typing-build.outcome == 'success' }}
@@ -139,20 +219,6 @@ jobs:
         run: python3 Tests/StallSampler/run.py --bin-path "$(swift build --build-system native -c release --show-bin-path)" --output "${{ runner.temp }}/stall-sampler" --ci-timing-report-only
       - name: Native board save responsiveness and atomic crash regression
         run: python3 Tests/BoardSave/run.py --bin-path "$(swift build --build-system native -c release --show-bin-path)" --output "${{ runner.temp }}/board-save" --ci-timing-report-only
-      - name: Generated clients are current
-        run: bun scripts/gen-clients.ts --check
-      - name: Python client tests
-        run: cd clients/python && python3 -m unittest
-      - name: TS client tests
-        run: bun test clients/ts
-      - name: CLI tests
-        run: bun test cli
-      - name: Agent hook tests
-        run: bun test extensions/agent-hooks
-      - name: Lead rotation script
-        run: bun test scripts/rotate-lead.test.ts
-      - name: Script tests
-        run: python3 -m unittest discover -s scripts
 
   release-compatibility:
     runs-on: xcode-27
@@ -169,8 +235,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - name: Select Swift 6.4
-        run: scripts/select-ci-swift.sh
+      - *swift
+      - *swift-packages
       - name: Released host and client compatibility
         run: python3 scripts/release-compatibility.py --output-dir "$RUNNER_TEMP/release-compatibility"
       - name: Preserve compatibility evidence
@@ -212,24 +278,14 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: easld/go.mod
+      - name: Generated clients are current
+        run: bun scripts/gen-clients.ts --check
       - name: Vet
         working-directory: easld
         run: go vet ./...
       - name: Install zmx
-        working-directory: ${{ runner.temp }}
-        env:
-          ZMX_VERSION: '0.8.1'
-          ZMX_SHA256: dfd75720b942466f28870731cc86dbc07afa72fb8f3bd5eeb4ff707e4eecebe8
         run: |
-          archive="zmx-${ZMX_VERSION}-linux-x86_64.tar.gz"
-          url="https://github.com/neurosnap/zmx/releases/download/v${ZMX_VERSION}"
-          curl -fL --retry 3 -O "$url/$archive"
-          curl -fL --retry 3 -O "$url/$archive.sha256"
-          read -r release_sha256 _ < "$archive.sha256"
-          test "$release_sha256" = "$ZMX_SHA256"
-          printf '%s  %s\n' "$ZMX_SHA256" "$archive" | sha256sum --check
-          mkdir -p "$RUNNER_TEMP/zmx"
-          tar -xzf "$archive" -C "$RUNNER_TEMP/zmx"
+          scripts/fetch-zmx.sh "$RUNNER_TEMP/zmx"
           echo "$RUNNER_TEMP/zmx" >> "$GITHUB_PATH"
       - name: Test
         working-directory: easld

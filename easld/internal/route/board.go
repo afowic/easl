@@ -1,6 +1,8 @@
 package route
 
 import (
+	"cmp"
+	"slices"
 	"sort"
 
 	"github.com/twaldin/easl/easld/internal/model"
@@ -25,14 +27,20 @@ func Routes(objects map[string]model.Object, labelSizes map[string]Size, only []
 	return Geometry{Objects: objects, LabelSizes: labelSizes}.Routes(nil, only)
 }
 
+// sortedObjects is the objects `keep` keeps, in id order. It sorts their ids, not copies of the
+// objects (a few hundred bytes each), which a board-sized sort spent most of its time moving.
 func sortedObjects(objects map[string]model.Object, keep func(model.Object) bool) []model.Object {
-	var out []model.Object
-	for _, o := range objects {
+	var ids []string
+	for id, o := range objects {
 		if keep(o) {
-			out = append(out, o)
+			ids = append(ids, id)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	slices.Sort(ids)
+	out := make([]model.Object, len(ids))
+	for i, id := range ids {
+		out[i] = objects[id]
+	}
 	return out
 }
 
@@ -308,11 +316,11 @@ func CountsForOverlaps(o model.Object) bool {
 
 // Overlaps is BoardGeometry.overlaps(scope:): pairs (sorted ids) of objects that overlap by
 // accident, involving `scope` (every object when nil): CountsForOverlaps objects, a group and
-// its (nested) members never.
+// its (nested) members never. The pairs come in id order, by first id then second.
 func Overlaps(objects map[string]model.Object, scope []string) [][]string {
 	var inScope map[string]bool
 	if scope != nil {
-		inScope = map[string]bool{}
+		inScope = make(map[string]bool, len(scope))
 		for _, id := range scope {
 			inScope[id] = true
 		}
@@ -321,52 +329,165 @@ func Overlaps(objects map[string]model.Object, scope []string) [][]string {
 }
 
 func overlaps(objects map[string]model.Object, scope map[string]bool) [][]string {
-	solid := sortedObjects(objects, CountsForOverlaps)
-	groupMembers := map[string]map[string]bool{}
-	members := func(group model.Object) map[string]bool {
-		if cached, ok := groupMembers[group.ID]; ok {
-			return cached
-		}
-		all := map[string]bool{}
-		for _, id := range LeafMembers(group.ID, objects) {
-			all[id] = true
-		}
-		queue := []string{group.ID}
-		for len(queue) > 0 {
-			next := queue[len(queue)-1]
-			queue = queue[:len(queue)-1]
-			var props any
-			if o, ok := objects[next]; ok {
-				props = o.Props
-			}
-			spec, _ := ParseGroup(props)
-			for _, member := range spec.Members {
-				if o, ok := objects[member]; ok && o.Type == model.Group && !all[member] {
-					all[member] = true
-					queue = append(queue, member)
-				}
+	groups := groupMembers{objects: objects, cache: map[string]map[string]bool{}}
+	var pairs [][]string
+	if scope == nil {
+		pairs = overlapsAmong(objects, nil, &groups)
+	} else {
+		var targets []solidFrame
+		inScope := make(map[string]bool, len(scope))
+		for id, in := range scope {
+			if o, ok := objects[id]; ok && in && CountsForOverlaps(o) {
+				inScope[id] = true
+				targets = append(targets, solidOf(&o))
 			}
 		}
-		groupMembers[group.ID] = all
-		return all
-	}
-	result := [][]string{}
-	for index, a := range solid {
-		for _, b := range solid[index+1:] {
-			if scope != nil && !scope[a.ID] && !scope[b.ID] {
-				continue
-			}
-			if !a.Frame.Intersects(b.Frame) { // Frame.intersects, not CGRect's
-				continue
-			}
-			if a.Type == model.Group && members(a)[b.ID] {
-				continue
-			}
-			if b.Type == model.Group && members(b)[a.ID] {
-				continue
-			}
-			result = append(result, []string{a.ID, b.ID})
+		if len(targets) <= scanTargetsMax {
+			pairs = overlapsWith(objects, targets, inScope, &groups)
+		} else {
+			pairs = overlapsAmong(objects, inScope, &groups)
 		}
 	}
-	return result
+	return sortedPairs(pairs)
+}
+
+// sortedPairs puts pairs in id order, by first id then second; no pairs is an empty list.
+func sortedPairs(pairs [][]string) [][]string {
+	sort.Slice(pairs, func(i, j int) bool {
+		if pairs[i][0] != pairs[j][0] {
+			return pairs[i][0] < pairs[j][0]
+		}
+		return pairs[i][1] < pairs[j][1]
+	})
+	if pairs == nil {
+		return [][]string{}
+	}
+	return pairs
+}
+
+// groupMembers answers whether an object is in a group, nested groups included, reading each
+// group's members once.
+type groupMembers struct {
+	objects map[string]model.Object
+	cache   map[string]map[string]bool
+}
+
+func (g *groupMembers) of(group string) map[string]bool {
+	if cached, ok := g.cache[group]; ok {
+		return cached
+	}
+	all := map[string]bool{}
+	for _, id := range LeafMembers(group, g.objects) {
+		all[id] = true
+	}
+	queue := []string{group}
+	for len(queue) > 0 {
+		next := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+		var props any
+		if o, ok := g.objects[next]; ok {
+			props = o.Props
+		}
+		spec, _ := ParseGroup(props)
+		for _, member := range spec.Members {
+			if o, ok := g.objects[member]; ok && o.Type == model.Group && !all[member] {
+				all[member] = true
+				queue = append(queue, member)
+			}
+		}
+	}
+	g.cache[group] = all
+	return all
+}
+
+// together: whether a and b overlap by accident, both known to count for overlaps: their frames
+// meet (Frame.intersects, not CGRect's), and neither is a group holding the other.
+func (g *groupMembers) together(a, b *solidFrame) bool {
+	if !a.frame.Intersects(b.frame) {
+		return false
+	}
+	if a.group && g.of(a.id)[b.id] {
+		return false
+	}
+	return !(b.group && g.of(b.id)[a.id])
+}
+
+type solidFrame struct {
+	id     string
+	frame  model.Frame
+	group  bool
+	scoped bool // in the scope a sweep is limited to
+}
+
+func solidOf(o *model.Object) solidFrame {
+	return solidFrame{id: o.ID, frame: o.Frame, group: o.Type == model.Group}
+}
+
+func orderedPair(a, b string) []string {
+	if b < a {
+		a, b = b, a
+	}
+	return []string{a, b}
+}
+
+// scanTargetsMax is the most scope objects overlapsWith tests against every object's frame; a
+// wider scope is swept, which sorts the board's left edges once, not once per object.
+const scanTargetsMax = 8
+
+// overlapsWith is the pairs that involve one of the targets (the scope objects that count for
+// overlaps, inScope their ids), found by testing each against every object's frame, so cost
+// grows with the board, not its square.
+func overlapsWith(objects map[string]model.Object, targets []solidFrame, inScope map[string]bool, groups *groupMembers) [][]string {
+	var pairs [][]string
+	for _, o := range objects {
+		other := solidOf(&o)
+		for i := range targets {
+			t := &targets[i]
+			// A pair of two scope objects is found from the one that sorts first.
+			if t.id == other.id || (inScope[other.id] && other.id < t.id) || !t.frame.Intersects(other.frame) || !CountsForOverlaps(o) {
+				continue
+			}
+			if groups.together(t, &other) {
+				pairs = append(pairs, orderedPair(t.id, other.id))
+			}
+		}
+	}
+	return pairs
+}
+
+// overlapsAmong is every overlapping pair with an object in scope (any, when it is nil), found
+// by sweeping the objects' left edges, so objects far apart are never tested against each other.
+func overlapsAmong(objects map[string]model.Object, scope map[string]bool, groups *groupMembers) [][]string {
+	solid := make([]solidFrame, 0, len(objects))
+	for _, o := range objects {
+		if CountsForOverlaps(o) {
+			s := solidOf(&o)
+			s.scoped = scope == nil || scope[o.ID]
+			solid = append(solid, s)
+		}
+	}
+	// Sorting the left edges with their positions moves 16 bytes a swap, not a whole frame.
+	order := make([]leftEdge, len(solid))
+	for i := range solid {
+		order[i] = leftEdge{solid[i].frame.X, int32(i)}
+	}
+	slices.SortFunc(order, func(a, b leftEdge) int { return cmp.Compare(a.x, b.x) })
+	var pairs [][]string
+	for i := range order {
+		a := &solid[order[i].at]
+		for _, next := range order[i+1:] {
+			if next.x >= a.frame.MaxX() { // every later object starts no sooner
+				break
+			}
+			if b := &solid[next.at]; (a.scoped || b.scoped) && groups.together(a, b) {
+				pairs = append(pairs, orderedPair(a.id, b.id))
+			}
+		}
+	}
+	return pairs
+}
+
+type leftEdge struct {
+	x  float64
+	at int32
 }

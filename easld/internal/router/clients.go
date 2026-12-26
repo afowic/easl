@@ -12,6 +12,7 @@ import (
 	"github.com/twaldin/easl/easld/internal/board"
 	"github.com/twaldin/easl/easld/internal/clients"
 	"github.com/twaldin/easl/easld/internal/measure"
+	"github.com/twaldin/easl/easld/internal/mention"
 	"github.com/twaldin/easl/easld/internal/model"
 )
 
@@ -85,7 +86,8 @@ func describeID(v any) string {
 
 var textKinds = []string{"note", "text", "label", "arrowLabel", "caption"}
 
-// textMeasure is text.measure: sizes from the client that serves it, else the glyph table's.
+// textMeasure is text.measure: sizes from the client that serves it, else the glyph table's,
+// measured with the registry's lock released (unlockedTexts).
 func (r *Router) textMeasure(p map[string]any) (any, error) {
 	list, ok := p["items"].([]any)
 	if !ok {
@@ -139,7 +141,7 @@ func (r *Router) textMeasure(p map[string]any) (any, error) {
 		}
 		items[i] = item
 	}
-	sizes := r.clients.MeasureText(items)
+	sizes := unlockedTexts{r}.MeasureText(items)
 	out := make([]any, len(sizes))
 	approximate := false
 	for i, size := range sizes {
@@ -194,19 +196,46 @@ func (r *Router) client(method, board, need string) (*clients.Client, error) {
 
 // await forwards a checked call to c and waits for its answer with the registry's lock released,
 // so the boards stay usable (by c too) while c works. Whatever the caller read of the boards
-// before may have changed when it returns.
+// before may have changed when it returns. The client's own failure is relayed as it wrote it,
+// its message cut, as the caller is answered, to the line easld can send on board (bounded).
 func (r *Router) await(c *clients.Client, board, method string, params map[string]any, deadline time.Duration) (map[string]any, error) {
 	r.reg.Mu.Unlock()
 	result, failure := r.clients.Call(context.Background(), c, board, method, params, deadline)
 	r.reg.Mu.Lock()
 	if failure != nil {
-		return nil, failure
+		if failure.Transport {
+			return nil, failure
+		}
+		return nil, &bounded{failure, r.boardLine(board)}
 	}
 	m, ok := result.(map[string]any)
 	if !ok {
 		return nil, &clients.Failure{Code: api.CodeInternal, Message: fmt.Sprintf("%s answered %s with %s, not an object", c.Name(), method, describe(result)), Transport: true}
 	}
 	return m, nil
+}
+
+// boardLine is the longest line easld sends of open board id (Board.MaxLine), or of any board it
+// opens once that one is gone (Registry.MaxLine); 0: no limit.
+func (r *Router) boardLine(id string) int {
+	if b, ok := r.reg.Board(id); ok {
+		return b.MaxLine
+	}
+	return r.reg.MaxLine
+}
+
+// unlockedTexts measures text through the clients (measure.Texts) with the registry's lock
+// released, as await waits on a client, so the boards stay usable while it lays the text out; the
+// lock is taken back however measuring ends. Whatever the caller read of the boards before may
+// have changed when it returns: for reads that check again (layout.check) or read nothing after
+// (text.measure), which wait for no session job queued meanwhile (measuredRead). A write measures
+// holding the lock (Registry.Texts).
+type unlockedTexts struct{ r *Router }
+
+func (t unlockedTexts) MeasureText(items []measure.TextItem) []measure.TextSize {
+	t.r.reg.Mu.Unlock()
+	defer t.r.reg.Mu.Lock()
+	return t.r.clients.MeasureText(items)
 }
 
 // forward is client then await: the whole of a delegated call after easld's own checks.
@@ -225,8 +254,9 @@ func (r *Router) forward(method, board string, params map[string]any, deadline t
 func millis(n int) time.Duration { return time.Duration(max(0, n)) * time.Millisecond }
 
 // promptMention is HandoffMention(json:).target(on:): an agent.prompt mention as the target it
-// stages, what a Hyper-click on the same place stages.
-func promptMention(v any, b *board.Board) (map[string]any, error) {
+// stages, what a Hyper-click on the same place stages. A branch-anchored code tile's worktree
+// is looked up through reads (nil: now); until a Fetch makes it, reads is not Complete.
+func promptMention(v any, b *board.Board, reads *mention.Reads) (map[string]any, error) {
 	fields, ok := v.(map[string]any)
 	if !ok {
 		return nil, invalid("a mention is {object, lines?, point?}, not %s", describe(v))
@@ -289,7 +319,7 @@ func promptMention(v any, b *board.Board) (map[string]any, error) {
 		// A branch-anchored tile: the file in the worktree that has the ref checked out, else
 		// the SHA the tile last resolved it to.
 		if ref := measure.RefOf(tile.Props); commit == "" && ref != "" {
-			if live, ok := measure.LiveRoot(ref, b.Root()); ok {
+			if live, ok, _ := reads.LiveRoot(ref, b.Root()); ok {
 				if !strings.HasPrefix(path, "/") {
 					path = filepath.Join(live, path)
 				}

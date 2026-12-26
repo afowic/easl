@@ -1,7 +1,9 @@
 package route
 
 import (
+	"maps"
 	"math"
+	"slices"
 	"sort"
 )
 
@@ -79,9 +81,26 @@ func pathEqual(a, b []Point) bool {
 // Result is a routing: every arrow's path and label, and what it came from (so routing the board
 // again keeps what nothing touched; pass it back as Geometry.Settled).
 type Result struct {
+	origin
 	Paths  map[string][]Point
 	Labels map[string]Label
 	memo   memo
+	// field is what the labels were first placed among, for the next routing.
+	field *labelField
+}
+
+// Steady reports whether routing the same board again with r as Settled gives r back, r having
+// been routed with `last` as Settled: all a routing takes from the last is its memo, and r's came
+// out as last's went in (routes bit for bit, what kept compares by value).
+func (r *Result) Steady(last *Result) bool {
+	return last != nil && r.memo.equal(&last.memo)
+}
+
+// samePath: the same points bit for bit.
+func samePath(a, b []Point) bool {
+	return slices.EqualFunc(a, b, func(p, q Point) bool {
+		return math.Float64bits(p.X) == math.Float64bits(q.X) && math.Float64bits(p.Y) == math.Float64bits(q.Y)
+	})
 }
 
 // memo is each routed arrow's route before nudging, with what it was routed around.
@@ -92,6 +111,12 @@ type memo struct {
 	flows       map[string]Flow
 	obstacles   map[string]Rect
 	regions     map[string]Rect
+}
+
+func (m *memo) equal(o *memo) bool {
+	return maps.Equal(m.obstacles, o.obstacles) && maps.Equal(m.regions, o.regions) && maps.Equal(m.ends, o.ends) &&
+		maps.Equal(m.flows, o.flows) && maps.EqualFunc(m.centerlines, o.centerlines, samePath) &&
+		maps.EqualFunc(m.sketches, o.sketches, samePath)
 }
 
 // Tuning.
@@ -126,7 +151,11 @@ var leaderReaches = []float64{24, 44, 72, 96, 120, 160}
 // Route routes and labels every connector. With `previous` (this board's last routing), an arrow
 // whose ends, flow, and surroundings haven't changed keeps its route; tracks and labels are
 // placed afresh.
-func (r Router) Route(previous *Result) *Result {
+func (r Router) Route(previous *Result) *Result { return r.route(previous, 1) }
+
+// route is Route, planned on from its own plan until that comes out as it went in, `plans` times at
+// most: the arrows moved to another side may move the ports of others there, which the next plan sees.
+func (r Router) route(previous *Result, plans int) *Result {
 	routes := make([][]Point, len(r.Connectors))
 	for i, c := range r.Connectors {
 		routes[i] = c.Path
@@ -142,36 +171,50 @@ func (r Router) Route(previous *Result) *Result {
 	flows := r.flows(pending)
 	m := memo{centerlines: map[string][]Point{}, sketches: map[string][]Point{}, ends: map[string][2]ArrowEnd{},
 		flows: map[string]Flow{}, obstacles: map[string]Rect{}, regions: map[string]Rect{}}
+	for _, index := range pending {
+		c := r.Connectors[index]
+		m.ends[c.ID] = [2]ArrowEnd{c.From, c.To}
+		m.flows[c.ID] = flows[index]
+	}
 	for _, o := range r.Obstacles {
 		m.obstacles[o.ID] = o.Rect
 	}
 	for _, g := range r.Regions {
 		m.regions[g.ID] = g.Frame
 	}
+	rects := make([]Rect, len(r.Obstacles))
+	for i, o := range r.Obstacles {
+		rects[i] = o.Rect
+	}
+	around := surroundingsOf(rects)
 	if len(pending) > 0 {
 		var prev *memo
 		if previous != nil {
 			prev = &previous.memo
 		}
-		planner := planner{router: r}
-		for index, path := range planner.solve(pending, flows, r.kept(pending, flows, prev)) {
-			c := r.Connectors[index]
+		planner := newPlanner(r, around)
+		var plan map[int]planned
+		for range plans {
+			plan = planner.solve(pending, flows, r.kept(pending, flows, prev))
+			m.centerlines, m.sketches = map[string][]Point{}, map[string][]Point{}
+			for index, path := range plan {
+				id := r.Connectors[index].ID
+				m.centerlines[id], m.sketches[id] = path.points, path.sketch
+				if path.sketch == nil {
+					m.sketches[id] = path.points
+				}
+			}
+			if prev != nil && m.equal(prev) {
+				break
+			}
+			last := m
+			prev = &last
+		}
+		for index, path := range plan {
 			// Nudging moves routes in place; the memo keeps them as planned.
 			routes[index] = append([]Point(nil), path.points...)
 			movable[index] = path.nudges
-			m.centerlines[c.ID] = path.points
-			if path.sketch != nil {
-				m.sketches[c.ID] = path.sketch
-			} else {
-				m.sketches[c.ID] = path.points
-			}
-			m.ends[c.ID] = [2]ArrowEnd{c.From, c.To}
-			m.flows[c.ID] = flows[index]
 		}
-	}
-	rects := make([]Rect, len(r.Obstacles))
-	for i, o := range r.Obstacles {
-		rects[i] = o.Rect
 	}
 	soft := r.softLines()
 	titles := make([]Rect, len(r.Regions))
@@ -181,21 +224,27 @@ func (r Router) Route(previous *Result) *Result {
 		frames[i] = g.Frame
 	}
 	centered := clonePaths(routes)
-	settle := func(routes [][]Point, chips []Rect) map[string]Label {
-		blocks := append(append([]Rect(nil), rects...), chips...)
-		nudge(routes, movable, blocks, soft, true)
-		nudge(routes, movable, blocks, soft, false)
+	settle := func(routes [][]Point, chips []Rect, last *labelField) (map[string]Label, *labelField) {
+		nudge(routes, movable, around, chips, soft, true)
+		nudge(routes, movable, around, chips, soft, false)
 		for i := range routes {
 			if movable[i] {
 				routes[i] = simplified(routes[i])
 			}
 		}
-		return placeLabels(r.Connectors, routes, rects, titles, frames)
+		return placeLabels(r.Connectors, routes, rects, titles, frames, last)
 	}
-	labels := settle(routes, nil)
+	var last *labelField
+	if previous != nil {
+		last = previous.field
+	}
+	labels, field := settle(routes, nil, last)
 	// A label left on another arrow's line: nudge that line's track clear of the chip, and keep
 	// the result when it leaves fewer labels on lines, tiles, or titles.
-	blocked := append(append([]Rect(nil), rects...), titles...)
+	blocked := make([]edges, 0, len(rects)+len(titles))
+	for _, rect := range append(rects[:len(rects):len(rects)], titles...) {
+		blocked = append(blocked, edgesOf(rect))
+	}
 	clashing := r.clashes(labels, routes, blocked)
 	if len(clashing) > 0 {
 		retry := centered
@@ -206,7 +255,7 @@ func (r Router) Route(previous *Result) *Result {
 		for i, owner := range clashing {
 			clearChip(retry, chips[i], owner, movable, rects)
 		}
-		relabelled := settle(retry, chips)
+		relabelled, _ := settle(retry, chips, field)
 		if len(r.clashes(relabelled, retry, blocked)) < len(clashing) && !worsened(routes, retry, movable, rects) {
 			routes = retry
 			labels = relabelled
@@ -218,7 +267,7 @@ func (r Router) Route(previous *Result) *Result {
 			paths[c.ID] = routes[i]
 		}
 	}
-	return &Result{Paths: paths, Labels: labels, memo: m}
+	return &Result{Paths: paths, Labels: labels, memo: m, field: field}
 }
 
 // worsened: some movable route of `retry` crosses a tile its route in `routes` didn't.
@@ -261,7 +310,13 @@ func clonePaths(paths [][]Point) [][]Point {
 }
 
 // clashes: connectors whose label lies on another arrow's line, or on a tile or title.
-func (r Router) clashes(labels map[string]Label, routes [][]Point, obstacles []Rect) []int {
+func (r Router) clashes(labels map[string]Label, routes [][]Point, obstacles []edges) []int {
+	lines := make([][]edges, len(routes))
+	for i, route := range routes {
+		for k := range len(route) - 1 {
+			lines[i] = append(lines[i], segmentEdges(route[k], route[k+1]))
+		}
+	}
 	var out []int
 	for index, c := range r.Connectors {
 		label, ok := labels[c.ID]
@@ -269,9 +324,10 @@ func (r Router) clashes(labels map[string]Label, routes [][]Point, obstacles []R
 			continue
 		}
 		inner := label.Rect.InsetBy(0.5, 0.5)
+		sides := edgesOf(inner)
 		hit := false
 		for _, o := range obstacles {
-			if o.Intersects(inner) {
+			if o.intersects(sides) {
 				hit = true
 				break
 			}
@@ -281,8 +337,8 @@ func (r Router) clashes(labels map[string]Label, routes [][]Point, obstacles []R
 				continue
 			}
 			route := routes[other]
-			for i := range len(route) - 1 {
-				if segmentIntersects(route[i], route[i+1], inner) {
+			for i, line := range lines[other] {
+				if !line.apart(sides, 0) && segmentIntersects(route[i], route[i+1], inner) {
 					hit = true
 					break
 				}

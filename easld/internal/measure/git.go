@@ -5,17 +5,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
 // GitError is why `RunGit` failed (GitRunner.swift GitError).
 type GitError struct {
-	// Kind: "launch", "failed", "outputTooLarge", "timedOut".
+	// Kind: "launch", "failed", "outputTooLarge", "timedOut", "cancelled".
 	Kind   string
 	Status int
 	Stderr string
@@ -31,12 +33,13 @@ func (e *GitError) Error() string {
 	return "git " + e.Kind
 }
 
-// gitSlots caps concurrent git processes, as GitRunner.shared does (two app-wide).
+// gitSlots caps concurrent git processes for callers without a separate admission pool.
 var gitSlots = make(chan struct{}, 2)
 
-// gitTimeout stops a git run whose caller set no timeout. The app awaits git off the main
-// actor, but easld runs every request under the registry's one lock, so a git that hangs (a
-// stuck network filesystem, a hook) would stop every connection, waiter and save.
+type gitSlotsKey struct{}
+
+// gitTimeout stops a git run whose caller set no timeout. Some easld requests call git
+// while holding the registry's lock.
 var gitTimeout = 10 * time.Second
 
 // RunGit is GitRunner.run: stdout of `git -c core.quotepath=off --no-pager <args>` in dir, with
@@ -44,30 +47,131 @@ var gitTimeout = 10 * time.Second
 // git's stderr; more than maxOutput bytes (0: no limit) or running past timeout (0: gitTimeout)
 // stop git.
 func RunGit(args []string, dir string, allowed []int, maxOutput int, timeout time.Duration) ([]byte, error) {
-	gitSlots <- struct{}{}
-	defer func() { <-gitSlots }()
+	return RunGitContext(context.Background(), args, dir, allowed, maxOutput, timeout)
+}
+
+// RunGitContext is RunGit until parent ends: a cancelled run starts no git, waiting for a git
+// slot stops, and git and every process it started (its process group) are killed
+// ("cancelled"). On outputTooLarge it returns the capped stdout prefix with the error.
+func RunGitContext(parent context.Context, args []string, dir string, allowed []int, maxOutput int, timeout time.Duration) ([]byte, error) {
+	if parent.Err() != nil {
+		return nil, &GitError{Kind: "cancelled"}
+	}
+	slots, _ := parent.Value(gitSlotsKey{}).(chan struct{})
+	if slots == nil {
+		slots = gitSlots
+	}
+	select {
+	case slots <- struct{}{}:
+	case <-parent.Done():
+		return nil, &GitError{Kind: "cancelled"}
+	}
+	defer func() { <-slots }()
+	if parent.Err() != nil {
+		return nil, &GitError{Kind: "cancelled"}
+	}
 	if timeout <= 0 {
 		timeout = gitTimeout
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "core.quotepath=off", "--no-pager"}, args...)...)
-	// A process git started (a hook, ssh) may outlive it holding its output open; don't wait
-	// for that past the kill.
-	cmd.WaitDelay = time.Second
+	cmd := exec.Command("git", append([]string{"-c", "core.quotepath=off", "--no-pager"}, args...)...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1")
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		return nil, &GitError{Kind: "launch", Stderr: err.Error()}
+	}
+	defer outR.Close()
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		outW.Close()
+		return nil, &GitError{Kind: "launch", Stderr: err.Error()}
+	}
+	defer errR.Close()
+	cmd.Stdout, cmd.Stderr = outW, errW
+	err = cmd.Start()
+	outW.Close()
+	errW.Close()
+	if err != nil {
+		return nil, &GitError{Kind: "launch", Stderr: err.Error()}
+	}
 	var stdout limitedBuffer
 	stdout.limit = maxOutput
-	var stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err := cmd.Run()
+	var stderr limitedBuffer
+	stderr.limit = 64 << 10
+	overflow, drained := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(drained)
+		stderrDone := make(chan struct{})
+		go func() {
+			defer close(stderrDone)
+			if _, err := io.Copy(&stderr, errR); err != nil {
+				io.Copy(io.Discard, errR)
+			}
+		}()
+		if io.Copy(&stdout, outR); stdout.over {
+			close(overflow)
+		}
+		<-stderrDone
+	}()
+	exited := make(chan bool, 1)
+	go func() { exited <- awaitExit(cmd.Process.Pid) }()
+	// Until its output ends (git, and every helper holding it, done), ctx ends, or it outgrows
+	// maxOutput; then until git exits, or ctx ends. git's process group is killed on overflow,
+	// on ctx's end, or when its output is still open, always while git is not yet reaped
+	// (awaitExit leaves it to Wait, last), so the group id is still git's; a helper that left
+	// the group and keeps the output open is let go of after a second.
+	killed := false
+	kill := func() {
+		if !killed {
+			killed = true
+			signalGroup(cmd.Process.Pid)
+		}
+	}
+	select {
+	case <-drained:
+	case <-ctx.Done():
+	case <-overflow:
+	}
+	select {
+	case <-overflow:
+		kill()
+	default:
+	}
+	select {
+	case <-drained:
+	default:
+		kill()
+		select {
+		case <-drained:
+		case <-time.After(time.Second):
+			outR.Close()
+			errR.Close()
+			<-drained
+		}
+	}
+	select {
+	case observed := <-exited:
+		if !observed {
+			pollExit(ctx, cmd.Process.Pid, killed, kill)
+		}
+	case <-ctx.Done():
+		kill()
+		if !<-exited {
+			pollExit(ctx, cmd.Process.Pid, killed, kill)
+		}
+	}
+	err = cmd.Wait()
 	if stdout.over {
-		return nil, &GitError{Kind: "outputTooLarge"}
+		return stdout.buf.Bytes(), &GitError{Kind: "outputTooLarge"}
 	}
 	if ctx.Err() == context.DeadlineExceeded {
 		return nil, &GitError{Kind: "timedOut"}
+	}
+	if parent.Err() != nil {
+		return nil, &GitError{Kind: "cancelled"}
 	}
 	status := 0
 	if err != nil {
@@ -85,8 +189,15 @@ func RunGit(args []string, dir string, allowed []int, maxOutput int, timeout tim
 			return stdout.buf.Bytes(), nil
 		}
 	}
-	return nil, &GitError{Kind: "failed", Status: status, Stderr: strings.TrimSpace(stderr.String())}
+	return nil, &GitError{Kind: "failed", Status: status, Stderr: strings.TrimSpace(stderr.buf.String())}
 }
+
+// signalGroup kills the process group of git, pid, which must not be reaped yet: until it is,
+// the group id cannot name another group.
+var signalGroup = func(pid int) { syscall.Kill(-pid, syscall.SIGKILL) }
+
+// awaitExit is observeExit: git, pid, exited, still unreaped (false: not observable).
+var awaitExit = observeExit
 
 type limitedBuffer struct {
 	buf   bytes.Buffer
@@ -97,7 +208,8 @@ type limitedBuffer struct {
 func (b *limitedBuffer) Write(p []byte) (int, error) {
 	if b.limit > 0 && b.buf.Len()+len(p) > b.limit {
 		b.over = true
-		return 0, errors.New("output too large")
+		n, _ := b.buf.Write(p[:b.limit-b.buf.Len()])
+		return n, errors.New("output too large")
 	}
 	return b.buf.Write(p)
 }
@@ -190,7 +302,7 @@ func (w *Worktree) Name() string { return filepath.Base(w.Toplevel) }
 
 // Branch is the branch checked out; "" when detached.
 func (w *Worktree) Branch() string {
-	data, err := os.ReadFile(filepath.Join(w.GitDir, "HEAD"))
+	data, err := ReadRegular(filepath.Join(w.GitDir, "HEAD"))
 	if err != nil {
 		return ""
 	}
@@ -204,13 +316,13 @@ func (w *Worktree) Branch() string {
 
 // DefaultBranch is origin/HEAD's target, else main, else master; "" when none.
 func (w *Worktree) DefaultBranch() string {
-	if data, err := os.ReadFile(filepath.Join(w.CommonDir, "refs/remotes/origin/HEAD")); err == nil {
+	if data, err := ReadRegular(filepath.Join(w.CommonDir, "refs/remotes/origin/HEAD")); err == nil {
 		ref := strings.TrimSpace(string(data))
 		if strings.HasPrefix(ref, "ref: refs/remotes/") {
 			return ref[len("ref: refs/remotes/"):]
 		}
 	}
-	packed, _ := os.ReadFile(filepath.Join(w.CommonDir, "packed-refs"))
+	packed, _ := ReadRegular(filepath.Join(w.CommonDir, "packed-refs"))
 	lines := splitNewlines(string(packed))
 	for _, name := range []string{"main", "master"} {
 		if _, err := os.Stat(filepath.Join(w.CommonDir, "refs/heads", name)); err == nil {
@@ -238,7 +350,7 @@ func (w *Worktree) Siblings() []*Worktree {
 	entries, _ := os.ReadDir(linked)
 	var others []*Worktree
 	for _, entry := range entries {
-		data, err := os.ReadFile(filepath.Join(linked, entry.Name(), "gitdir"))
+		data, err := ReadRegular(filepath.Join(linked, entry.Name(), "gitdir"))
 		if err != nil {
 			continue
 		}
@@ -265,7 +377,7 @@ func (w *Worktree) Siblings() []*Worktree {
 }
 
 func linkedGitDir(file string) (string, bool) {
-	data, err := os.ReadFile(file)
+	data, err := ReadRegular(file)
 	if err != nil {
 		return "", false
 	}
@@ -284,7 +396,7 @@ func linkedGitDir(file string) (string, bool) {
 }
 
 func commonDirOf(gitDir string) string {
-	data, err := os.ReadFile(filepath.Join(gitDir, "commondir"))
+	data, err := ReadRegular(filepath.Join(gitDir, "commondir"))
 	if err != nil {
 		return gitDir
 	}

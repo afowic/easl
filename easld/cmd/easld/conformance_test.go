@@ -20,9 +20,9 @@ import (
 // app did when they were recorded. The test fails when one of them stops passing; a scenario
 // that starts passing is reported, so it can join the list.
 var passing = []string{
-	"agent-control", "agent-control-owned", "agents", "app-update-daemon", "app-update-validation", "archived-layout", "arrows", "batch", "board-close", "board-close-owned", "board-get-history", "board-lifecycle", "boards", "browser-drawing", "client-delegation", "client-failures", "client-mode", "client-surface-relay", "client-versions",
+	"agent-control", "agent-control-owned", "agents", "app-update-daemon", "app-update-validation", "archived-layout", "arrows", "batch", "batch-scope-refusal", "batch-scoped-gestures", "board-close", "board-close-owned", "board-get-history", "board-lifecycle", "boards", "browser-drawing", "client-delegation", "client-failures", "client-mode", "client-surface-relay", "client-versions",
 	"code-tiles", "events", "follow-attention", "graph-diagrams", "groups", "keys-upsert-find", "layout", "layout-check", "messages",
-	"metrics", "no-client", "object-cleanup", "objects-crud", "open-url", "owned-terminals", "placement", "protocol", "question-cleanup", "questions", "remote-attention", "remote-composer", "remote-undo", "tray", "video", "viewer-serve",
+	"metrics", "no-client", "object-cleanup", "object-get-scope", "objects-crud", "open-url", "owned-terminals", "placement", "prompt-submissions", "protocol", "question-cleanup", "questions", "remote-attention", "remote-composer", "remote-undo", "tray", "video", "viewer-serve",
 }
 
 // Not passing, and why:
@@ -77,9 +77,9 @@ func TestConformance(t *testing.T) {
 		own       bool
 		scenarios []conformance.Scenario
 	}{{filepath.Join(dir, "default"), false, plain}, {filepath.Join(dir, "owning"), true, owned}} {
-		srv := serve(t, run.home, run.own)
-		report, err := suite.ReplayAll(run.scenarios, conformance.Options{Socket: srv.Path(), WorkDir: dir, Settle: 40 * time.Millisecond})
-		srv.Close()
+		socket, stop := serve(t, run.home, run.own)
+		report, err := suite.ReplayAll(run.scenarios, conformance.Options{Socket: socket, WorkDir: dir, Settle: 40 * time.Millisecond})
+		stop()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -111,14 +111,61 @@ func TestConformance(t *testing.T) {
 	}
 }
 
+func TestViewSeenConformance(t *testing.T) {
+	runEasldScenario(t, "view-seen-scope")
+}
+
+func TestScopedBatchReferencesConformance(t *testing.T) {
+	runEasldScenario(t, "batch-object-refs")
+}
+
+func runEasldScenario(t *testing.T, name string) {
+	t.Helper()
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	suite, err := conformance.FindSuite(wd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scenarios, err := conformance.LoadScenarios(filepath.Join(suite.Dir, "easld"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scenarios, err = conformance.Select(scenarios, []string{name})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := os.MkdirTemp("/tmp", "easld-scenario-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	socket, stop := serve(t, filepath.Join(dir, "host"), false)
+	defer stop()
+	records, err := conformance.RunScenario(scenarios[0], conformance.Options{
+		Socket: socket, WorkDir: dir, Settle: 40 * time.Millisecond, Schema: suite.Schema,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range records {
+		if len(record.Unsubscribed) > 0 {
+			t.Errorf("%s emitted events to an unsubscribed connection: %v", record.Step, record.Unsubscribed)
+		}
+	}
+}
+
 // serve is easld on `home` (its socket there): by default, or owning its boards' terminals with
-// zmxtest's zmx (--own-terminals).
-func serve(t *testing.T, home string, own bool) *server.Server {
+// zmxtest's zmx (--own-terminals). stop shuts it down in easld's own order and saves its boards;
+// defer it after the home's removal, so no debounced save lands in a removed home.
+func serve(t *testing.T, home string, own bool) (socket string, stop func()) {
 	t.Helper()
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	socket := filepath.Join(home, "easl.sock")
+	socket = filepath.Join(home, "easl.sock")
 	reg := board.NewRegistry(filepath.Join(home, "boards"), store.DefaultDebounce, filepath.Join(home, "agent-reports"))
 	r := router.New(reg)
 	if own {
@@ -133,5 +180,10 @@ func serve(t *testing.T, home string, own bool) *server.Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return srv
+	return srv.Path(), func() {
+		r.Shutdown()
+		srv.Close()
+		r.CloseOwnedSockets()
+		reg.Flush()
+	}
 }

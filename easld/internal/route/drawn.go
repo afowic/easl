@@ -47,7 +47,17 @@ func (r *Result) DrawnPath(id string) ([]Point, bool) {
 // between the same two objects (`avoid` ones too), and groups are the regions the shown
 // obstacles imply (BoardGeometry.regions(shown:)). Code tiles' lines sit at `rows` (the tile's
 // wrapped rows as shown; one row per line when absent).
-func (g Geometry) DrawnRouting(rows map[string]CodeRows) *Result {
+func (g Geometry) DrawnRouting(rows map[string]CodeRows) *Result { return g.drawnRouting(rows, 1) }
+
+// SettledRouting is DrawnRouting routed on from itself until it no longer changes: what a board keeps
+// and tells of itself, the same to whoever reads it first. One still changing after mostPlans stands.
+func (g Geometry) SettledRouting(rows map[string]CodeRows) *Result {
+	return g.drawnRouting(rows, mostPlans)
+}
+
+const mostPlans = 4
+
+func (g Geometry) drawnRouting(rows map[string]CodeRows, plans int) *Result {
 	type arrow struct {
 		id   string
 		spec ArrowSpec
@@ -157,7 +167,13 @@ func (g Geometry) DrawnRouting(rows map[string]CodeRows) *Result {
 	}
 	sort.SliceStable(obstacles, func(i, j int) bool { return obstacles[i].ID < obstacles[j].ID })
 	regions := Geometry{Objects: g.Objects}.RegionsShown(shown)
-	return Router{Connectors: connectors, Obstacles: obstacles, Regions: regions}.Route(g.Settled)
+	router := Router{Connectors: connectors, Obstacles: obstacles, Regions: regions}
+	if saved := router.asSaved(g.Settled); saved != nil {
+		return saved
+	}
+	drawn := router.route(g.Settled, plans)
+	drawn.from = router
+	return drawn
 }
 
 // diagramBodyRect is DiagramTile.rect(ofNode:): the node's box in the tile body's own points.

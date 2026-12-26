@@ -5,7 +5,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/twaldin/easl/easld/internal/api"
 	"github.com/twaldin/easl/easld/internal/board"
@@ -14,9 +13,14 @@ import (
 	"github.com/twaldin/easl/easld/internal/metrics"
 	"github.com/twaldin/easl/easld/internal/model"
 	"github.com/twaldin/easl/easld/internal/store"
+	"github.com/twaldin/easl/easld/internal/swiftjson"
 )
 
-func (r *Router) dispatch(method string, p map[string]any, from Conn) (any, error) {
+// dispatch answers method with params p from connection from. rid is the request's id, which the
+// writes it runs on their own (a delete, a layout op, an attention marker, a mention staged or
+// taken out, an agent's report, an undo or redo) measure their reply to (Board.Sending); nil for
+// one that is part of another's.
+func (r *Router) dispatch(rid any, method string, p map[string]any, from Conn) (any, error) {
 	switch method {
 	case "system.ping":
 		return map[string]any{"version": float64(api.SchemaVersion), "app": "easl"}, nil
@@ -42,7 +46,7 @@ func (r *Router) dispatch(method string, p map[string]any, from Conn) (any, erro
 	case "board.open":
 		return r.boardOpen(p)
 	case "board.close":
-		return r.boardClose(p)
+		return r.boardClose(rid, p)
 	case "board.open_remote":
 		// The Mac app opens another Mac's board in a window of its own (docs/contracts.md
 		// "Remote boards"); easld has no windows.
@@ -73,17 +77,29 @@ func (r *Router) dispatch(method string, p map[string]any, from Conn) (any, erro
 		if edit == nil {
 			return nil, invalid("missing viewer, step")
 		}
-		replay, err := b.ReplayViewer(edit.Viewer, edit.Step, method == "board.redo")
+		var result map[string]any
+		err = b.Sending(func() error {
+			replay, err := b.ReplayViewer(edit.Viewer, edit.Step, method == "board.redo")
+			if err != nil {
+				return err
+			}
+			result = replay.JSON(b)
+			return nil
+		}, replyLine(rid, &result))
 		if err != nil {
 			return nil, err
 		}
-		return replay.JSON(b), nil
+		return result, nil
 	case "object.get":
 		return r.objectGet(p)
 	case "image.preview":
 		return r.imagePreview(p)
+	case "code.preview":
+		return r.codePreview(p)
+	case "changes.preview":
+		return r.changesPreview(p)
 	case "object.create":
-		return r.create(p, from)
+		return r.create(p, from, "")
 	case "object.update":
 		return r.update(p)
 	case "object.delete":
@@ -91,7 +107,7 @@ func (r *Router) dispatch(method string, p map[string]any, from Conn) (any, erro
 		if err != nil {
 			return nil, err
 		}
-		b, err := r.boardForObject(id)
+		b, err := r.heldBoard(p, id)
 		if err != nil {
 			return nil, err
 		}
@@ -99,18 +115,22 @@ func (r *Router) dispatch(method string, p map[string]any, from Conn) (any, erro
 		if err != nil {
 			return nil, err
 		}
-		if err := b.AsViewerEdit(edit, func() error { return b.Delete(id, r.callerOf(p)) }); err != nil {
+		result := map[string]any{}
+		// The viewer's step closes inside the write, so the receipts it leaves are measured with it.
+		if err := b.Sending(func() error {
+			return b.AsViewerEdit(edit, func() error { return b.Delete(id, r.callerOf(p)) })
+		}, replyLine(rid, &result)); err != nil {
 			return nil, err
 		}
-		return map[string]any{}, nil
+		return result, nil
 	case "layout.place":
-		return r.layoutPlace(p)
+		return r.layoutPlace(rid, p)
 	case "layout.stack":
-		return r.layoutStack(p)
+		return r.layoutStack(rid, p)
 	case "layout.translate":
-		return r.layoutTranslate(p)
+		return r.layoutTranslate(rid, p)
 	case "layout.grid":
-		return r.layoutGrid(p)
+		return r.layoutGrid(rid, p)
 	case "tray.list":
 		b, err := r.boardOf(p)
 		if err != nil {
@@ -130,11 +150,19 @@ func (r *Router) dispatch(method string, p map[string]any, from Conn) (any, erro
 		if err != nil {
 			return nil, invalid("%s", err.Error())
 		}
-		m, err := b.Stage(canonical)
-		if err != nil {
+		// Staged, the tray is heard whole (tray.changed): a stage whose line can't be sent is refused.
+		var result map[string]any
+		if err := b.Sending(func() error {
+			m, err := b.Stage(canonical)
+			if err != nil {
+				return err
+			}
+			result = map[string]any{"mention": m.APIJSON()}
+			return nil
+		}, replyLine(rid, &result)); err != nil {
 			return nil, err
 		}
-		return map[string]any{"mention": m.APIJSON()}, nil
+		return result, nil
 	case "tray.unstage":
 		id, err := str(p, "id")
 		if err != nil {
@@ -146,10 +174,13 @@ func (r *Router) dispatch(method string, p map[string]any, from Conn) (any, erro
 					if _, err := r.availableBoard(b); err != nil {
 						return nil, err
 					}
-					if err := b.Unstage(id); err != nil {
+					// The tray it leaves is heard whole (tray.changed): what can't be sent is refused,
+					// and what can goes on, however long the tray was.
+					result := map[string]any{}
+					if err := b.Sending(func() error { return b.Unstage(id) }, replyLine(rid, &result)); err != nil {
 						return nil, err
 					}
-					return map[string]any{}, nil
+					return result, nil
 				}
 			}
 		}
@@ -159,8 +190,14 @@ func (r *Router) dispatch(method string, p map[string]any, from Conn) (any, erro
 		if err != nil {
 			return nil, err
 		}
-		b.Commit(strings_(p["ids"]))
-		return map[string]any{}, nil
+		result := map[string]any{}
+		if err := b.Sending(func() error {
+			b.Commit(strings_(p["ids"]))
+			return nil
+		}, replyLine(rid, &result)); err != nil {
+			return nil, err
+		}
+		return result, nil
 	case "agent.report":
 		tile, err := str(p, "tile")
 		if err != nil {
@@ -170,10 +207,11 @@ func (r *Router) dispatch(method string, p map[string]any, from Conn) (any, erro
 		if err != nil {
 			return nil, err
 		}
-		if err := b.ReportParams(p); err != nil {
+		result := map[string]any{}
+		if err := b.Sending(func() error { return b.ReportParams(p) }, replyLine(rid, &result)); err != nil {
 			return nil, err
 		}
-		return map[string]any{}, nil
+		return result, nil
 	case "agent.report_session":
 		tile, err := str(p, "tile")
 		if err != nil {
@@ -201,16 +239,20 @@ func (r *Router) dispatch(method string, p map[string]any, from Conn) (any, erro
 		if s, ok := optStr(p, "thinking"); ok {
 			thinking = &s
 		}
-		if err := b.ReportSession(tile, kind, sid, spath, agentModel, thinking); err != nil {
+		result := map[string]any{}
+		if err := b.Sending(func() error {
+			return b.ReportSession(tile, kind, sid, spath, agentModel, thinking)
+		}, replyLine(rid, &result)); err != nil {
 			return nil, err
 		}
-		// The relaunched agent has reported (Board.AwaitsRelaunchedAgent): waits on it look again.
+		// The relaunched agent has reported (Board.AwaitsRelaunchedAgent): waits on it look again,
+		// once the report has gone on.
 		for _, w := range append([]*waiter(nil), r.waiters...) {
 			if w.tile == tile {
 				r.recheck(w)
 			}
 		}
-		return map[string]any{}, nil
+		return result, nil
 	case "agent.release":
 		tile, err := str(p, "tile")
 		if err != nil {
@@ -220,14 +262,15 @@ func (r *Router) dispatch(method string, p map[string]any, from Conn) (any, erro
 		if err != nil {
 			return nil, err
 		}
-		if err := b.ReleaseAgent(tile); err != nil {
+		result := map[string]any{}
+		if err := b.Sending(func() error { return b.ReleaseAgent(tile) }, replyLine(rid, &result)); err != nil {
 			return nil, err
 		}
-		return map[string]any{}, nil
+		return result, nil
 	case "agent.list":
 		return r.agentList(), nil
 	case "follow.report":
-		return r.followReport(p)
+		return r.followReport(rid, p)
 	case "view.attention":
 		id, err := str(p, "id")
 		if err != nil {
@@ -237,31 +280,39 @@ func (r *Router) dispatch(method string, p map[string]any, from Conn) (any, erro
 		if err != nil {
 			return nil, err
 		}
-		if boolParam(p, "clear") {
-			b.ClearAttention(id)
-			return map[string]any{"id": id, "active": false}, nil
-		}
-		var message *string
-		if s, ok := optStr(p, "message"); ok {
-			message = &s
-		}
-		_, cleared, err := b.RaiseAttention(id, message, r.callerOf(p))
+		var result map[string]any
+		err = b.Sending(func() error {
+			if boolParam(p, "clear") {
+				b.ClearAttention(id)
+				result = map[string]any{"id": id, "active": false}
+				return nil
+			}
+			var message *string
+			if s, ok := optStr(p, "message"); ok {
+				message = &s
+			}
+			_, cleared, err := b.RaiseAttention(id, message, r.callerOf(p))
+			if err != nil {
+				return err
+			}
+			result = map[string]any{"id": id, "active": true}
+			if len(cleared) > 0 {
+				list := make([]any, len(cleared))
+				for i, c := range cleared {
+					list[i] = c
+				}
+				result["cleared"] = list
+			}
+			return nil
+		}, replyLine(rid, &result))
 		if err != nil {
 			return nil, err
 		}
-		result := map[string]any{"id": id, "active": true}
-		if len(cleared) > 0 {
-			list := make([]any, len(cleared))
-			for i, c := range cleared {
-				list[i] = c
-			}
-			result["cleared"] = list
-		}
 		return result, nil
 	case "view.seen":
-		return r.viewSeen(p)
+		return r.viewSeen(rid, p)
 	case "view.open_url":
-		return r.openURL(p, from)
+		return r.openURL(rid, p, from)
 	case "view.open_file":
 		// File routing (video and page tiles, code previews) is the Mac app's (Board.openReference).
 		return nil, fail(api.CodeUnsupported, "view.open_file is the Mac app's; on an easld board create the code, video or browser tile with object.create")
@@ -284,43 +335,11 @@ func localizedDescription(err error) string {
 	return err.Error()
 }
 
-// summarized trims heavy props in the manifest (board.get, object.find keyPrefix).
-func summarized(o model.Object) model.Object {
-	c := o
-	if o.Type == model.HTML {
-		c.Props = copyParams(o.Props)
-		delete(c.Props, "state")
-		if html, ok := o.Props["html"].(string); ok {
-			summary := "(" + itoa(len(html)) + " bytes"
-			if state, ok := o.Props["state"].(map[string]any); ok {
-				summary += ", state " + itoa(len(state)) + " keys"
-				if submitted, ok := state["submitted"].(map[string]any); ok {
-					if id, ok := submitted["id"].(string); ok {
-						summary += ", submission " + id
-						if state["applied"] != id {
-							summary += " pending"
-						}
-					}
-				}
-			}
-			c.Props["html"] = summary + ", use object.get)"
-		}
-	}
-	if o.Type == model.Note {
-		if md, ok := o.Props["markdown"].(string); ok && utf8.RuneCountInString(md) > 400 {
-			runes := []rune(md)
-			c.Props = model.Merge(o.Props, map[string]any{"markdown": string(runes[:400]) + "…"}).(map[string]any)
-		}
-	}
-	if o.Type == model.Code {
-		if hist, ok := o.Props["history"].([]any); ok {
-			c.Props = model.Merge(o.Props, map[string]any{"history": "(" + itoa(len(hist)) + " locations, use object.get)"}).(map[string]any)
-		}
-	}
-	return c
-}
-
 func itoa(n int) string { return strconv.Itoa(n) }
+
+// What recording an object takes: tokens in all, of which strings are keys and strings and
+// numbers numbers; its props' are on top of these.
+const tokensPerObject, stringsPerObject, numbersPerObject = 48, 24, 10
 
 func (r *Router) boardGet(p map[string]any) (any, error) {
 	b, err := r.boardOf(p)
@@ -344,18 +363,64 @@ func (r *Router) boardGet(p map[string]any) (any, error) {
 		count = len(scope)
 		regions = b.RegionsOfBranch(branch)
 	}
-	ordered := make([]model.Object, 0, count)
+	ordered, arrows := make([]model.Object, 0, count), false
 	for id, o := range boardObjects {
 		if scope == nil || scope[id] {
 			ordered = append(ordered, o)
+			arrows = arrows || o.Type == model.Arrow
+		}
+	}
+	if arrows {
+		if first := b.FirstRouting(); first != nil {
+			return first, nil
 		}
 	}
 	store.SortObjects(ordered)
-	objects := []any{}
-	for _, o := range b.Reported(ordered) {
-		objects = append(objects, objectJSON(summarized(o)))
+	// The reply is encoded once the registry's lock is let go, so what it reads of the objects is
+	// recorded here, as the lock is held: a copy of the props nothing else holds, which the
+	// encoding then writes. Recording is also where a NaN or infinity is found, as the reply's
+	// encoding would have.
+	reported, paths := b.ReportedPaths(ordered)
+	var removed []string
+	next := ""
+	if cursor, ok := optStr(p, "cursor"); ok && scope == nil && p["since"] == nil {
+		reported, removed, next = b.ListSince(cursor, reported, paths)
+	}
+	objects := swiftjson.NewTape(len(reported)*tokensPerObject, len(reported)*stringsPerObject, len(reported)*numbersPerObject)
+	w := objects.Writer()
+	w.BeginArray()
+	for _, o := range reported {
+		board.Summarized(o).WriteAPI(w)
+	}
+	w.EndArray()
+	if err := objects.Err(); err != nil {
+		if nf, ok := err.(swiftjson.NonFinite); ok {
+			return nil, invalid("%s", nf.Debug())
+		}
+		return nil, err
 	}
 	result := map[string]any{"board": b.ID(), "root": b.Root(), "revision": float64(b.Revision()), "objects": objects}
+	if wanted, _ := p["routes"].(bool); wanted {
+		if routes := b.ListedRoutes(reported, paths); routes != nil {
+			result["routes"] = routes
+		}
+	}
+	if next != "" {
+		result["cursor"] = next
+	}
+	if removed != nil {
+		list := make([]any, len(removed))
+		for i, id := range removed {
+			list[i] = id
+		}
+		result["removed"] = list
+	}
+	if opening := b.Opening(); opening != "" {
+		result["opening"] = opening
+	}
+	if home := b.TerminalHome(); home != "" {
+		result["terminalHome"] = home
+	}
 	if markers := b.AttentionMarkers(scope); len(markers) > 0 {
 		list := make([]any, len(markers))
 		for i, marker := range markers {
@@ -386,12 +451,14 @@ func (r *Router) boardGet(p map[string]any) (any, error) {
 	return result, nil
 }
 
-func (r *Router) viewSeen(p map[string]any) (any, error) {
+// viewSeen is view.seen: a marker's and a done terminal's acknowledgement, an API write on its own
+// (Board.Sending), measured with its reply to request rid.
+func (r *Router) viewSeen(rid any, p map[string]any) (any, error) {
 	id, err := str(p, "id")
 	if err != nil {
 		return nil, err
 	}
-	b, err := r.boardForObject(id)
+	b, err := r.objectBoard(p, id)
 	if err != nil {
 		return nil, err
 	}
@@ -417,14 +484,20 @@ func (r *Router) viewSeen(p map[string]any) (any, error) {
 		}
 		marker = parsed
 	}
-	before, objectErr := b.Object(id)
-	matchesRevision := objectErr == nil && rev != nil && before.Rev == *rev
-	cleared, seen := b.Seen(id, rev, marker)
-	result := map[string]any{"cleared": cleared, "seen": seen}
-	if matchesRevision && seen {
-		if terminal, err := b.Object(id); err == nil && terminal.Type == model.Terminal {
-			result["object"] = objectJSON(b.ReportedOne(terminal))
+	var result map[string]any
+	if err := b.Sending(func() error {
+		before, objectErr := b.Object(id)
+		matchesRevision := objectErr == nil && rev != nil && before.Rev == *rev
+		cleared, seen := b.Seen(id, rev, marker)
+		result = map[string]any{"cleared": cleared, "seen": seen}
+		if matchesRevision && seen {
+			if terminal, err := b.Object(id); err == nil && terminal.Type == model.Terminal {
+				result["object"] = objectJSON(b.ReportedOne(terminal))
+			}
 		}
+		return nil
+	}, replyLine(rid, &result)); err != nil {
+		return nil, err
 	}
 	return result, nil
 }
@@ -529,7 +602,11 @@ func (r *Router) boardList() any {
 		}
 		boards = append(boards, info)
 	}
-	return map[string]any{"boards": boards}
+	result := map[string]any{"boards": boards}
+	if len(r.restoreRefusals) != 0 {
+		result["refused"] = append([]restoreRefusal(nil), r.restoreRefusals...)
+	}
+	return result
 }
 
 func expandTilde(path string) string {
@@ -562,8 +639,13 @@ func (r *Router) boardOpen(p map[string]any) (any, error) {
 			}
 		}
 	}
-	b, err := r.reg.Open(root)
+	b, err := r.openBoard(root)
 	if err != nil {
+		// A board easld couldn't send as its file loads is refused too_large (Registry.Open).
+		if refused, ok := err.(*board.Error); ok {
+			return nil, refused
+		}
+		err, _ = store.WithRecoveryCopy(err)
 		return nil, fail(api.CodeUnavailable, "%v", err)
 	}
 	result := map[string]any{"board": b.ID(), "root": b.Root(), "objects": float64(len(b.Objects()))}
@@ -582,12 +664,12 @@ func (r *Router) boardOpen(p map[string]any) (any, error) {
 
 // --- layout ---
 
-func (r *Router) layoutPlace(p map[string]any) (any, error) {
+func (r *Router) layoutPlace(rid any, p map[string]any) (any, error) {
 	id, err := str(p, "id")
 	if err != nil {
 		return nil, err
 	}
-	b, err := r.boardForObject(id)
+	b, err := r.heldBoard(p, id)
 	if err != nil {
 		return nil, err
 	}
@@ -610,11 +692,16 @@ func (r *Router) layoutPlace(p map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	frames, err := b.PlaceNear(id, near, side, gap, align, r.callerOf(p))
+	var result map[string]any
+	err = b.Sending(func() error {
+		frames, err := b.PlaceNear(id, near, side, gap, align, r.callerOf(p))
+		result = map[string]any{"frames": board.FramesJSON(frames)}
+		return err
+	}, replyLine(rid, &result))
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"frames": board.FramesJSON(frames)}, nil
+	return result, nil
 }
 
 func (r *Router) idsOnOneBoard(p map[string]any) ([]string, *board.Board, error) {
@@ -625,12 +712,12 @@ func (r *Router) idsOnOneBoard(p map[string]any) ([]string, *board.Board, error)
 	return ids, nil, nil
 }
 
-func (r *Router) layoutStack(p map[string]any) (any, error) {
+func (r *Router) layoutStack(rid any, p map[string]any) (any, error) {
 	ids, _, err := r.idsOnOneBoard(p)
 	if err != nil {
 		return nil, err
 	}
-	b, err := r.boardForObject(ids[0])
+	b, err := r.heldBoard(p, ids[0])
 	if err != nil {
 		return nil, err
 	}
@@ -659,14 +746,19 @@ func (r *Router) layoutStack(p map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	frames, err := b.Stack(ids, direction, gap, wrapAt, align, origin, r.callerOf(p))
+	var result map[string]any
+	err = b.Sending(func() error {
+		frames, err := b.Stack(ids, direction, gap, wrapAt, align, origin, r.callerOf(p))
+		result = map[string]any{"frames": board.FramesJSON(frames)}
+		return err
+	}, replyLine(rid, &result))
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"frames": board.FramesJSON(frames)}, nil
+	return result, nil
 }
 
-func (r *Router) layoutTranslate(p map[string]any) (any, error) {
+func (r *Router) layoutTranslate(rid any, p map[string]any) (any, error) {
 	ids, _, err := r.idsOnOneBoard(p)
 	if err != nil {
 		return nil, err
@@ -676,7 +768,7 @@ func (r *Router) layoutTranslate(p map[string]any) (any, error) {
 	if !ok1 || !ok2 {
 		return nil, invalid("dx and dy are required numbers")
 	}
-	b, err := r.boardForObject(ids[0])
+	b, err := r.heldBoard(p, ids[0])
 	if err != nil {
 		return nil, err
 	}
@@ -685,14 +777,19 @@ func (r *Router) layoutTranslate(p map[string]any) (any, error) {
 			return nil, board.NotFound("object %s on this board", id)
 		}
 	}
-	frames, err := b.Translate(ids, dx, dy, r.callerOf(p))
+	var result map[string]any
+	err = b.Sending(func() error {
+		frames, err := b.Translate(ids, dx, dy, r.callerOf(p))
+		result = map[string]any{"frames": board.FramesJSON(frames)}
+		return err
+	}, replyLine(rid, &result))
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"frames": board.FramesJSON(frames)}, nil
+	return result, nil
 }
 
-func (r *Router) layoutGrid(p map[string]any) (any, error) {
+func (r *Router) layoutGrid(rid any, p map[string]any) (any, error) {
 	raw, ok := p["cells"].([]any)
 	if !ok || len(raw) == 0 {
 		return nil, invalid("cells must be a non-empty array of {id, row, col}")
@@ -708,7 +805,7 @@ func (r *Router) layoutGrid(p map[string]any) (any, error) {
 		}
 		cells[i] = board.GridCell{ID: id, Row: row, Col: col}
 	}
-	b, err := r.boardForObject(cells[0].ID)
+	b, err := r.heldBoard(p, cells[0].ID)
 	if err != nil {
 		return nil, err
 	}
@@ -737,23 +834,30 @@ func (r *Router) layoutGrid(p map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	frames, grid, err := b.GridLayout(cells, colGap, rowGap, colAlign, rowAlign, origin, r.callerOf(p))
+	var result map[string]any
+	err = b.Sending(func() error {
+		frames, grid, err := b.GridLayout(cells, colGap, rowGap, colAlign, rowAlign, origin, r.callerOf(p))
+		columns, rows := []any{}, []any{}
+		for _, t := range grid.Columns {
+			columns = append(columns, map[string]any{"col": float64(t.Index), "x": t.Start, "w": t.Length})
+		}
+		for _, t := range grid.Rows {
+			rows = append(rows, map[string]any{"row": float64(t.Index), "y": t.Start, "h": t.Length})
+		}
+		result = map[string]any{"frames": board.FramesJSON(frames), "columns": columns, "rows": rows}
+		return err
+	}, replyLine(rid, &result))
 	if err != nil {
 		return nil, err
 	}
-	columns, rows := []any{}, []any{}
-	for _, t := range grid.Columns {
-		columns = append(columns, map[string]any{"col": float64(t.Index), "x": t.Start, "w": t.Length})
-	}
-	for _, t := range grid.Rows {
-		rows = append(rows, map[string]any{"row": float64(t.Index), "y": t.Start, "h": t.Length})
-	}
-	return map[string]any{"frames": board.FramesJSON(frames), "columns": columns, "rows": rows}, nil
+	return result, nil
 }
 
 // --- follow ---
 
-func (r *Router) followReport(p map[string]any) (any, error) {
+// followReport is follow.report: the terminal's follow tile created or re-aimed, an API write on
+// its own (Board.Sending), measured with its reply to request rid.
+func (r *Router) followReport(rid any, p map[string]any) (any, error) {
 	tile, err := str(p, "tile")
 	if err != nil {
 		return nil, err
@@ -786,8 +890,12 @@ func (r *Router) followReport(p map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, _, err := b.Follow(tile, path, rng, changes, action); err != nil {
+	result := map[string]any{}
+	if err := b.Sending(func() error {
+		_, _, err := b.Follow(tile, path, rng, changes, action)
+		return err
+	}, replyLine(rid, &result)); err != nil {
 		return nil, err
 	}
-	return map[string]any{}, nil
+	return result, nil
 }
