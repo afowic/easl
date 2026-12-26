@@ -50,6 +50,7 @@ func (b *Board) Stage(target map[string]any) (model.Mention, error) {
 		}
 	}
 	m := model.Mention{ID: model.NewID("men"), Target: target, Label: mention.Label(target, b), StagedAt: time.Now()}
+	b.keepTray()
 	b.tray = append(b.tray, m)
 	b.trayChanged()
 	return m, nil
@@ -69,6 +70,7 @@ func (b *Board) Unstage(id string) error {
 	if !found {
 		return NotFound("mention %s", id)
 	}
+	b.keepTray()
 	b.tray = kept
 	b.trayChanged()
 	return nil
@@ -88,10 +90,7 @@ func (b *Board) Drain(peek bool, caller, prompt string, includeTray bool) ([]men
 	} else if includeTray {
 		staged = b.tray
 	}
-	var resolved []mention.Resolved
-	for i, m := range staged {
-		resolved = append(resolved, mention.Resolve(m, i+1, b, caller))
-	}
+	resolved := mention.ResolveAll(staged, 1, b, caller)
 	var blocks []string
 	if len(resolved) > 0 {
 		targets := make([]map[string]any, len(staged))
@@ -132,7 +131,9 @@ func (b *Board) Commit(ids []string) {
 	if removed == 0 {
 		return
 	}
+	b.keepTray()
 	b.tray = kept
+	keepValue(b, &b.Delivered)
 	b.Delivered += removed
 	b.trayChanged()
 }
@@ -156,6 +157,7 @@ func (b *Board) restageMentions(placed []placedMention) {
 			continue
 		}
 		at := min(entry.index, len(b.tray))
+		b.keepTray()
 		b.tray = append(b.tray[:at], append([]model.Mention{entry.mention}, b.tray[at:]...)...)
 		changed = true
 	}
@@ -171,6 +173,7 @@ func (b *Board) markMentionsEdited(before, after model.Object) {
 	for i := range b.tray {
 		m := &b.tray[i]
 		if !m.Edited && contains(model.MentionObjects(m.Target), after.ID) && mention.IsEdited(m.Target, before, after) {
+			b.keepTray()
 			m.Edited = true
 			changed = true
 		}
@@ -215,6 +218,7 @@ func (b *Board) HandOff(targets []map[string]any, terminal, from, fromName strin
 		queued = append(queued, model.Mention{ID: model.NewID("men"), Target: target, Label: mention.Label(target, b), StagedAt: time.Now()})
 	}
 	for _, m := range queued {
+		keep(b, b.handoffs, terminal)
 		b.handoffs[terminal] = append(b.handoffs[terminal], Handoff{Mention: m, From: from, FromName: fromName, HasName: hasName, Header: header})
 	}
 	return queued, nil
@@ -233,8 +237,9 @@ func (b *Board) resolveHandoffs(caller string, index int) ([]mention.Resolved, [
 	switch {
 	case len(waiting) == len(b.handoffs[caller]):
 	case len(waiting) == 0:
-		delete(b.handoffs, caller)
+		forget(b, b.handoffs, caller)
 	default:
+		keep(b, b.handoffs, caller)
 		b.handoffs[caller] = waiting
 	}
 	type sender struct{ from, header string }
@@ -271,23 +276,28 @@ func (b *Board) resolveHandoffs(caller string, index int) ([]mention.Resolved, [
 // the block header naming that sender (or header, a board's own; "" for none): what a drain
 // gives a hand-off and agent.inbox a message.
 func (b *Board) handoffBlock(mentions []model.Mention, sender, fromName string, hasName bool, header, caller string, index int) ([]mention.Resolved, string) {
-	part := make([]mention.Resolved, 0, len(mentions))
+	part := mention.ResolveAll(mentions, index, b, caller)
 	targets := make([]map[string]any, len(mentions))
 	for i, m := range mentions {
-		part = append(part, mention.Resolve(m, index+len(part), b, caller))
 		targets[i] = m.Target
 	}
 	if header == "" {
-		name := ""
-		if hasName {
-			name = " \"" + fromName + "\""
-		}
-		header = "Attached by a script to its prompt to you (agent.prompt):"
-		if sender != "" {
-			header = "Attached by terminal " + sender + name + " to its prompt to you (agent.prompt):"
-		}
+		header = messageHeader(sender, fromName, hasName)
 	}
 	return part, mention.Render(part, b, targets, sender, header)
+}
+
+// messageHeader is the header of a message's mention block, naming its sender: a terminal (by
+// its name when it still has one), else a script.
+func messageHeader(sender, fromName string, hasName bool) string {
+	if sender == "" {
+		return "Attached by a script to its prompt to you (agent.prompt):"
+	}
+	name := ""
+	if hasName {
+		name = " \"" + fromName + "\""
+	}
+	return "Attached by terminal " + sender + name + " to its prompt to you (agent.prompt):"
 }
 
 func (b *Board) commitHandoffs(ids []string) {
@@ -298,9 +308,12 @@ func (b *Board) commitHandoffs(ids []string) {
 				left = append(left, h)
 			}
 		}
-		if len(left) == 0 {
-			delete(b.handoffs, terminal)
-		} else {
+		switch {
+		case len(left) == len(waiting):
+		case len(left) == 0:
+			forget(b, b.handoffs, terminal)
+		default:
+			keep(b, b.handoffs, terminal)
 			b.handoffs[terminal] = left
 		}
 	}
@@ -309,9 +322,9 @@ func (b *Board) commitHandoffs(ids []string) {
 // forgetHandoffs: a deleted object takes the mentions of it along; a deleted terminal its queue
 // and its last answer.
 func (b *Board) forgetHandoffs(id string) {
-	delete(b.handoffs, id)
-	delete(b.finalAnswers, id)
-	delete(b.turnErrors, id)
+	forget(b, b.handoffs, id)
+	forget(b, b.finalAnswers, id)
+	forget(b, b.turnErrors, id)
 	for terminal, waiting := range b.handoffs {
 		var left []Handoff
 		for _, h := range waiting {
@@ -319,9 +332,12 @@ func (b *Board) forgetHandoffs(id string) {
 				left = append(left, h)
 			}
 		}
-		if len(left) == 0 {
-			delete(b.handoffs, terminal)
-		} else {
+		switch {
+		case len(left) == len(waiting):
+		case len(left) == 0:
+			forget(b, b.handoffs, terminal)
+		default:
+			keep(b, b.handoffs, terminal)
 			b.handoffs[terminal] = left
 		}
 	}

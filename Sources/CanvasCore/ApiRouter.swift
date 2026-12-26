@@ -438,6 +438,12 @@ public final class ApiRouter {
             if let tab = try remoteTarget(method, params) {
                 switch method {
                 case "view.get", "tray.list", "tray.stage", "tray.drain", "tray.commit": break
+                case "image.preview":
+                    let result = try await tab.request(method, params)
+                    if let opening = params["opening"], result["kind"]?.string == "preview", result["opening"] != opening {
+                        throw Failure("conflict", "image preview did not echo the requested board opening")
+                    }
+                    return Self.ok(id, result)
                 case "view.render":
                     guard params["inline"]?.bool == true, params["out"] == nil else {
                         throw Failure("invalid_params", "a remote tab returns its render in the reply: pass inline: true and no out")
@@ -539,12 +545,34 @@ public final class ApiRouter {
               let maxPixels = HostImagePreview.integer(params["maxPixels"]), HostImagePreview.pixelRange.contains(maxPixels) else {
             throw Failure("invalid_params", "image.preview requires id and integer maxPixels from 64 through 2048")
         }
-        let board = try board(forObject: id)
-        let object = try board.object(id)
+        if let opening = params["opening"] {
+            guard params["board"]?.string != nil else { throw Failure("invalid_params", "opening needs board") }
+            guard opening.string != nil else { throw Failure("invalid_params", "opening must be a string") }
+            throw Failure("unsupported", "the Mac host does not support board openings")
+        }
+        let target: Board
+        if params["board"] != nil {
+            target = try board(forObject: id, in: params)
+        } else {
+            var holder: Board?
+            for candidate in registry.boards.values where candidate.objects[id] != nil {
+                guard holder == nil else { throw Failure("invalid_params", "object \(id) is on more than one open board: name its board") }
+                holder = candidate
+            }
+            guard let holder else { throw BoardError.notFound("object \(id)") }
+            target = try available(holder)
+        }
+        let object = try target.object(id)
         guard object.type == .image else { throw Failure("invalid_params", "\(id) is not an image tile") }
+        if let value = params["rev"] {
+            guard let rev = value.number, rev.isFinite, rev >= 1, rev == rev.rounded(.towardZero) else {
+                throw Failure("invalid_params", "rev must be a positive integer")
+            }
+            guard rev == Double(object.rev) else { throw Failure("conflict", "image \(id) changed since revision \(rev)") }
+        }
         guard let path = object.props["path"]?.string else { throw Failure("invalid_params", "image path is required") }
         do {
-            let preview = try await LocalImagePreview.read(root: board.root.path, path: path, maxPixels: maxPixels)
+            let preview = try await LocalImagePreview.read(root: target.root.path, path: path, maxPixels: maxPixels)
             return preview?.json ?? .object(["kind": .string("original")])
         } catch let error as HostFileError {
             switch error {
@@ -633,6 +661,19 @@ public final class ApiRouter {
     /// that guessed (`delta` for `dx`/`dy`) can correct itself from the error alone.
     static func checkParams(_ method: String, _ params: JSONValue) throws {
         guard let spec = ApiParams.methods[method], let given = params.object else { return }
+        if method == "object.update" || method == "object.delete" || method == "view.seen", given["board"] != nil || given["opening"] != nil {
+            throw Failure("invalid_params", "\(method) on the Mac host does not accept board or opening")
+        }
+        if method == "agent.prompt", given["board"] != nil {
+            throw Failure("invalid_params", "agent.prompt on the Mac host does not accept board")
+        }
+        if method == "object.create", given["opening"] != nil {
+            throw Failure("invalid_params", "object.create on the Mac host does not accept opening")
+        }
+        if method == "object.batch",
+           given["opening"] != nil || given["viewer"] != nil || given["step"] != nil || given["rev"] != nil {
+            throw Failure("invalid_params", "object.batch on the Mac host does not accept opening, viewer, step, or rev")
+        }
         let unknown = given.keys.filter { !spec.accepted.contains($0) }.sorted()
         let missing = spec.required.filter { given[$0] == nil || given[$0] == .null }
         if spec.accepted.contains("overlap"), let overlap = given["overlap"], overlap != .string("allow") {
@@ -1857,7 +1898,7 @@ public final class ApiRouter {
 
         case "object.get":
             let id = try string(p, "id")
-            let board = try board(forObject: id)
+            let board = try board(forObject: id, in: p)
             let object = try board.object(id)
             var result: [String: JSONValue] = ["object": JSONValue(board.reported(object))]
             switch p["as"]?.string ?? "raw" {
@@ -2242,7 +2283,7 @@ public final class ApiRouter {
     /// tile shows); a code tile showing a range it anchors adds `rangeStatus`, the same for its range.
     private func get(_ p: JSONValue) async throws -> JSONValue {
         let result = try dispatch("object.get", p)
-        guard let id = p["id"]?.string, let board = registry.board(containing: id), let object = board.objects[id] else { return result }
+        guard let id = p["id"]?.string, let board = try? self.board(forObject: id, in: p), let object = board.objects[id] else { return result }
         if object.type == .browser, let pageReport {
             let since = try p["since"]?.string.map { text in
                 guard let cursor = PageLog.Cursor(text) else { throw Failure("invalid_params", "since must be a page cursor (`page.cursor` of an earlier object.get)") }
@@ -2297,7 +2338,7 @@ public final class ApiRouter {
         if status != nil, type == nil { throw Failure("invalid_params", "object.find takes status only with type (e.g. type question, status open)") }
         if let key {
             guard let object = try board.holder(ofKey: key) else { throw BoardError.notFound("no object on board \(board.id) has key \"\(key)\"") }
-            var params: [String: JSONValue] = ["id": .string(object.id)]
+            var params: [String: JSONValue] = ["id": .string(object.id), "board": .string(board.id)]
             if let view = p["as"] { params["as"] = view }
             return try await get(.object(params))
         }
@@ -3171,7 +3212,7 @@ public final class ApiRouter {
     private func remoteTarget(_ method: String, _ p: JSONValue) throws -> RemoteBoardTab? {
         switch method {
         case "board.get", "board.history", "board.undo", "board.redo", "board.stale", "board.export",
-             "object.find", "object.create", "object.upsert", "object.measure", "object.batch",
+             "object.find", "object.create", "object.upsert", "object.measure", "object.batch", "image.preview",
              "layout.check", "tray.list", "tray.stage", "tray.drain", "tray.commit",
              "view.get", "view.render", "view.snapshot", "view.open_url", "view.open_file", "text.measure",
              "events.subscribe", "viewer.activity":
@@ -3197,6 +3238,16 @@ public final class ApiRouter {
 
     func board(forObject id: ObjectID) throws -> Board {
         guard let board = registry.board(containing: id) else { throw BoardError.notFound("object \(id)") }
+        return try available(board)
+    }
+
+    /// The board `object.get` reads `id` on: p's `board` alone when given (an open board of this
+    /// host, never another holding a copy at the same id), else an open board that holds it.
+    func board(forObject id: ObjectID, in p: JSONValue) throws -> Board {
+        guard let value = p["board"] else { return try board(forObject: id) }
+        guard let name = value.string else { throw Failure("invalid_params", "board must be a board id") }
+        guard let board = registry.board(id: name) else { throw BoardError.notFound("board \(name)") }
+        guard board.objects[id] != nil else { throw BoardError.notFound("object \(id) on board \(board.id)") }
         return try available(board)
     }
 

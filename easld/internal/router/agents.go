@@ -1,7 +1,9 @@
 package router
 
 import (
+	"context"
 	"errors"
+	"maps"
 	"math"
 	"path/filepath"
 	"slices"
@@ -416,6 +418,9 @@ func (r *Router) wait(id any, p map[string]any, c Conn) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if r.noteIntegrationGone(b, terminal.ID) {
+		return nil, agentExited(terminal)
+	}
 	w := &waiter{id: id, conn: c, tile: terminal.ID, until: until, firstReportDeadline: time.Now().Add(r.FirstReportGrace), finished: make(chan struct{})}
 	if reply := r.reply(w, b, false); reply != nil {
 		c.Send(reply)
@@ -449,6 +454,17 @@ func lifecycleUnknown(terminal model.Object) *Failure {
 		"so agent.wait can't tell when it is done; poll agent.read with since: \"prompt\" instead"}
 }
 
+// agentExited is the refusal for a terminal whose message integration died without its release
+// (Board.AgentExited).
+func agentExited(terminal model.Object) *Failure {
+	kind := ""
+	if k, ok := asMap(terminal.Props["agent"])["kind"].(string); ok {
+		kind = " (" + k + ")"
+	}
+	return &Failure{api.CodeUnavailable, terminal.ID + "'s agent" + kind + " exited without releasing the terminal (killed or crashed: its shell is back at the prompt), " +
+		"so nothing there takes a prompt; what was queued for it bounced"}
+}
+
 // reply is the response for a satisfied waiter, nil while it must keep waiting. A terminal with
 // no lifecycle, or whose agent agent.restart relaunched and that hasn't reported yet, whatever it
 // shows meanwhile (Board.AwaitsRelaunchedAgent), gets the first-report grace.
@@ -471,8 +487,12 @@ func (r *Router) reply(w *waiter, b *board.Board, exited bool) map[string]any {
 		}
 		return errorReply(w.id, lifecycleUnknown(terminal))
 	}
-	// A message the terminal's integration hasn't delivered yet: its turn hasn't started.
-	if len(b.Messages(w.tile)) > 0 {
+	if b.AgentExited(w.tile) {
+		return errorReply(w.id, agentExited(terminal))
+	}
+	// A message the terminal's integration hasn't delivered yet, or page data whose native gesture
+	// may start a turn: its turn hasn't started.
+	if b.HasPendingTurn(w.tile) {
 		return nil
 	}
 	if prompted, ok := r.pendingPrompts[w.tile]; ok {
@@ -494,6 +514,21 @@ func formatSeconds(d time.Duration) string {
 	return strconv.FormatFloat(d.Seconds(), 'f', -1, 64)
 }
 
+// terminalGone: a committed step deleted terminal tile, so the waits on it are answered.
+func (r *Router) terminalGone(b *board.Board, tile string) {
+	delete(r.pendingPrompts, tile)
+	for _, w := range append([]*waiter(nil), r.waiters...) {
+		if w.tile != tile {
+			continue
+		}
+		if reply := r.reply(w, b, false); reply != nil {
+			w.conn.Send(reply)
+			r.remove(w)
+			r.finish(w)
+		}
+	}
+}
+
 func (r *Router) observe(b *board.Board, e model.Event) {
 	var tile string
 	exited := false
@@ -507,9 +542,6 @@ func (r *Router) observe(b *board.Board, e model.Event) {
 		if exited || state == "working" || state == "blocked" {
 			delete(r.pendingPrompts, tile)
 		}
-	case board.EventObjectDeleted:
-		tile, _ = data["id"].(string)
-		delete(r.pendingPrompts, tile)
 	default:
 		return
 	}
@@ -636,7 +668,7 @@ func (r *Router) finalAnswer(terminal model.Object, b *board.Board, p map[string
 	}
 	state := stateOf(terminal)
 	_, prompted := r.pendingPrompts[terminal.ID]
-	prompted = prompted || len(b.Messages(terminal.ID)) > 0
+	prompted = prompted || b.HasPendingTurn(terminal.ID)
 	if prompted || state == "working" || state == "blocked" {
 		why := state
 		if prompted {
@@ -666,23 +698,62 @@ func (r *Router) finalAnswer(terminal model.Object, b *board.Board, p map[string
 	return result, nil
 }
 
-func (r *Router) executePrompt(p map[string]any) (any, error) {
+// blankSender: agent.prompt's sender label (`from`) is a blank string. It is told before the
+// registry's lock is taken, since telling a label blank can scan all of it and a label can be
+// megabytes; executePrompt refuses it in its turn, so a submission's receipt records that.
+func blankSender(req any) bool {
+	m, _ := req.(map[string]any)
+	if m["method"] != "agent.prompt" {
+		return false
+	}
+	p, _ := m["params"].(map[string]any)
+	s, ok := p["from"].(string)
+	return ok && measure.TrimWS(s) == ""
+}
+
+func (r *Router) resolvePromptTile(p map[string]any) (*board.Board, model.Object, error) {
+	target, err := str(p, "target")
+	if err != nil {
+		return nil, model.Object{}, err
+	}
+	scope, scoped := p["board"]
+	if !scoped {
+		caller, _ := optStr(p, "caller")
+		return r.resolveAgentTile(target, caller)
+	}
+	boardID, ok := scope.(string)
+	if !ok || boardID == "" {
+		return nil, model.Object{}, invalid("board must be an exact board id")
+	}
+	b := r.reg.Boards()[boardID]
+	if b == nil {
+		return nil, model.Object{}, board.NotFound("board %s", boardID)
+	}
+	if terminal, ok := b.Objects()[target]; ok && terminal.Type == model.Terminal {
+		return b, terminal, nil
+	}
+	return nil, model.Object{}, fail(api.CodeNotFound, "no terminal tile with id %s on board %s", target, boardID)
+}
+
+// executePrompt is agent.prompt; blankFrom is blankSender's verdict on p, and ctx ends with the
+// request's connection or easld's shutdown (its mention reads stop then, queueing nothing). rid is
+// the request's id: the reply is measured to it before anything is queued, handed or typed.
+func (r *Router) executePrompt(ctx context.Context, rid any, p map[string]any, blankFrom bool) (any, error) {
 	if err := checkComposer(p); err != nil {
 		return nil, err
 	}
-	target, err := str(p, "target")
+	b, terminal, err := r.resolvePromptTile(p)
 	if err != nil {
 		return nil, err
 	}
-	caller, _ := optStr(p, "caller")
-	b, terminal, err := r.agentTile(target, caller)
-	if err != nil {
+	if _, err := r.availableBoard(b); err != nil {
 		return nil, err
 	}
 	text, err := str(p, "text")
 	if err != nil {
 		return nil, err
 	}
+	caller, _ := optStr(p, "caller")
 	mentions, _ := p["mentions"].([]any)
 	when := "now"
 	if value, present := p["when"]; present && value != nil {
@@ -695,8 +766,8 @@ func (r *Router) executePrompt(p map[string]any) (any, error) {
 	label := ""
 	if value, present := p["from"]; present && value != nil {
 		s, ok := value.(string)
-		if !ok || measure.TrimWS(s) == "" {
-			return nil, invalid("from is a sender label such as \"machine-watch\"")
+		if !ok || blankFrom {
+			return nil, invalid(`from is a sender label such as "machine-watch"`)
 		}
 		label = s
 	}
@@ -707,9 +778,14 @@ func (r *Router) executePrompt(p map[string]any) (any, error) {
 	if _, restarting := r.restarts[terminal.ID]; restarting {
 		return nil, restartingFailure(terminal.ID)
 	}
+	// A message integration killed since it last reported is found here, before anything is
+	// queued for it or typed into the shell it left behind; this prompt is refused either way.
+	if r.noteIntegrationGone(b, terminal.ID) || b.AgentExited(terminal.ID) {
+		return nil, agentExited(terminal)
+	}
 	composer := boolParam(p, "composer")
 	if !composer && board.TakesMessages(terminal) {
-		return r.queueMessage(text, terminal, b, mentions, caller, label, when, id)
+		return r.queueMessage(ctx, rid, text, terminal, b, mentions, caller, label, when, id)
 	}
 	if when == "next-turn" && stateOf(terminal) == "working" {
 		return nil, fail(api.CodeConflict, "%s is in its turn and its integration takes no messages, so typed text would join that turn; agent.wait for it and send again, or send with when: \"now\"", terminal.ID)
@@ -733,7 +809,7 @@ func (r *Router) executePrompt(p map[string]any) (any, error) {
 		return nil, err
 	}
 	if composer {
-		return r.forwardComposer(p, b, terminal, c, text, answering)
+		return r.forwardComposer(rid, p, b, terminal, c, text, answering)
 	}
 	var targets []map[string]any
 	if list, present := p["mentions"]; present && list != nil {
@@ -742,7 +818,7 @@ func (r *Router) executePrompt(p map[string]any) (any, error) {
 			return nil, invalid("mentions must be a list of {object, lines?, point?}")
 		}
 		for _, item := range items {
-			t, err := promptMention(item, b)
+			t, err := promptMention(item, b, nil)
 			if err != nil {
 				return nil, err
 			}
@@ -759,8 +835,16 @@ func (r *Router) executePrompt(p map[string]any) (any, error) {
 			name, named = board.PromptLabel(tile), true
 		}
 	}
-	handed, err := b.HandOff(targets, terminal.ID, caller, name, named, "")
-	if err != nil {
+	// The reply is easld's own (typedResult), measured with the mentions handed before anything is
+	// handed or typed: one easld couldn't send is refused then, and the one it sends once the
+	// client has typed is no longer.
+	agent := r.agentEntry(terminal, b)
+	var handed []model.Mention
+	if err := b.Sending(func() error {
+		var err error
+		handed, err = b.HandOff(targets, terminal.ID, caller, name, named, "")
+		return err
+	}, typedReply(rid, agent, &handed)); err != nil {
 		return nil, err
 	}
 	ids := make([]string, len(handed))
@@ -774,10 +858,11 @@ func (r *Router) executePrompt(p map[string]any) (any, error) {
 	params["target"] = terminal.ID
 	// From here until its turn reports, agent.restart counts the prompt as work (promptPending).
 	r.typing[terminal.ID]++
-	result, err := r.await(c, b.ID(), "agent.prompt", params, clients.TerminalDeadline)
+	answered, err := r.await(c, b.ID(), "agent.prompt", params, clients.TerminalDeadline)
 	if r.typing[terminal.ID]--; r.typing[terminal.ID] <= 0 {
 		delete(r.typing, terminal.ID)
 	}
+	result := typedResult(agent, answered)
 	if failure, ok := err.(*clients.Failure); ok && p["submission"] != nil && failure.Transport {
 		result, err = promptDelivery("unknown"), nil
 	}
@@ -797,13 +882,71 @@ func (r *Router) executePrompt(p map[string]any) (any, error) {
 	// takes the prompt into that turn, whose end answers agent.wait.
 	r.promptSubmitted(b, current)
 	if len(handed) > 0 {
-		list := make([]any, len(handed))
-		for i, m := range handed {
-			list[i] = m.APIJSON()
-		}
-		result["mentions"] = list
+		result["mentions"] = handedJSON(handed)
 	}
 	return result, nil
+}
+
+// typedResult is agent.prompt's result once a client has typed its text into a terminal
+// (DelegatedCalls.swift), as easld measured it before the client typed (typedReply): the agent
+// entry easld has of the terminal as the prompt was submitted, with the keyboard focus the client
+// saw on it (observed), when the client said it went in (submittedAt), whether agent.wait can
+// tell when it is done, as the client answered (answered, nil for none: unfocused, now, false).
+// What else the client's entry adds (the title the program in the terminal set, what runs there),
+// easld can't measure before the text goes in, so it doesn't answer with it.
+func typedResult(agent, answered map[string]any) map[string]any {
+	waitable, _ := answered["waitable"].(bool)
+	return map[string]any{"agent": observed(agent, answered), "submittedAt": submittedAt(answered), "waitable": waitable, "delivery": "typed"}
+}
+
+// observed is easld's agent entry of a terminal with the keyboard focus a client's answer saw on
+// it (its agent's `focused`), when it says; entry itself otherwise, unfocused, as easld, with no
+// window, has it (addAgentControl). `false` takes a byte more than `true`, so a reply measured
+// unfocused holds either.
+func observed(entry, answered map[string]any) map[string]any {
+	focused, ok := asMap(answered["agent"])["focused"].(bool)
+	if !ok || entry["focused"] == focused {
+		return entry
+	}
+	seen := maps.Clone(entry)
+	seen["focused"] = focused
+	return seen
+}
+
+// submittedAt is when a client's answer says the prompt went in (`submittedAt`), as easld writes
+// a time (model.FileTime: UTC, to the second, as many bytes for any year it writes); when easld
+// heard it, now, if the answer says no time easld can write so, or none in RFC 3339's syntax as a
+// submission's createdAt must be (submissionDate: an offset's hours 00-23, its minutes 00-59, its
+// T and Z in either case).
+func submittedAt(answered map[string]any) string {
+	if s, ok := answered["submittedAt"].(string); ok {
+		if t, ok := submissionDate(s); ok && t.UTC().Year() >= 0 && t.UTC().Year() <= 9999 {
+			return model.FileTime(t)
+		}
+	}
+	return model.FileTime(time.Now())
+}
+
+// typedReply is the line of agent.prompt's reply to request rid once a client has typed its text
+// into a terminal whose agent entry is agent, at its longest (typedResult, waitable false) with
+// the mentions handed with it (*handed, as the write that hands them leaves them).
+func typedReply(rid any, agent map[string]any, handed *[]model.Mention) func(bool) int {
+	return func(bool) int {
+		result := typedResult(agent, nil)
+		if handed != nil && len(*handed) > 0 {
+			result["mentions"] = handedJSON(*handed)
+		}
+		return lineLen(okReply(rid, result))
+	}
+}
+
+// handedJSON is the mentions handed with a typed prompt, as its result lists them.
+func handedJSON(handed []model.Mention) []any {
+	list := make([]any, len(handed))
+	for i, m := range handed {
+		list[i] = m.APIJSON()
+	}
+	return list
 }
 
 // checkComposer checks agent.prompt's `composer` and `answer` before the target, as
@@ -815,6 +958,9 @@ func checkComposer(p map[string]any) error {
 		return invalid("answer is the user's answer from a composer: it needs composer: true (an agent or script sends force: true instead)")
 	}
 	if !composer {
+		if _, scoped := p["board"]; scoped {
+			return invalid("board is only for a composer's prompt")
+		}
 		if _, ok := p["staged"]; ok && p["staged"] != nil {
 			return invalid("staged is only for a composer's prompt")
 		}
@@ -848,7 +994,7 @@ func checkComposer(p map[string]any) error {
 	return nil
 }
 
-func (r *Router) forwardComposer(p map[string]any, b *board.Board, terminal model.Object, c *clients.Client, text string, answering bool) (any, error) {
+func (r *Router) forwardComposer(rid any, p map[string]any, b *board.Board, terminal model.Object, c *clients.Client, text string, answering bool) (any, error) {
 	staged, err := stagedMentions(p["staged"], b)
 	if err != nil {
 		return nil, err
@@ -867,10 +1013,20 @@ func (r *Router) forwardComposer(p map[string]any, b *board.Board, terminal mode
 		return nil, invalid("a slash command or shell escape takes no mentions: its agent drains nothing for it")
 	}
 	queued := ""
-	if board.Drains(terminal) && !board.SkipsDrain(text, terminal) && (answering && board.AnswersAsPrompt(terminal) || len(staged) > 0) {
-		queued = b.QueueComposerPrompt(text, terminal.ID, staged, answering, viewer, time.Now())
+	queues := board.Drains(terminal) && !board.SkipsDrain(text, terminal) && (answering && board.AnswersAsPrompt(terminal) || len(staged) > 0)
+	// Reserve this prompt's queue entry, if any, and measure the typed reply before
+	// asking the client to type.
+	agent := r.agentEntry(terminal, b)
+	if err := b.Sending(func() error {
+		if queues {
+			queued = b.QueueComposerPrompt(text, terminal.ID, staged, answering, viewer, time.Now())
+		}
+		return nil
+	}, typedReply(rid, agent, nil)); err != nil {
+		return nil, err
 	}
 	params := copyParams(p)
+	delete(params, "board")
 	delete(params, "mentions")
 	delete(params, "staged")
 	delete(params, "viewer")
@@ -878,10 +1034,11 @@ func (r *Router) forwardComposer(p map[string]any, b *board.Board, terminal mode
 	delete(params, "reconcile")
 	params["target"] = terminal.ID
 	r.typing[terminal.ID]++
-	result, err := r.await(c, b.ID(), "agent.prompt", params, clients.TerminalDeadline)
+	answered, err := r.await(c, b.ID(), "agent.prompt", params, clients.TerminalDeadline)
 	if r.typing[terminal.ID]--; r.typing[terminal.ID] <= 0 {
 		delete(r.typing, terminal.ID)
 	}
+	result := typedResult(agent, answered)
 	if failure, ok := err.(*clients.Failure); ok && p["submission"] != nil && failure.Transport {
 		result, err = promptDelivery("unknown"), nil
 	}
@@ -905,12 +1062,17 @@ func (r *Router) forwardComposer(p map[string]any, b *board.Board, terminal mode
 	return result, nil
 }
 
+// If the prompt went in but its notifying lifecycle cannot be published, don't let waits
+// mistake the preceding state for the new turn.
 func (r *Router) promptSubmitted(b *board.Board, terminal model.Object) {
 	if board.NotifyingReports(terminal) {
-		b.NotifyingAgentSubmitted(terminal.ID)
-	} else if stateOf(terminal) != "unknown" && stateOf(terminal) != "working" {
-		r.pendingPrompts[terminal.ID] = time.Now()
+		if err := b.Sending(func() error { return b.NotifyingAgentSubmitted(terminal.ID) }, nil); err == nil {
+			return
+		}
+	} else if state := stateOf(terminal); state == "unknown" || state == "working" {
+		return
 	}
+	r.pendingPrompts[terminal.ID] = time.Now()
 }
 
 func stagedMentions(raw any, b *board.Board) ([]model.Mention, error) {
@@ -968,7 +1130,7 @@ var restartKinds = []string{"omp", "claude", "codex", "gemini", "opencode"}
 // it, the killed agent's session is over and what was queued bounces (Board.EndAgentSession; the
 // app ends the session between the kill and the relaunch), so none of it reaches the relaunched
 // agent. Refused or failed, the session goes on and its messages are offered again.
-func (r *Router) restart(p map[string]any) (any, error) {
+func (r *Router) restart(rid any, p map[string]any) (any, error) {
 	target, err := str(p, "target")
 	if err != nil {
 		return nil, err
@@ -1011,16 +1173,18 @@ func (r *Router) restart(p map[string]any) (any, error) {
 	}
 	kind, _ := agent["kind"].(string)
 	known := slices.Contains(restartKinds, kind)
+	owned := r.Owns != nil && board.TerminalHost(terminal) == ""
+	args := strings_(p["args"])
 	if mode == "resume" {
 		if !known || session.ResumedSession(agent) == "" {
 			return nil, fail(api.CodeUnavailable, "%s has no recorded agent session to resume (its agent never reported one, or it exited); mode fresh starts it anew", terminal.ID)
 		}
-	} else if !known && len(strings_(terminal.Props["command"])) == 0 {
+	} else if !known && len(strings_(terminal.Props["command"])) == 0 && !(owned && len(args) == 0) {
 		return nil, fail(api.CodeUnavailable, "%s runs no known agent and has no command to relaunch", terminal.ID)
 	}
 	// A terminal easld owns runs in easld's own session: easld restarts it, no client needed.
-	if r.Owns != nil && board.TerminalHost(terminal) == "" {
-		return r.restartOwned(b, terminal, mode, strings_(p["args"]), boolParam(p, "force"))
+	if owned {
+		return r.restartOwned(rid, b, terminal, mode, args, boolParam(p, "force"))
 	}
 	params := copyParams(p)
 	params["target"] = terminal.ID
@@ -1028,10 +1192,27 @@ func (r *Router) restart(p map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The reply is easld's own, built and measured before the client is asked, as easld answers an
+	// owned restart: the tile as the record of its relaunch leaves it, unfocused, and the command
+	// it is relaunched as. One easld couldn't send is refused with nothing ended or relaunched.
+	// Of the client's own answer, which easld can't measure before it acts, only the keyboard focus
+	// it saw on the tile is sent (observed).
+	launch, ok := relaunchOf(terminal, mode, args)
+	if !ok {
+		return nil, fail(api.CodeUnavailable, "%s runs no known agent and has no command to relaunch", terminal.ID)
+	}
+	relaunched, err := b.Relaunched(terminal.ID, launch.Command, relaunchedAgent(agent, mode))
+	if err != nil {
+		return nil, err
+	}
+	result := restartResult(r.agentEntry(relaunched, b), launch.Argv)
+	if err := replyFits(b, rid, result); err != nil {
+		return nil, err
+	}
 	r.restartSeq++
 	op := r.restartSeq
 	r.restarts[terminal.ID] = op
-	result, err := r.await(c, b.ID(), "agent.restart", params, clients.TerminalDeadline)
+	answered, err := r.await(c, b.ID(), "agent.restart", params, clients.TerminalDeadline)
 	if r.restarts[terminal.ID] == op {
 		delete(r.restarts, terminal.ID)
 	}
@@ -1042,6 +1223,7 @@ func (r *Router) restart(p map[string]any) (any, error) {
 	delete(r.pendingPrompts, terminal.ID)
 	b.EndAgentSession(terminal.ID)
 	r.serveInbox(terminal.ID, b)
+	result["agent"] = observed(result["agent"].(map[string]any), answered)
 	return result, nil
 }
 
@@ -1074,9 +1256,12 @@ func (r *Router) restartRefusal(b *board.Board, terminal model.Object, agent map
 		return fail(api.CodeConflict, "%s was just prompted and hasn't started that turn: restarting would lose the prompt. Wait for it (agent.wait), or force: true restarts anyway", terminal.ID)
 	}
 	// A message its integration hasn't taken yet: its turn hasn't started, as agent.wait counts it.
-	// A restart would bounce it (EndAgentSession).
+	// A restart would bounce an ordinary message (EndAgentSession) and drop a page message.
 	if len(b.Messages(terminal.ID)) > 0 {
 		return fail(api.CodeConflict, "%s has a message queued that its agent hasn't taken yet: restarting would bounce it. Wait for it (agent.wait), or force: true restarts anyway (the message bounces)", terminal.ID)
+	}
+	if len(b.HTMLMessages(terminal.ID)) > 0 {
+		return fail(api.CodeConflict, "%s has a page message queued that its agent hasn't taken yet: restarting would drop it. Read and ack it via agent.inbox with protocol: 2, or force: true restarts anyway", terminal.ID)
 	}
 	switch draft, reported := agent["draft"].(bool); {
 	case !reported:
@@ -1099,18 +1284,27 @@ func (r *Router) promptPending(tile string) bool {
 	return ok && time.Since(prompted) < r.PromptStartGrace
 }
 
-// drain is tray.drain. Without a window there is no prompt target, so anyone drains the tray.
-func (r *Router) drain(p map[string]any) (any, error) {
+// drain is tray.drain, an API write on its own (Board.Sending) measured with its reply to request
+// rid: the mentions it hands over and the tray it leaves can be sent, or nothing leaves. Without
+// a window there is no prompt target, so anyone drains the tray.
+func (r *Router) drain(rid any, p map[string]any) (any, error) {
 	b, err := r.boardOf(p)
 	if err != nil {
 		return nil, err
 	}
 	caller, _ := optStr(p, "caller")
 	prompt, _ := optStr(p, "prompt")
-	resolved, context := b.Drain(boolParam(p, "peek"), caller, prompt, true)
-	mentions := make([]any, len(resolved))
-	for i, m := range resolved {
-		mentions[i] = m.JSON()
+	var result map[string]any
+	if err := b.Sending(func() error {
+		resolved, context := b.Drain(boolParam(p, "peek"), caller, prompt, true)
+		mentions := make([]any, len(resolved))
+		for i, m := range resolved {
+			mentions[i] = m.JSON()
+		}
+		result = map[string]any{"mentions": mentions, "context": context}
+		return nil
+	}, replyLine(rid, &result)); err != nil {
+		return nil, err
 	}
-	return map[string]any{"mentions": mentions, "context": context}, nil
+	return result, nil
 }

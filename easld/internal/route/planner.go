@@ -2,6 +2,7 @@ package route
 
 import (
 	"math"
+	"slices"
 	"sort"
 )
 
@@ -17,6 +18,18 @@ type planned struct {
 // planner runs passes 1–3: sides, ports, and routes of the arrows routed here.
 type planner struct {
 	router Router
+	// around is the router's obstacles.
+	around surroundings
+	// obstacles are their ids.
+	obstacles map[string]bool
+}
+
+func newPlanner(r Router, around surroundings) planner {
+	p := planner{router: r, around: around, obstacles: make(map[string]bool, len(r.Obstacles))}
+	for _, o := range r.Obstacles {
+		p.obstacles[o.ID] = true
+	}
+	return p
 }
 
 const plannerMargin = AvoidMargin
@@ -25,20 +38,14 @@ type prepared struct {
 	index    int
 	from, to ArrowEnd
 	flow     Flow
-	// exempt: inflated obstacles this arrow may pass through (holding one of its ends).
-	exempt []Rect
 	// extra: inflated end boxes that aren't obstacles (a group, an unfilled shape).
 	extra []Rect
 }
 
-func (p planner) prepare(index int, flow Flow) prepared {
+// exempt: inflated obstacles this arrow may pass through (holding one of its ends).
+func (p planner) exempt(index int) []Rect {
 	c := p.router.Connectors[index]
-	ends := map[string]bool{}
-	for _, id := range []string{c.FromObject, c.ToObject} {
-		if id != "" {
-			ends[id] = true
-		}
-	}
+	isEnd := func(id string) bool { return id != "" && (id == c.FromObject || id == c.ToObject) }
 	var boxes []Rect
 	for _, e := range []ArrowEnd{c.From, c.To} {
 		if b, ok := e.box(); ok {
@@ -48,7 +55,7 @@ func (p planner) prepare(index int, flow Flow) prepared {
 	centers := []Point{{c.From.Aim().MidX(), c.From.Aim().MidY()}, {c.To.Aim().MidX(), c.To.Aim().MidY()}}
 	var exempt []Rect
 	for _, o := range p.router.Obstacles {
-		if ends[o.ID] {
+		if isEnd(o.ID) {
 			continue
 		}
 		rect := o.Rect
@@ -67,22 +74,23 @@ func (p planner) prepare(index int, flow Flow) prepared {
 			exempt = append(exempt, rect.InsetBy(-plannerMargin, -plannerMargin))
 		}
 	}
-	obstacleIDs := map[string]bool{}
-	for _, o := range p.router.Obstacles {
-		obstacleIDs[o.ID] = true
-	}
+	return exempt
+}
+
+func (p planner) prepare(index int, flow Flow) prepared {
+	c := p.router.Connectors[index]
 	var extra []Rect
 	for _, end := range []struct {
 		object string
 		end    ArrowEnd
 	}{{c.FromObject, c.From}, {c.ToObject, c.To}} {
 		b, ok := end.end.box()
-		if !ok || (end.object != "" && obstacleIDs[end.object]) {
+		if !ok || (end.object != "" && p.obstacles[end.object]) {
 			continue
 		}
 		extra = append(extra, b.InsetBy(-plannerMargin, -plannerMargin))
 	}
-	return prepared{index: index, from: c.From, to: c.To, flow: flow, exempt: exempt, extra: extra}
+	return prepared{index: index, from: c.From, to: c.To, flow: flow, extra: extra}
 }
 
 // baseLines: grid lines every search shares: inflated obstacle edges, channel midlines, lines
@@ -98,17 +106,10 @@ func (p planner) baseLines(items []prepared) (xs, ys []float64, blocks []Rect) {
 		xs = append(xs, b.MinX(), b.MaxX())
 		ys = append(ys, b.MinY(), b.MaxY())
 	}
-	midlines := func(boxes []Rect, minimum float64) {
+	midlines := func(boxes []Rect, around surroundings, minimum float64) {
 		for _, a := range boxes {
-			right, below := math.Inf(1), math.Inf(1)
-			for _, b := range boxes {
-				if b.MinX() >= a.MaxX() && b.MinY() < a.MaxY() && b.MaxY() > a.MinY() {
-					right = swiftMin(right, b.MinX())
-				}
-				if b.MinY() >= a.MaxY() && b.MinX() < a.MaxX() && b.MaxX() > a.MinX() {
-					below = swiftMin(below, b.MinY())
-				}
-			}
+			right := around.right.nearest(a.MaxX(), a.MinY(), a.MaxY(), true)
+			below := around.down.nearest(a.MaxY(), a.MinX(), a.MaxX(), true)
 			if !math.IsInf(right, 0) && right-a.MaxX() > minimum {
 				xs = append(xs, (a.MaxX()+right)/2)
 			}
@@ -117,12 +118,12 @@ func (p planner) baseLines(items []prepared) (xs, ys []float64, blocks []Rect) {
 			}
 		}
 	}
-	midlines(rects, 2*plannerMargin)
+	midlines(rects, p.around, 2*plannerMargin)
 	frames := make([]Rect, len(p.router.Regions))
 	for i, g := range p.router.Regions {
 		frames[i] = g.Frame
 	}
-	midlines(frames, 2*regionClearance)
+	midlines(frames, surroundingsOf(frames), 2*regionClearance)
 	for _, f := range frames {
 		xs = append(xs, f.MinX()-regionClearance, f.MaxX()+regionClearance)
 		ys = append(ys, f.MinY()-regionClearance, f.MaxY()+regionClearance)
@@ -177,7 +178,7 @@ func (p planner) query(item prepared, g *grid, starts, goals []port, congestion,
 		window = [4]int{g.lower(g.xs, reach.MinX()), max(0, g.upper(g.xs, reach.MaxX())-1),
 			g.lower(g.ys, reach.MinY()), max(0, g.upper(g.ys, reach.MaxY())-1)}
 	}
-	return gridQuery{starts: starts, goals: goals, window: window, exempt: item.exempt, extra: item.extra, congestion: congestion}
+	return gridQuery{starts: starts, goals: goals, window: window, exempt: p.exempt(item.index), extra: item.extra, congestion: congestion}
 }
 
 func (p planner) search(item prepared, g *grid, starts, goals []port, congestion bool) *found {
@@ -261,6 +262,7 @@ func (p planner) solve(indices []int, flows map[int]Flow, keep map[int]keptRoute
 			}
 			chosen[item.index] = chosenRoute{f.start, f.goal, grid1.points(f)}
 		}
+		grid1.release()
 	}
 
 	// Ports: arrows sharing a side spread along it; a kept route whose port moves routes again.
@@ -282,7 +284,12 @@ func (p planner) solve(indices []int, flows map[int]Flow, keep map[int]keptRoute
 	// each rerouted against all the others.
 	xs2 := append([]float64(nil), baseXs...)
 	ys2 := append([]float64(nil), baseYs...)
-	for _, ports := range assigned {
+	// In the items' order: lines equal but for the sign of zero merge into whichever sorts first.
+	for _, item := range items {
+		ports, ok := assigned[item.index]
+		if !ok {
+			continue
+		}
 		for _, pt := range []port{ports.start, ports.goal} {
 			xs2 = append(xs2, pt.stub.X, pt.point.X)
 			ys2 = append(ys2, pt.stub.Y, pt.point.Y)
@@ -320,6 +327,7 @@ func (p planner) solve(indices []int, flows map[int]Flow, keep map[int]keptRoute
 		}
 		return result
 	}
+	defer g.release()
 	for _, index := range keptSorted {
 		if nodes, ok := g.nodesAlong(keep[index].route); ok {
 			g.use(nodes, 1)
@@ -342,7 +350,6 @@ func (p planner) solve(indices []int, flows map[int]Flow, keep map[int]keptRoute
 		}
 		return p.router.Connectors[order[a].index].ID < p.router.Connectors[order[b].index].ID
 	})
-	routes := map[int]*found{}
 	routeOne := func(item prepared) *found {
 		ports := assigned[item.index]
 		if f := p.search(item, g, []port{ports.start}, []port{ports.goal}, true); f != nil {
@@ -351,27 +358,7 @@ func (p planner) solve(indices []int, flows map[int]Flow, keep map[int]keptRoute
 		e := candidates[item.index]
 		return p.search(item, g, e.starts, e.goals, true)
 	}
-	for _, item := range order {
-		f := routeOne(item)
-		if f == nil {
-			continue
-		}
-		g.use(f.nodes, 1)
-		routes[item.index] = f
-	}
-	for _, item := range order {
-		old, ok := routes[item.index]
-		if !ok {
-			continue
-		}
-		g.use(old.nodes, -1)
-		f := routeOne(item)
-		if f == nil {
-			f = old
-		}
-		g.use(f.nodes, 1)
-		routes[item.index] = f
-	}
+	routes := routeInTurn(g, order, routeOne)
 	for _, item := range items {
 		var sketch []Point
 		if c, ok := chosen[item.index]; ok {
@@ -388,6 +375,43 @@ func (p planner) solve(indices []int, flows map[int]Flow, keep map[int]keptRoute
 		}
 	}
 	return result
+}
+
+// routeInTurn routes each of order in turn around the arrows routed before it (pass 2), then
+// each again around all the others (pass 3).
+func routeInTurn(g *grid, order []prepared, routeOne func(prepared) *found) map[int]*found {
+	routes := map[int]*found{}
+	last := -1 // in order, the last arrow pass 2 routes
+	for k, item := range order {
+		f := routeOne(item)
+		if f == nil {
+			continue
+		}
+		g.use(f.nodes, 1)
+		routes[item.index] = f
+		last = k
+	}
+	unchanged := true // every reroute so far found the route it had
+	for k, item := range order {
+		old, ok := routes[item.index]
+		if !ok {
+			continue
+		}
+		if k == last && unchanged && !g.lossy {
+			// The arrows before it kept their routes, so the counts are back to those pass 2 routed
+			// it on, and nothing else a search reads has changed: routing it again would find old.
+			break
+		}
+		g.use(old.nodes, -1)
+		f := routeOne(item)
+		if f == nil {
+			f = old
+		}
+		unchanged = unchanged && slices.Equal(f.nodes, old.nodes)
+		g.use(f.nodes, 1)
+		routes[item.index] = f
+	}
+	return routes
 }
 
 func reversed(path []Point) []Point {

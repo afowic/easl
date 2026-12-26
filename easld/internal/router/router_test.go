@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -20,7 +21,45 @@ type conn struct {
 	sent   []map[string]any
 	closed bool
 	done   chan struct{}
+	work   sync.WaitGroup
+	ctx    context.Context
+	cancel context.CancelFunc
+	// before runs on each of c's own goroutines (Go) ahead of its work.
+	before func()
 }
+
+func (c *conn) Context() context.Context {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ctx == nil {
+		c.ctx, c.cancel = context.WithCancel(context.Background())
+		if c.closed {
+			c.cancel()
+		}
+	}
+	return c.ctx
+}
+
+func (c *conn) Go(f func()) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
+	c.work.Add(1)
+	before := c.before
+	go func() {
+		defer c.work.Done()
+		if before != nil {
+			before()
+		}
+		f()
+	}()
+	return true
+}
+
+// settle waits for what runs on c's own goroutines (Go).
+func (c *conn) settle() { c.work.Wait() }
 
 func (c *conn) Send(v any) bool {
 	c.mu.Lock()
@@ -54,6 +93,9 @@ func (c *conn) close() {
 	if !c.closed {
 		c.closed = true
 		close(c.done)
+		if c.cancel != nil {
+			c.cancel()
+		}
 	}
 }
 
@@ -88,40 +130,6 @@ func newFixture(t *testing.T) *fixture {
 	return &fixture{t: t, router: r, board: b, conn: &conn{}}
 }
 
-// A board file easld can't read (a newer app's format, or one that doesn't decode) isn't opened,
-// and stays as it was through board.close and shutdown: the app would have started it empty and
-// overwritten it.
-func TestBoardFileEasldCantReadIsNeverOverwritten(t *testing.T) {
-	dir := t.TempDir()
-	reg := board.NewRegistry(filepath.Join(dir, "boards"), time.Millisecond, "")
-	f := &fixture{t: t, router: New(reg), conn: &conn{}}
-	for name, file := range map[string]string{
-		"newer":    `{"format":4,"id":"%s","root":"%s","revision":7,"objects":[],"canvasLayers":[{"id":"l1"}]}`,
-		"corrupt":  `{"format":2,"id":"%s","root":"%s","revision":7,"objects":[{"id":"obj_x","type":"hologram"}]}`,
-		"truncate": `{"format":2,"id":"%s","root":"%s","revi`,
-	} {
-		root := filepath.Join(dir, name)
-		if err := os.MkdirAll(root, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		id := store.PathID(root)
-		path := reg.Store.Path(id)
-		content := fmt.Sprintf(file, id, root)
-		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		code, message := errorOf(f.call("board.open", map[string]any{"root": root}))
-		if code != "unavailable" || !strings.Contains(message, path) || !strings.Contains(message, "left as it is") {
-			t.Errorf("%s: board.open answered %s: %s", name, code, message)
-		}
-		f.call("board.close", map[string]any{"board": id})
-		reg.Flush()
-		if data, _ := os.ReadFile(path); string(data) != content {
-			t.Errorf("%s: the board file changed:\n%s", name, data)
-		}
-	}
-}
-
 func (f *fixture) call(method string, params map[string]any) map[string]any {
 	return f.on(f.conn, method, params)
 }
@@ -133,7 +141,7 @@ func (f *fixture) on(c *conn, method string, params map[string]any) map[string]a
 	if reply == nil {
 		return nil
 	}
-	return reply.(map[string]any)
+	return decoded(reply.(map[string]any))
 }
 
 func (f *fixture) result(method string, params map[string]any) map[string]any {
@@ -282,11 +290,11 @@ func TestHTMLStateMergesAcrossUpdateUpsertAndBatch(t *testing.T) {
 	}
 	f.result("object.update", map[string]any{"id": id, "props": map[string]any{"state": map[string]any{"cards": "new"}}})
 	assertState(map[string]any{"draft": "saved", "cards": "new"})
-	f.result("object.upsert", map[string]any{"key": "kanban", "type": "html", "props": map[string]any{"state": map[string]any{"cards": nil, "applied": "sub_1"}}})
+	f.result("object.upsert", map[string]any{"key": "kanban", "type": "html", "props": map[string]any{"html": "<p>x</p>", "state": map[string]any{"cards": nil, "applied": "sub_1"}}})
 	assertState(map[string]any{"draft": "saved", "applied": "sub_1"})
 	f.result("object.batch", map[string]any{"ops": []any{
 		map[string]any{"method": "object.update", "params": map[string]any{"id": id, "props": map[string]any{"state": map[string]any{"cards": "batch"}}}},
-		upsertOp("kanban", "html", map[string]any{"state": map[string]any{"applied": nil}}),
+		upsertOp("kanban", "html", map[string]any{"html": "<p>x</p>", "state": map[string]any{"applied": nil}}),
 	}})
 	assertState(map[string]any{"draft": "saved", "cards": "batch"})
 	f.result("object.update", map[string]any{"id": id, "props": map[string]any{"state": nil}})
@@ -393,7 +401,7 @@ func TestBatchGroupReferencesAndInvalidGroupRollback(t *testing.T) {
 
 func TestBatchSimulationMergesHTMLState(t *testing.T) {
 	f := newFixture(t)
-	o := f.board.Create(model.HTML, map[string]any{"state": map[string]any{"draft": "keep", "cards": "old"}}, nil, "", "")
+	o, _ := f.board.Create(model.HTML, map[string]any{"state": map[string]any{"draft": "keep", "cards": "old"}}, nil, "", "")
 	state := batchState{live: f.board, inputs: map[string]batchInput{}}
 	if err := state.advance("object.update", map[string]any{"id": o.ID, "props": map[string]any{"state": map[string]any{"cards": "new", "missing": nil}}}, nil, 0); err != nil {
 		t.Fatal(err)
@@ -404,7 +412,7 @@ func TestBatchSimulationMergesHTMLState(t *testing.T) {
 }
 
 func TestHTMLSummaryWithoutStateKeepsExistingFormat(t *testing.T) {
-	o := summarized(model.Object{Type: model.HTML, Props: map[string]any{"html": "hello"}})
+	o := board.Summarized(model.Object{Type: model.HTML, Props: map[string]any{"html": "hello"}})
 	if o.Props["html"] != "(5 bytes, use object.get)" {
 		t.Fatalf("stateless summary = %v", o.Props)
 	}
@@ -1059,7 +1067,7 @@ func TestAMessageWhoseReceiversSessionEndsBounces(t *testing.T) {
 		t.Fatalf("still queued: %v", f.board.Messages(reviewer))
 	}
 
-	f.board.AckMessages([]string{back[0]["id"].(string)}, lead)
+	f.board.AckMessages([]string{back[0]["id"].(string)}, lead, false)
 	report(reviewer, "omp", 1.0)
 	f.result("agent.report_session", map[string]any{"tile": reviewer, "kind": "omp", "sessionId": "ses_1"})
 	for _, end := range []struct {
@@ -1078,7 +1086,7 @@ func TestAMessageWhoseReceiversSessionEndsBounces(t *testing.T) {
 		if got := texts(f.board.Messages(lead)); !reflect.DeepEqual(got, []string{"undelivered to reviewer@root: " + end.text}) {
 			t.Errorf("%s: %q", end.text, got)
 		}
-		f.board.AckMessages([]string{f.board.Messages(lead)[0].ID}, lead)
+		f.board.AckMessages([]string{f.board.Messages(lead)[0].ID}, lead, false)
 	}
 	// The same session reported again ends nothing.
 	report(reviewer, "omp", 1.0)

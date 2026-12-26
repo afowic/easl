@@ -6,7 +6,7 @@ package api
 const SchemaVersion = 2
 
 // SchemaHash is the first 16 hex digits of the SHA-256 of the schema file this build was generated from (client.attach `schema`).
-const SchemaHash = "f5e2a02ca808a594"
+const SchemaHash = "90d23ab2e9c0746f"
 
 // Error codes of a failed response's `error.code`, with what each means.
 const (
@@ -16,7 +16,7 @@ const (
 	CodeNotFound = "not_found"
 	// host file request is outside its board-image authorization policy.
 	CodeRefused = "refused"
-	// host image file exceeds the 4194304-byte board-image limit.
+	// host image file exceeds the 4194304-byte board-image limit, or (easld) an API write would leave an object's object.get or its board's board.get (each as the reply line to a request whose id takes up to 128 bytes of JSON: board.get at its longest, of the whole board or of any `branch` with its `regions`, with its attention, `changed` since before any object changed and the composerReceipts of the viewer with the most; object.get with a note's fences and a code tile's rangeStatus as their files read now), as they read now or as easld may yet change them itself with no write asked of it (an open question with expiresAt expired and a closed one archived; an object deleted once its expires passes, a terminal's follow tiles with it, whichever terminal they follow then; what those write around them: the groups refit around them, however deep, the arrows let go of them and routed anew, a terminal no longer following its follow tile; a terminal saved working or blocked marked restored as its board opens again; the composerReceipts that the composer prompts queued with mentions leave their viewer once they go back or are taken, a receipt for each object easld deletes so that their mentions name and one for the rest), or the write's own reply to its request, or any event it would announce (as the line each subscriber is sent), longer than the 33554432-byte line easld can send; nothing is changed, announced or saved. Every method that changes what a board's lines carry is such a write: object.create, object.update, object.upsert, object.delete, object.batch, a layout op, view.attention, view.seen, view.open_url, tray.stage, tray.unstage, tray.commit, tray.drain, agent.report, agent.report_session, agent.release (a spooled report or release replayed as its board opens too), follow.report, browser.report, board.undo and board.redo; so are what agent.prompt queues for a composer's viewer, agent.restart's record of an owned terminal's relaunch (measured before the kill, and again once its session has ended, when a refusal relaunches nothing), board.close's delete of a terminal whose session it ended (the board stays open), the graph object.reload computes for a diagram (the reload fails, and that failure is written in its place), and easld's own deletion of an object past its expires, expiry or archiving of a question, archiving of a closed question as its board opens, and return of a composer prompt past its time (one it can't send is left as it was, unheard, and tried again a minute later). board.open refuses a board easld couldn't send as its file loads with what easld can't open it without (its format, its asks' answers read anew, its attention markers stamped, a terminal saved working or blocked marked restored): its board.get, and of a file in an older format each object.get, as they would read longer than the line; its file is left as it is. The rest of what its file loads as (a group's legacy `name` its `title`, the groups refit around their members) a board opens with only as far as easld can send it: what it can't is left as the file holds it until the board opens again. board.close is measured before it saves or evicts anything, by the composer prompts it returns, the board as it opens again (as its file loads, then with its closed questions past their archive delay archived) and its own reply: one easld can't send is refused and the board stays open, its queue as it was. agent.prompt measures its reply before it queues a message or a composer's prompt, hands mentions or asks a client to type, and agent.restart before it ends an owned terminal's session or asks a client to restart one, and the repeat of a message already queued under its `message` id, or of a `submission` its receipt answers, is measured to the id of the request that repeats it: refused so, nothing is queued, typed, ended or relaunched, a `submission` keeps no receipt of a refusal of its first, and its receipt stays. easld answers a delegated agent.prompt or agent.restart with the reply it measured, not the client's: the terminal's agent entry as easld has it (without the title, program and lastCommand only the client knows), as the prompt was submitted or as the record of the relaunch leaves it, with the keyboard focus the client saw, a typed prompt's time in UTC to the second, and the command easld relaunches; an owned restart answers with the reply measured with its record. A client's error, relayed on any path (a delegated call, surface.*, cmux's page commands, a diagram's reload), goes to the caller with its code and as much of its message as the line easld can send has room for, and as `internal` when its code alone leaves no room. A write that grows neither, as it reads now or as it may come to read, or shrinks what is already longer, goes on; one whose reply or any of whose events is longer never does. What a method writes on its way unasked (a notifying agent's state once agent.prompt typed into it, the end of a dead message integration that agent.prompt or agent.wait finds, the drawing Mac client.attach names for a browser tile that has none, the refSha object.get records of a note) is left unwritten instead, and the method goes on. client.attach and the client.changed presence it announces are not measured.
 	CodeTooLarge = "too_large"
 	// authorized host file cannot be read, changed during its descriptor read, or contains invalid PNG/JPEG raster data.
 	CodeUnreadable = "unreadable"
@@ -45,8 +45,16 @@ type ParamSpec struct {
 // Methods is each method's ParamSpec: what the server checks every request against, and names in its `invalid_params` errors.
 var Methods = map[string]ParamSpec{
 	"image.preview": {
-		Accepted: []string{"id", "maxPixels"},
+		Accepted: []string{"id", "maxPixels", "board", "opening", "rev"},
 		Required: []string{"id", "maxPixels"},
+	},
+	"code.preview": {
+		Accepted: []string{"id", "board", "opening", "rev", "startLine", "maxLines"},
+		Required: []string{"id"},
+	},
+	"changes.preview": {
+		Accepted: []string{"id", "board", "opening", "rev", "offset", "limit"},
+		Required: []string{"id"},
 	},
 	"surface.stream": {
 		Accepted: []string{"id", "scale", "format"},
@@ -89,7 +97,7 @@ var Methods = map[string]ParamSpec{
 		Required: []string{"mode"},
 	},
 	"board.get": {
-		Accepted: []string{"board", "viewer", "since", "branch"},
+		Accepted: []string{"board", "viewer", "since", "cursor", "routes", "branch"},
 		Required: nil,
 	},
 	"board.undo": {
@@ -129,7 +137,7 @@ var Methods = map[string]ParamSpec{
 		Required: nil,
 	},
 	"object.get": {
-		Accepted: []string{"id", "as", "since"},
+		Accepted: []string{"id", "board", "as", "since"},
 		Required: []string{"id"},
 	},
 	"object.find": {
@@ -137,11 +145,11 @@ var Methods = map[string]ParamSpec{
 		Required: nil,
 	},
 	"object.create": {
-		Accepted: []string{"board", "type", "props", "frame", "overlap", "size", "parent", "group", "expires", "expiresIn", "allowTerminalExpiry", "viewer", "step", "caller"},
+		Accepted: []string{"board", "opening", "type", "props", "frame", "overlap", "size", "parent", "group", "expires", "expiresIn", "allowTerminalExpiry", "viewer", "step", "caller"},
 		Required: []string{"type", "props"},
 	},
 	"object.update": {
-		Accepted: []string{"id", "rev", "frame", "overlap", "z", "size", "props", "expires", "expiresIn", "allowTerminalExpiry", "viewer", "step", "caller"},
+		Accepted: []string{"id", "board", "opening", "rev", "frame", "overlap", "z", "size", "props", "expires", "expiresIn", "allowTerminalExpiry", "viewer", "step", "caller"},
 		Required: []string{"id"},
 	},
 	"object.upsert": {
@@ -149,7 +157,7 @@ var Methods = map[string]ParamSpec{
 		Required: []string{"key", "type", "props"},
 	},
 	"object.delete": {
-		Accepted: []string{"id", "viewer", "step", "caller"},
+		Accepted: []string{"id", "board", "opening", "viewer", "step", "caller"},
 		Required: []string{"id"},
 	},
 	"object.measure": {
@@ -161,7 +169,7 @@ var Methods = map[string]ParamSpec{
 		Required: []string{"id"},
 	},
 	"object.batch": {
-		Accepted: []string{"board", "ops", "caller"},
+		Accepted: []string{"board", "opening", "viewer", "step", "rev", "objectRefs", "ops", "caller"},
 		Required: []string{"ops"},
 	},
 	"layout.place": {
@@ -221,7 +229,7 @@ var Methods = map[string]ParamSpec{
 		Required: nil,
 	},
 	"agent.prompt": {
-		Accepted: []string{"target", "text", "mentions", "staged", "viewer", "caller", "from", "when", "message", "force", "composer", "submission", "reconcile", "answer"},
+		Accepted: []string{"target", "board", "text", "mentions", "staged", "viewer", "caller", "from", "when", "message", "force", "composer", "submission", "reconcile", "answer"},
 		Required: []string{"target", "text"},
 	},
 	"agent.wait": {
@@ -245,7 +253,7 @@ var Methods = map[string]ParamSpec{
 		Required: []string{"tile", "path", "action"},
 	},
 	"view.seen": {
-		Accepted: []string{"id", "rev", "marker"},
+		Accepted: []string{"id", "board", "opening", "rev", "marker"},
 		Required: []string{"id"},
 	},
 	"view.attention": {
@@ -329,6 +337,58 @@ type HostFileVersion struct {
 
 // ImagePreview is a union of JSON objects (variants: "original", "preview"); decode it as a generic map.
 type ImagePreview = map[string]any
+
+type CodePreview struct {
+	Opening string `json:"opening"`
+	Rev     int    `json:"rev"`
+	// Number of lines in the bounded source prefix.
+	TotalLines int `json:"totalLines"`
+	// First returned line, or 1 for an empty or binary file.
+	StartLine int `json:"startLine"`
+	// Lines without their terminators, decoded as UTF-8 with replacement. Tabs are preserved.
+	Lines []string `json:"lines"`
+	// Source exceeds the scan limit of 1048576 bytes or 50000 lines. Windowing alone does not set this flag.
+	Truncated bool `json:"truncated"`
+	// A NUL in the inspected bytes. Returns no lines.
+	Binary         bool `json:"binary"`
+	HighlightStart *int `json:"highlightStart,omitempty"`
+	HighlightEnd   *int `json:"highlightEnd,omitempty"`
+	// One of "live", "moved", "stale".
+	RangeState *string `json:"rangeState,omitempty"`
+	// At least one returned line was shortened.
+	TruncatedLine *bool `json:"truncatedLine,omitempty"`
+}
+
+type ChangesPreview struct {
+	ID      Id     `json:"id"`
+	Opening string `json:"opening"`
+	Rev     int    `json:"rev"`
+	// Number of complete lines in the bounded unified diff.
+	TotalLines int `json:"totalLines"`
+	// Zero-based first returned line, or 0 when empty.
+	Offset int `json:"offset"`
+	// Diff lines without terminators, decoded as UTF-8 with replacement. Tabs are preserved and NULs are replaced.
+	Lines []string `json:"lines"`
+	// The diff exceeds the scan limit of 1048576 bytes, 50000 lines, or 64 untracked files. Windowing alone does not set this flag.
+	Truncated bool `json:"truncated"`
+	// At least one returned line was shortened.
+	TruncatedLine *bool `json:"truncatedLine,omitempty"`
+	// Absolute host path of the worktree, when row targets are available.
+	Worktree *string `json:"worktree,omitempty"`
+	// Nonoverlapping file spans in returned row order; absent on older hosts.
+	Targets []ChangesFileTargets `json:"targets,omitempty"`
+}
+
+type ChangesFileTargets struct {
+	// Repository-relative path on the new side, or the old path for a deleted file.
+	Path string `json:"path"`
+	// Zero-based index into the returned lines, not into the full diff.
+	FirstRow int `json:"firstRow"`
+	// One-based new-side line numbers, zero for non-text rows. Removed rows use the nearest new-side line.
+	LineNumbers []int `json:"lineNumbers"`
+	// There is no current regular file to open.
+	Missing bool `json:"missing"`
+}
 
 // ViewerId: A remote window's in-memory identity, retained across reconnects and scoped to that window's edits and composer returns.
 type ViewerId = string
@@ -588,7 +648,7 @@ type DrawingMachine struct {
 	Host string `json:"host"`
 }
 
-// BrowserPropsURLIntent: Host-owned easld navigation intent, distinct from the observed url. An explicit string URL update stamps the assigned URL, resulting object rev and actor credited with that assignment; URL removal or non-string replacement clears it. Undo or rollback restoration of an existing browser whose URL or intent changed stamps the restored observed URL, new object rev and restored snapshot's updatedBy or createdBy actor, or clears the marker when the restored URL is absent or non-string. Browser reports and unrelated edits or restorations preserve the complete marker, including its original actor. Caller-supplied markers are discarded on creation/import and ignored on update. Mac-hosted boards do not consume this marker
+// BrowserPropsURLIntent: Host-owned easld navigation intent, distinct from the observed url. An explicit string URL update stamps the assigned URL, resulting object rev and actor credited with that assignment; URL removal or non-string replacement clears it. Undo restoration of an existing browser whose URL or intent changed stamps the restored observed URL, new object rev and restored snapshot's updatedBy or createdBy actor, or clears the marker when the restored URL is absent or non-string. Browser reports and unrelated edits or restorations preserve the complete marker, including its original actor. Caller-supplied markers are discarded on creation/import and ignored on update. Mac-hosted boards do not consume this marker
 type BrowserPropsURLIntent struct {
 	URL   string `json:"url"`
 	Rev   int    `json:"rev"`
@@ -597,7 +657,7 @@ type BrowserPropsURLIntent struct {
 
 type BrowserProps struct {
 	URL string `json:"url"`
-	// Host-owned easld navigation intent, distinct from the observed url. An explicit string URL update stamps the assigned URL, resulting object rev and actor credited with that assignment; URL removal or non-string replacement clears it. Undo or rollback restoration of an existing browser whose URL or intent changed stamps the restored observed URL, new object rev and restored snapshot's updatedBy or createdBy actor, or clears the marker when the restored URL is absent or non-string. Browser reports and unrelated edits or restorations preserve the complete marker, including its original actor. Caller-supplied markers are discarded on creation/import and ignored on update. Mac-hosted boards do not consume this marker
+	// Host-owned easld navigation intent, distinct from the observed url. An explicit string URL update stamps the assigned URL, resulting object rev and actor credited with that assignment; URL removal or non-string replacement clears it. Undo restoration of an existing browser whose URL or intent changed stamps the restored observed URL, new object rev and restored snapshot's updatedBy or createdBy actor, or clears the marker when the restored URL is absent or non-string. Browser reports and unrelated edits or restorations preserve the complete marker, including its original actor. Caller-supplied markers are discarded on creation/import and ignored on update. Mac-hosted boards do not consume this marker
 	URLIntent *BrowserPropsURLIntent `json:"urlIntent,omitempty"`
 	// names the tile; the app never overwrites it
 	Title *string `json:"title,omitempty"`
@@ -977,7 +1037,7 @@ type ArrowProps struct {
 	Key   *ObjectKey `json:"key,omitempty"`
 }
 
-// GroupProps: A group is a region: its frame is always its members' bounds plus `padding`, with a 32 pt title band on top, kept current as members move, resize, or go away (a `frame` passed for a group is ignored). `object.get --as graph` encloses what lies inside that frame.
+// GroupProps: A group fits its visible members' bounds (excluding arrows) plus `padding` and a 32 pt title band, refitting as members change. On easld, a position-only `object.update` marked with `viewer` and `step` translates the group and its members in one undo step. Other `object.update` requests ignore a group's `frame`. `object.get --as graph` encloses what lies inside the frame.
 type GroupProps struct {
 	Members []Id `json:"members"`
 	// shown in the title band; the band is the group's drag handle
@@ -1216,7 +1276,7 @@ type Agent struct {
 	Live *bool `json:"live,omitempty"`
 	// the agent's process on this machine: the pid its integration reported (agent.report `pid`) while that process lives, else the foreground process of the tile's zmx session; absent when nothing but its shell runs there, the session is gone, or it runs on another machine (a hosted terminal)
 	Pid *int `json:"pid,omitempty"`
-	// the terminal has keyboard focus in the key window while easl is the frontmost app: the user may be typing in it. Always false on a closed board
+	// the terminal has keyboard focus in the key window while easl is the frontmost app: the user may be typing in it. Always false on a closed board. easld, which has no window, says false, except in agent.prompt's and agent.restart's results through a client, which say what the client saw
 	Focused bool `json:"focused"`
 	// its agent's input editor holds unsent text (agent.report `draft`, omp's extension); absent when its integration doesn't say
 	Draft *bool `json:"draft,omitempty"`

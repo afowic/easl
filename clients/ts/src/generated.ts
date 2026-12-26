@@ -22,6 +22,59 @@ export type ImagePreview = {
   /** Alpha-preserving PNG bytes, smaller than the original file. */
   data: string;
   version: HostFileVersion;
+  /** Echoes the guarded board opening when the request names one. */
+  opening?: string;
+};
+
+export type CodePreview = {
+  opening: string;
+  rev: number;
+  /** Number of lines in the bounded source prefix. */
+  totalLines: number;
+  /** First returned line, or 1 for an empty or binary file. */
+  startLine: number;
+  /** Lines without their terminators, decoded as UTF-8 with replacement. Tabs are preserved. */
+  lines: string[];
+  /** Source exceeds the scan limit of 1048576 bytes or 50000 lines. Windowing alone does not set this flag. */
+  truncated: boolean;
+  /** A NUL in the inspected bytes. Returns no lines. */
+  binary: boolean;
+  highlightStart?: number;
+  highlightEnd?: number;
+  rangeState?: "live" | "moved" | "stale";
+  /** At least one returned line was shortened. */
+  truncatedLine?: boolean;
+};
+
+export type ChangesPreview = {
+  id: Id;
+  opening: string;
+  rev: number;
+  /** Number of complete lines in the bounded unified diff. */
+  totalLines: number;
+  /** Zero-based first returned line, or 0 when empty. */
+  offset: number;
+  /** Diff lines without terminators, decoded as UTF-8 with replacement. Tabs are preserved and NULs are replaced. */
+  lines: string[];
+  /** The diff exceeds the scan limit of 1048576 bytes, 50000 lines, or 64 untracked files. Windowing alone does not set this flag. */
+  truncated: boolean;
+  /** At least one returned line was shortened. */
+  truncatedLine?: boolean;
+  /** Absolute host path of the worktree, when row targets are available. */
+  worktree?: string;
+  /** Nonoverlapping file spans in returned row order; absent on older hosts. */
+  targets?: ChangesFileTargets[];
+};
+
+export type ChangesFileTargets = {
+  /** Repository-relative path on the new side, or the old path for a deleted file. */
+  path: string;
+  /** Zero-based index into the returned lines, not into the full diff. */
+  firstRow: number;
+  /** One-based new-side line numbers, zero for non-text rows. Removed rows use the nearest new-side line. */
+  lineNumbers: number[];
+  /** There is no current regular file to open. */
+  missing: boolean;
 };
 
 /** A remote window's in-memory identity, retained across reconnects and scoped to that window's edits and composer returns. */
@@ -347,7 +400,7 @@ export type DrawingMachine = {
 
 export type BrowserProps = {
   url: string;
-  /** Host-owned easld navigation intent, distinct from the observed url. An explicit string URL update stamps the assigned URL, resulting object rev and actor credited with that assignment; URL removal or non-string replacement clears it. Undo or rollback restoration of an existing browser whose URL or intent changed stamps the restored observed URL, new object rev and restored snapshot's updatedBy or createdBy actor, or clears the marker when the restored URL is absent or non-string. Browser reports and unrelated edits or restorations preserve the complete marker, including its original actor. Caller-supplied markers are discarded on creation/import and ignored on update. Mac-hosted boards do not consume this marker */
+  /** Host-owned easld navigation intent, distinct from the observed url. An explicit string URL update stamps the assigned URL, resulting object rev and actor credited with that assignment; URL removal or non-string replacement clears it. Undo restoration of an existing browser whose URL or intent changed stamps the restored observed URL, new object rev and restored snapshot's updatedBy or createdBy actor, or clears the marker when the restored URL is absent or non-string. Browser reports and unrelated edits or restorations preserve the complete marker, including its original actor. Caller-supplied markers are discarded on creation/import and ignored on update. Mac-hosted boards do not consume this marker */
   urlIntent?: {
     url: string;
     rev: number;
@@ -715,7 +768,7 @@ export type ArrowProps = {
   key?: ObjectKey;
 };
 
-/** A group is a region: its frame is always its members' bounds plus `padding`, with a 32 pt title band on top, kept current as members move, resize, or go away (a `frame` passed for a group is ignored). `object.get --as graph` encloses what lies inside that frame. */
+/** A group fits its visible members' bounds (excluding arrows) plus `padding` and a 32 pt title band, refitting as members change. On easld, a position-only `object.update` marked with `viewer` and `step` translates the group and its members in one undo step. Other `object.update` requests ignore a group's `frame`. `object.get --as graph` encloses what lies inside the frame. */
 export type GroupProps = {
   members: Id[];
   /** shown in the title band; the band is the group's drag handle */
@@ -991,7 +1044,7 @@ export type Agent = {
   live?: boolean;
   /** the agent's process on this machine: the pid its integration reported (agent.report `pid`) while that process lives, else the foreground process of the tile's zmx session; absent when nothing but its shell runs there, the session is gone, or it runs on another machine (a hosted terminal) */
   pid?: number;
-  /** the terminal has keyboard focus in the key window while easl is the frontmost app: the user may be typing in it. Always false on a closed board */
+  /** the terminal has keyboard focus in the key window while easl is the frontmost app: the user may be typing in it. Always false on a closed board. easld, which has no window, says false, except in agent.prompt's and agent.restart's results through a client, which say what the client saw */
   focused: boolean;
   /** its agent's input editor holds unsent text (agent.report `draft`, omp's extension); absent when its integration doesn't say */
   draft?: boolean;
@@ -1168,8 +1221,31 @@ export type MetricsCounter = {
 export type ImagePreviewParams = {
   id: Id;
   maxPixels: number;
+  board?: Id;
+  opening?: string;
+  rev?: number;
 };
 export type ImagePreviewResult = ImagePreview;
+
+export type CodePreviewParams = {
+  id: Id;
+  board?: Id;
+  opening?: string;
+  rev?: number;
+  startLine?: number;
+  maxLines?: number;
+};
+export type CodePreviewResult = CodePreview;
+
+export type ChangesPreviewParams = {
+  id: Id;
+  board?: Id;
+  opening?: string;
+  rev?: number;
+  offset?: number;
+  limit?: number;
+};
+export type ChangesPreviewResult = ChangesPreview;
 
 export type SurfaceStreamParams = {
   id: string;
@@ -1311,6 +1387,10 @@ export type BoardGetParams = {
   viewer?: ViewerId;
   /** board revision cursor from a previous call */
   since?: number;
+  /** easld only, when events.subscribe answered `boardCursor`: the `cursor` of this reader's last reply, whose listing it still holds, or an empty string on its first read. The reply then holds only what differs (see `removed`), or the whole board when the cursor no longer applies. Ignored with `branch` or `since`. */
+  cursor?: string;
+  /** easld only, when events.subscribe answered `boardRoutes`: answer `routes` too. */
+  routes?: boolean;
   /** only branch `branch`'s part of a repository board: the regions keyed `branch:<branch>` and what they hold, objects whose `ref` is the branch, terminals that started on it (`branch`), and arrows between those */
   branch?: string;
 };
@@ -1321,6 +1401,10 @@ export type BoardGetResult = {
   merged?: Id[];
   /** True when the Mac host closed this board's tab by hand but keeps its agents running. Omitted while its tab is open and by easld. Remote viewers keep the last seen board read-only until board.opened or a later board.get without closed:true. */
   closed?: boolean;
+  /** easld only (the Mac app omits it): this opening of the board, a new value each time easld opens it. `object.create`, `object.update`, `object.delete`, `object.batch`, and `view.seen` reject scoped writes for an earlier opening. */
+  opening?: string;
+  /** Absolute POSIX state directory of the board's terminal owner. Its `zmx/` holds board-host sessions; the path also determines the `canvas.home` label for hosted sessions. Omitted when the board host cannot report it. */
+  terminalHome?: string;
   revision: number;
   objects: CanvasObject[];
   /** Unseen markers on the returned objects, sorted by id; omitted when none. A reread replaces the viewer's marker snapshot. */
@@ -1328,6 +1412,12 @@ export type BoardGetResult = {
   /** Newest retained composer outcomes for the requested viewer, in order; transient, omitted without viewer or when empty. Each board keeps at most 2000 outcomes across viewers. */
   composerReceipts?: ComposerReceipt[];
   changed?: Id[];
+  /** With `cursor`: opaque; names what the reader holds once it has applied this reply. Pass it to the next read. Omitted for a board of a few objects, which is always listed whole. */
+  cursor?: string;
+  /** With `cursor`: present when `objects` holds only the objects changed since that cursor, arrows routed anew included. Drop these ids, then replace or add `objects`. Absent: `objects` is the whole board. Every other field but `routes` is always whole. */
+  removed?: Id[];
+  /** With `routes`: the line of each `avoid` arrow in `objects`, by the arrow's id, as its [x, y] points in canvas coordinates; the arrow's frame is their bounds. An arrow without a line (an end is gone) has none. Omitted when the reply would be too long: route the arrows in `objects` yourself. */
+  routes?: Record<string, unknown>;
   /** with `branch`: the ids of the branch's regions (groups keyed `branch:<branch>`), `[]` when it has none */
   regions?: Id[];
 };
@@ -1466,6 +1556,8 @@ export type BoardExportResult = {
 
 export type ObjectGetParams = {
   id: Id;
+  /** the open board the object is on (`not_found` if it isn't, never another board's object at the same id); never filled from this terminal's board. Without it, an open board that holds `id` */
+  board?: Id;
   as?: "raw" | "graph";
   /** browser tiles: `page.cursor` from an earlier call; `page.entries` then holds only what the page reported after it (everything, with `reloaded: true`, when the page has loaded again since) */
   since?: string;
@@ -1585,8 +1677,10 @@ export type ObjectFindResult = {
 
 export type ObjectCreateParams = {
   board?: Id;
+  /** easld only (the Mac app refuses it), with `board`: the board.get `opening` the create is for. Once easld has closed the board and opened it again since, the create is `conflict`, with nothing created */
+  opening?: string;
   type: ObjectType;
-  /** the type's props: TerminalProps, BrowserProps, CodeProps, NoteProps, HtmlProps, ChangesProps, ImageProps, VideoProps, DiagramProps, QuestionProps, ShapeProps, ArrowProps, or GroupProps (`easl methods <Name>` lists one). `scale` is invalid_params (a tile's content zoom is `zoom`, a text shape's font `textSize`) */
+  /** the type's props: TerminalProps, BrowserProps, CodeProps, NoteProps, HtmlProps, ChangesProps, ImageProps, VideoProps, DiagramProps, QuestionProps, ShapeProps, ArrowProps, or GroupProps (`easl methods <Name>` lists one). `scale` is invalid_params (a tile's content zoom is `zoom`, a text shape's font `textSize`). On easld, unless the write is marked with `viewer` and `step`: a key the type doesn't define is invalid_params, a null one too, the message naming the first in key order as `props.<key>` with the prop it likely means (`props.expiresIn` is the top-level `expiresIn`) and the type's props; and a note's `markdown`, an html tile's `html`, and an image's or a video's `path` must be a nonblank string. Writes marked with `viewer` and `step`, the Mac app, and objects easld loads from a board file keep keys the type doesn't define, as before (`warnings` names them on a write) */
   props: Record<string, unknown>;
   frame?: Frame | FitFrame | SizeFrame;
   /** keep the requested frame even if it overlaps. Otherwise an overlapping tile is moved to the nearest free spot. Groups, arrows, drawings and tiles within a group owned by the caller may overlap deliberately. */
@@ -1615,7 +1709,7 @@ export type ObjectCreateResult = {
   placement?: "moved";
   /** a changes tile: the caller's existing tile for the same root, base, and paths came back (updated) instead of a new one */
   reused?: true;
-  /** present when `props` has keys this type doesn't define (typos like `colour`): each names the key and the type's props. The props are kept anyway */
+  /** present when `props` has keys this type doesn't define (typos like `colour`) and the write keeps them (the Mac app, or easld for a write marked with `viewer` and `step`; other easld writes refuse them): each names the key and the type's props. The props are kept anyway. For direct `object.create` calls only, also present when a question context path with an image extension and no line range is refused by the host: each names the path and says to copy the file into the board root on the host and link the copy by its absolute path */
   warnings?: string[];
   /** a diagram created with `size: fit` before it had a graph: object.reload's result for its first one (`loaded` false: still computing when the wait ended, the tile left at its default size, and `warnings` says so) */
   diagram?: Record<string, unknown>;
@@ -1627,6 +1721,10 @@ export type ObjectCreateResult = {
 
 export type ObjectUpdateParams = {
   id: Id;
+  /** easld only: the open board the object is on (`not_found` if it isn't); never filled from this terminal's board. Without it, the one open board that holds `id` */
+  board?: Id;
+  /** easld only, with `board`: the board.get `opening` the update is for. Once easld has closed the board and opened it again since, the update is `conflict`, with nothing changed */
+  opening?: string;
   rev?: number;
   frame?: FramePatch;
   /** keep the requested frame even if it overlaps. Otherwise an agent's explicit frame change that creates a new overlap is moved to the nearest free spot. User drags are not adjusted. */
@@ -1635,7 +1733,7 @@ export type ObjectUpdateParams = {
   z?: number;
   /** measure the frame's size from the content */
   size?: "fit";
-  /** the type's props: TerminalProps, BrowserProps, CodeProps, NoteProps, HtmlProps, ChangesProps, ImageProps, VideoProps, DiagramProps, QuestionProps, ShapeProps, ArrowProps, or GroupProps (`easl methods <Name>` lists one). `scale` is invalid_params (a tile's content zoom is `zoom`, a text shape's font `textSize`) */
+  /** the type's props: TerminalProps, BrowserProps, CodeProps, NoteProps, HtmlProps, ChangesProps, ImageProps, VideoProps, DiagramProps, QuestionProps, ShapeProps, ArrowProps, or GroupProps (`easl methods <Name>` lists one). `scale` is invalid_params (a tile's content zoom is `zoom`, a text shape's font `textSize`). On easld, unless the write is marked with `viewer` and `step`, the patch is checked as object.create's props: each key it gives must be one the type defines (a null one too; keys only the object already holds aren't checked), and it can't make a note's `markdown`, an html tile's `html`, or an image's or a video's `path` null, blank, or other than a string. Leaving that key out keeps the object's, unless the object's is missing or blank, when the patch must give one */
   props?: Record<string, unknown>;
   /** RFC3339 timestamp with timezone, or null to clear; omission preserves the deadline; mutually exclusive with expiresIn */
   expires?: string | null;
@@ -1653,7 +1751,7 @@ export type ObjectUpdateResult = {
   object: CanvasObject;
   /** as object.create's */
   placement?: "moved";
-  /** present when `props` has keys this type doesn't define (typos like `colour`): each names the key and the type's props. The props are kept anyway */
+  /** present when `props` has keys this type doesn't define (typos like `colour`) and the write keeps them, as object.create's: each names the key and the type's props. The props are kept anyway */
   warnings?: string[];
   /** present when a `size: fit` refit covers others, or a frame change still covers a tile it didn't before (by layout.check's overlap rule; in a batch, only fits, once the whole batch is laid out): the ids of the tiles it covers */
   overlaps?: Id[];
@@ -1665,7 +1763,7 @@ export type ObjectUpsertParams = {
   board?: Id;
   key: ObjectKey;
   type: ObjectType;
-  /** the type's props, as for object.create (on an update, merged into the object's) */
+  /** the type's props, as for object.create (on an update, merged into the object's). On easld every upsert's props are checked as object.create's, even when an object holds `key` (an upsert can't be marked with `viewer`): a note's `markdown`, an html tile's `html`, and an image's or a video's `path` must be given, a nonblank string, on every call */
   props: Record<string, unknown>;
   /** as for object.create; on an update, as object.update's (any of x, y, w, h). Omit it to leave where the object is (a region the user moved stays moved) */
   frame?: Frame | FitFrame | SizeFrame;
@@ -1689,7 +1787,7 @@ export type ObjectUpsertResult = {
   created: boolean;
   /** as object.create's */
   placement?: "moved";
-  /** as object.create's */
+  /** as object.create's, except upserts do not warn about refused question context image paths, and easld, which refuses keys a type doesn't define on every upsert, never warns about props */
   warnings?: string[];
   /** as object.create's */
   diagram?: Record<string, unknown>;
@@ -1701,6 +1799,10 @@ export type ObjectUpsertResult = {
 
 export type ObjectDeleteParams = {
   id: Id;
+  /** easld only: the open board the object is on (`not_found` if it isn't); never filled from this terminal's board. Without it, an open board that holds `id` */
+  board?: Id;
+  /** easld only, with `board`: the board.get `opening` the delete is for. Once easld has closed the board and opened it again since, the delete is `conflict`, with nothing deleted */
+  opening?: string;
   /** With step, record this remote window's edit for board.undo. Both fields are required together and forbidden inside object.batch. */
   viewer?: ViewerId;
   /** The viewer's gesture id; writes with the same id form one undo step. */
@@ -1753,6 +1855,17 @@ export type ObjectReloadResult = {
 
 export type ObjectBatchParams = {
   board?: Id;
+  /** The opening returned by board.get for this board. Scope fields are easld-only and required together with board. */
+  opening?: string;
+  /** The remote window whose undo history receives the batch. */
+  viewer?: ViewerId;
+  /** The viewer's gesture id. */
+  step?: number;
+  /** The board revision returned by board.get, not an individual object revision. */
+  rev?: number;
+  /** Easld scoped batches only. `true` selects typed `$n` references and requires all ops to be non-terminal object.create, including for group-only batches. Omitted or `false` preserves inference: typed references apply to scoped create-only batches with at least one non-group create. Other batches use general `$n` substitution. */
+  objectRefs?: boolean;
+  /** On easld, unscoped batches check create, update, and upsert props as those methods do on their own, against the preceding ops, before applying the batch. Scoped viewer batches keep accepting legacy props. */
   ops: ({
     method: "object.create" | "object.update" | "object.upsert" | "object.delete" | "layout.place" | "layout.stack" | "layout.translate" | "layout.grid";
     params: Record<string, unknown>;
@@ -2007,6 +2120,8 @@ export type AgentListResult = {
 export type AgentPromptParams = {
   /** a tile id, `name` or `name@board` (the board's name is its root folder's name): a bare name is looked up on the caller's board first, then on every open board; more than one match is `ambiguous` */
   target: string;
+  /** easld only, with `composer: true`: the exact ID of the open board where `target` is an exact terminal tile ID. If that board or terminal is missing, returns `not_found` without trying another board or a name. Never filled from this terminal's board. */
+  board?: Id;
   text: string;
   /** objects on the target's board to attach, e.g. [{"object": "obj_…"}, {"object": "obj_…", "lines": {"start": 41, "end": 48}}] */
   mentions?: PromptMention[];
@@ -2041,9 +2156,9 @@ export type AgentPromptParams = {
   answer?: boolean;
 };
 export type AgentPromptResult = {
-  /** as it was when the prompt was submitted (its lifecycle is still the previous turn's) */
+  /** as it was when the prompt was submitted (its lifecycle is still the previous turn's). Typed through a client on easld: easld's own entry, with the keyboard focus the client saw (`focused`) and nothing else of the client's */
   agent?: Agent;
-  /** when it was typed, or queued as a message */
+  /** when it was typed, or queued as a message. Typed through a client on easld: when the client says it was typed, in UTC to the second (`2026-12-12T11:27:14Z`), or when easld heard so if the client gives none it can read in RFC 3339's syntax (an offset's hours 00-23, its minutes 00-59) */
   submittedAt?: string;
   /** message: queued for the integration; typed: submitted to the terminal. These carry agent, submittedAt and waitable. Receipt states: pending is still in progress; not-delivered is definitively cancelled or refused before execution; unknown must never be retried or restored as an unsent draft. */
   delivery: "message" | "typed" | "pending" | "not-delivered" | "unknown";
@@ -2134,7 +2249,7 @@ export type AgentRestartParams = {
   force?: boolean;
 };
 export type AgentRestartResult = {
-  /** the tile as relaunched: lifecycle `unknown` until its new agent reports, or the `done` the user hasn't seen, or the `idle` of a turn that ended on an error (`error`) */
+  /** the tile as relaunched: lifecycle `unknown` until its new agent reports, or the `done` the user hasn't seen, or the `idle` of a turn that ended on an error (`error`). Relaunched through a client on easld: easld's own entry, with the keyboard focus the client saw (`focused`) and nothing else of the client's */
   agent: Agent;
   /** the argv the new session runs */
   command: string[];
@@ -2154,6 +2269,10 @@ export type FollowReportResult = Record<string, unknown>;
 
 export type ViewSeenParams = {
   id: Id;
+  /** easld only: the open board that holds id. Without it, easld requires exactly one open board to hold id. Clients do not fill it from the terminal's board. */
+  board?: Id;
+  /** easld only, with board: the board.get opening the viewer saw. If the board has since reopened, easld returns conflict and changes nothing. */
+  opening?: string;
   rev?: number;
   marker?: AttentionMarker;
 };
@@ -2365,7 +2484,12 @@ export type EventsSubscribeParams = {
   board?: Id;
   events?: string[];
 };
-export type EventsSubscribeResult = Record<string, unknown>;
+export type EventsSubscribeResult = {
+  /** easld only: board.get takes `cursor` and answers with what changed. Omitted by hosts that always send the whole board. */
+  boardCursor?: boolean;
+  /** easld only: board.get takes `routes` and answers with the lines of `avoid` arrows. Omitted by hosts that send only their bounds. */
+  boardRoutes?: boolean;
+};
 
 export type ViewerActivityParams = {
   /** a board owned by this server; an app-local remote tab target is unsupported. Report on the board host's subscribed connection instead */
@@ -2386,7 +2510,7 @@ export type ClientAttachParams = {
   host?: string;
   /** this app home's persistent machine identity, unchanged across reconnects and relaunches; distinct from the connection's cli_ id. Needed to serve browser.call */
   identity?: Id;
-  /** the methods this client answers: view.get, view.render, view.snapshot, agent.prompt, agent.read, agent.restart, object.reload, object.measure, text.measure, browser.call, surface.stream, surface.ack, surface.progress, surface.input, surface.answer, surface.stop (others are ignored) */
+  /** the methods this client answers: view.get, view.render, view.render.partial (view.render, but it draws only some object types: asked only while no client that serves view.render shows the board), view.snapshot, agent.prompt, agent.read, agent.restart, object.reload, object.measure, text.measure, browser.call, surface.stream, surface.ack, surface.progress, surface.input, surface.answer, surface.stop (others are ignored) */
   serves: string[];
   /** the boards this client serves, in a window, tab, or background attachment, each open on the server; default none */
   boards?: Id[];
@@ -2472,8 +2596,16 @@ export type TextMeasureResult = {
 /** Every API method, grouped by namespace (`api.board.get(...)`). */
 export interface CanvasApi {
   image: {
-    /** Read an image object's file under HostFiles.boardImage authorization and its 4194304-byte limit. Return original for unsupported formats, animated PNG (acTL before IDAT), EXIF orientation other than 1, natural long edge no larger than maxPixels, more than 16000000 natural pixels, or PNG output no smaller than the source. Invalid PNG/JPEG raster data is unreadable. Preview preserves alpha and aspect ratio without upscaling: long edge maxPixels, short edge max(1, round(naturalShort * maxPixels / naturalLong)). Version uses the stable read descriptor's exact nanosecond metadata. File errors are refused, not_found, too_large, unreadable or unavailable; request/type errors are invalid_params. Original explicitly selects original-file transport, not an error fallback. */
+    /** Read an image object's file under HostFiles.boardImage authorization and its 4194304-byte limit. When supplied, board, opening and rev guard the board and object revision used for the read; a mismatch of opening or revision is a conflict, and an ID on multiple open boards requires board. Opening requires an explicit board. The native Mac host returns unsupported for an opening guard on a local board; a named remote board is checked by its host. Return original for unsupported formats, animated PNG (acTL before IDAT), EXIF orientation other than 1, natural long edge no larger than maxPixels, more than 16000000 natural pixels, or PNG output no smaller than the source. Invalid PNG/JPEG raster data is unreadable. Preview preserves alpha and aspect ratio without upscaling: long edge maxPixels, short edge max(1, round(naturalShort * maxPixels / naturalLong)). Version uses the stable read descriptor's exact nanosecond metadata. File errors are refused, not_found, too_large, unreadable or unavailable; request/type errors are invalid_params. Original explicitly selects original-file transport, not an error fallback. */
     preview(params: ImagePreviewParams): Promise<ImagePreviewResult>;
+  };
+  code: {
+    /** Read a code tile's source on easld, confined to the board's directory and its counterparts in registered worktrees. Live paths and pinned git entries cannot be symlinks. Optional opening and rev guard the snapshot used for the read; mismatches return conflict. Opening requires an explicit board, as does an ID present on more than one open board. With no startLine, the window starts three lines before the resolved highlight, or at line 1. Explicit starts past the scanned source clamp to its last line. */
+    preview(params: CodePreviewParams): Promise<CodePreviewResult>;
+  };
+  changes: {
+    /** Read a bounded unified diff for a changes tile on easld, confined to the board's Git repository and its worktrees. Includes untracked files in a worktree review. Optional opening and rev guard the snapshot used for the read; mismatches return conflict. Opening requires an explicit board, as does an ID present on more than one open board. Offsets past the scanned diff clamp to its last line, or to zero if empty. */
+    preview(params: ChangesPreviewParams): Promise<ChangesPreviewResult>;
   };
   surface: {
     /** Open a connection-owned stream of the existing browser WKWebView, not a new page. Requires events.subscribe for surface.frame and the tile's canonical board on this same connection. Starts with outstanding frame 0. No frame event precedes surface.ack frame 0. At most one logical frame is outstanding and credits never accumulate. Acknowledge only after complete decoding and presentation. JPEG is the default. Explicit PNG remains lossless. Explicit h264 negotiates adaptive JPEG or predicted ESV1 motion with a bounded sharp H264 reference. Refresh uses ordered 16 KiB chunks with one outstanding chunk, and surface.progress never grants decode credit. Input may supersede only refresh. The next frame declares its canceled range and independently resets prediction. New video sessions, resizes, and motion resumption after sharp prediction require a keyframe. Reopen after an undeclared sequence gap or decoding failure. Easld pins the stream to the exact drawingMachine attachment and forwards image bytes unchanged to the owning viewer. Private-event hearing is captured at open. Reopen to use subscriptions added later. Drawing changes, board or tile closure, and either endpoint disconnect end the relay without replay. */
@@ -2548,11 +2680,11 @@ export interface CanvasApi {
     get(params: ObjectGetParams): Promise<ObjectGetResult>;
     /** Find objects by what they are instead of by id: `key` returns the object holding that `props.key` (ObjectKey) as object.get does (`as: graph` too), or `not_found`; `keyPrefix` lists every object whose key starts with it, in key order ("REL-" for every ticket's region), possibly none; `type` lists every object of that type, oldest first, and with `status` only those whose `props.status` is it (`type: question, status: open`: the questions still waiting on the user). One of key, keyPrefix, type. Per board: `board` defaults as for object.create. */
     find(params?: ObjectFindParams): Promise<ObjectFindResult>;
-    /** Create an object. Omit `frame` (or give only its `w` and `h`) to let the board place it in the free spot nearest the calling agent's terminal (or the viewport center for users): clear of every tile and group, inside the user's view when the terminal is on screen and there's room within 600 pt of it (else beside it, even out of view). A code tile without a frame is as wide as its file's longest line needs at its `zoom`, from 640 up to 200 columns (1546 at zoom 1; the working-tree file, up to 1 MiB; a follow tile and one shown from git, `ref` or `pinnedCommit`, stay 640), and 446 tall. `size: fit` sizes the frame to the content (object.measure; notes and text wrap at `frame.w`; code is at most `frame.w` wide, default 1546 (200 columns), and wraps longer lines; html is `frame.w` wide, default 640, and as tall as its page at that width, at most 4000; changes shows every hunk, as wide as its longest line up to `frame.w`, default 960, longer lines wrapped, at most 4000 tall, and a fitted changes tile grows with its diff; image is its picture at one point per pixel, scaled down to at most `frame.w`, default 960, plus the title bar and caption; a diagram is its graph: kind graph reads `props.knowledge`; a calls diagram without `props.graph` is computed first, waiting for the language server up to 60 s as object.reload does, then fitted, and `diagram` says how that went). A note without a frame height is always fitted to its markdown (at `frame.w`, default 280), and an image to its picture, so `frame` may be just x, y, w (or omitted). A note's line-range fences (`file=…#L…`) are stored with the `anchor=` their tile would write back, so the result's `rev` is the one to update with. The caller's tile (EASL_TILE_ID) becomes createdBy. A changes tile the calling agent already made for the same `root`, `base`, and `paths` is reused rather than duplicated: it takes the call's other props, `frame`, and `size`, and the result says `reused: true`. */
+    /** Create an object. Omit `frame` (or give only its `w` and `h`) to let the board place it in the free spot nearest the calling agent's terminal (or the viewport center for users): clear of every tile and group, inside the user's view when the terminal is on screen and there's room within 600 pt of it (else beside it, even out of view). A code tile without a frame is as wide as its file's longest line needs at its `zoom`, from 640 up to 200 columns (1546 at zoom 1; the working-tree file, up to 1 MiB; a follow tile and one shown from git, `ref` or `pinnedCommit`, stay 640), and 446 tall. `size: fit` sizes the frame to the content (object.measure; notes and text wrap at `frame.w`; code is at most `frame.w` wide, default 1546 (200 columns), and wraps longer lines; html is `frame.w` wide, default 640, and as tall as its page at that width, at most 4000; changes shows every hunk, as wide as its longest line up to `frame.w`, default 960, longer lines wrapped, at most 4000 tall, and a fitted changes tile grows with its diff; image is its picture at one point per pixel, scaled down to at most `frame.w`, default 960, plus the title bar and caption; a diagram is its graph: kind graph reads `props.knowledge`; a calls diagram without `props.graph` is computed first, waiting for the language server up to 60 s as object.reload does, then fitted, and `diagram` says how that went). A note without a frame height is always fitted to its markdown (at `frame.w`, default 280), and an image to its picture, so `frame` may be just x, y, w (or omitted). A note's line-range fences (`file=…#L…`) are stored with the `anchor=` their tile would write back, so the result's `rev` is the one to update with. The caller's tile (EASL_TILE_ID) becomes createdBy. A changes tile the calling agent already made for the same `root`, `base`, and `paths` is reused rather than duplicated: it takes the call's other props, `frame`, and `size`, and the result says `reused: true`. On easld, a prop the type doesn't define, or a note, html tile, image or video without nonblank content, is `invalid_params` unless the write is marked with `viewer` and `step` (see `props`). */
     create(params: ObjectCreateParams): Promise<ObjectCreateResult>;
-    /** Patch an object's frame, stacking order z, and/or props (shallow merge, except HTML state merges per top-level key: null deletes a state key; state: null clears all state). `frame` may give any of x, y, w, h; the rest stay. Pass `rev` for optimistic concurrency (a note's fences are anchored as on create). `size: fit` re-measures the frame from the (patched) content at its current position and width (code: at most `frame.w`, default 1546; image: at most `frame.w`, default 960; never their current width), or at `frame` x, y, w. Without `frame` x or y it doesn't grow over objects it didn't already overlap: it grows up and/or left instead (keeping its bottom or right edge), else moves to the nearest free spot no farther than its longer side, else grows in place (the result's `overlaps` names what it covers). After changing an html tile's `html` or a note's `markdown`, pass `size: "fit"` in the same update to refit its height to the new content. */
+    /** Patch an object's frame, stacking order z, and/or props (shallow merge, except HTML state merges per top-level key: null deletes a state key; state: null clears all state). `frame` may give any of x, y, w, h; the rest stay. Pass `rev` for optimistic concurrency (a note's fences are anchored as on create). `size: fit` re-measures the frame from the (patched) content at its current position and width (code: at most `frame.w`, default 1546; image: at most `frame.w`, default 960; never their current width), or at `frame` x, y, w. Without `frame` x or y it doesn't grow over objects it didn't already overlap: it grows up and/or left instead (keeping its bottom or right edge), else moves to the nearest free spot no farther than its longer side, else grows in place (the result's `overlaps` names what it covers). After changing an html tile's `html` or a note's `markdown`, pass `size: "fit"` in the same update to refit its height to the new content. On easld, an `id` that more than one open board holds needs `board` (`invalid_params` without it), and an update that would grow its object's JSON, or its board's board.get, past what easld can send is `too_large`, with nothing changed. On easld, a props patch with a key the type doesn't define, or one leaving a note, html tile, image or video without nonblank content, is `invalid_params` unless the write is marked with `viewer` and `step` (see `props`). */
     update(params: ObjectUpdateParams): Promise<ObjectUpdateResult>;
-    /** Create or update by key, so a script that rebuilds part of the board (a region per ticket) can run again and again without keeping ids: when an object on the board holds `key` it is updated (`props` shallow-merged except HTML state, which merges per top-level key; `frame` and `size` as object.update; its type must be `type`, else `conflict`), else one is created as object.create would with `key` added to its props. Either way the result names the object's id; `created` says which happened. In object.batch, later ops can name it as "$n" either way, and an upsert of a key an earlier op of the batch creates updates that one. */
+    /** Create or update by key, so a script that rebuilds part of the board (a region per ticket) can run again and again without keeping ids: when an object on the board holds `key` it is updated (`props` shallow-merged except HTML state, which merges per top-level key; `frame` and `size` as object.update; its type must be `type`, else `conflict`), else one is created as object.create would with `key` added to its props. Either way the result names the object's id; `created` says which happened. In object.batch, later ops can name it as "$n" either way, and an upsert of a key an earlier op of the batch creates updates that one. On easld, props are checked as object.create's even when `key` is held, so an upsert of a note, html tile, image or video always gives its nonblank content (see `props`). */
     upsert(params: ObjectUpsertParams): Promise<ObjectUpsertResult>;
     /** Delete an object (and remove it from any staged mentions). Arrows bound to it keep their drawn route: that end becomes a free `point` where it last attached. */
     delete(params: ObjectDeleteParams): Promise<ObjectDeleteResult>;
@@ -2560,7 +2692,7 @@ export interface CanvasApi {
     measure(params: ObjectMeasureParams): Promise<ObjectMeasureResult>;
     /** Load a browser tile's page again, as its reload button does (the same address, Back history untouched; a failed load is retried): any browser tile, including one the user or `object.create` made. Waits until the page has loaded or `timeoutMs` passes, so an `easl get <tile> --since <cursor>` right after reads the new page's log (`reloaded: true`). The page changes that follow are credited to `caller` in `board.history`. A calls diagram tile is computed again from the code (its nodes re-resolved by symbol; gone ones badged stale), waiting up to `timeoutMs` (default 60000: a language server's first answers in a project take a while); the result counts nodes and names the stale ones, and `object.get` has the graph (`props.graph`). A kind graph diagram reads only `props.knowledge` and reload is a no-op success. Only browser and diagram tiles reload: code, note and changes tiles follow their files by themselves. */
     reload(params: ObjectReloadParams): Promise<ObjectReloadResult>;
-    /** Apply several changes atomically: one board revision and one undo step, and if any op fails nothing changes (the error names the op). Ops are object.create/update/upsert/delete and layout.place/stack/translate/grid with their usual params; the string "$n" anywhere in an op's params stands for the id op n created (or, an upsert, created or updated) (e.g. an arrow from "$0" to "$1", a group with members ["$0", "$1"], a grid cell {"id": "$2", "row": 0, "col": 1}). New overlaps on created or frame-updated tiles are checked only after all ops, and an adjusted op returns the actual frame and `placement: "moved"`. Use `overlap: "allow"` on the op that sets an intentional overlap. */
+    /** Apply several changes atomically as one board revision and one undo step. If any op fails, the error names the op and nothing changes. Unscoped batches accept object.create, object.update, object.upsert, object.delete, layout.place, layout.stack, layout.translate, and layout.grid. A scoped batch is easld-only. If any of `opening`, `viewer`, `step`, `rev`, or `objectRefs` is present, `board`, `opening`, `viewer`, `step`, and `rev` are required. Use the `opening` and `revision` from board.get. A stale opening or revision returns `conflict` without changing objects, revision, or undo history. A scoped create-only batch can create any non-terminal object type. Other scoped batches accept only layout.translate, object.delete of a non-terminal, and object.create of a group. Deleting a group ungroups it without deleting its members. No op may take `viewer` or `step` in its own params. IDs name objects on the batch's board. In typed reference mode, `$n` names the object created by op n, counting from zero. Only `parent`, `group`, group `props.members` entries, arrow `props.from.object` and `props.to.object`, and question `props.context` entries' `object` fields are reference positions. `group` and group members can reference only earlier ops. Parent, arrow endpoints, and question context can also reference later ops. Other strings, such as a note or title containing `$0`, stay literal. Outside typed reference mode, a whole string `$n` anywhere in an op's parameter values names the object an earlier op created or upserted. For unscoped batches, the host checks new overlaps after all ops. An adjusted op returns the actual frame and `placement: "moved"`. Use `overlap: "allow"` on the op that sets an intentional overlap. On easld, if the batch would leave an object, the board, the reply, or an event longer than the line limit, it returns `too_large` and leaves no revision, event, or log entry. */
     batch(params: ObjectBatchParams): Promise<ObjectBatchResult>;
   };
   layout: {
@@ -2628,13 +2760,13 @@ export interface CanvasApi {
     activity(params: ViewerActivityParams): Promise<ViewerActivityResult>;
   };
   client: {
-    /** Attach this connection as a Mac client serving the named methods and open boards, including background boards. The optional identity is persistent per app home; the returned cli_ id identifies only this connection. Older schema versions are refused unavailable; newer versions speak the server's version, and equal versions work across schema hashes. Unknown attach params and serves names are ignored. Calls normally go to the capable viewer that focused this board last, then focused most recently, then attached last. Browser calls, browser object.reload and view.render targeting one browser instead go only to the tile's persisted drawingMachine identity. A singleton target list also names one browser. Multi-object render lists and rectangles stay on the viewer's compositor, including streamed browsers owned elsewhere. An eligible creator supplies a new browser's default; otherwise the earliest eligible attached Mac supplies it. The first eligible attachment fills existing missing owners. Disconnect never migrates a page. Delegated requests retain their method, with canonical board/target ids. Prompt mentions are queued by easld. HTML measurement receives resolved props and width. Rendering is requested inline without out; only the server writes caller-requested render files. Results and errors otherwise pass through. Reload waits timeoutMs plus 5 s; render waits timeoutMs plus 30 s. Browser wait uses its requested timeout plus grace. Other deadlines are 5 s for view.get, 30 s for view.snapshot, 25 s for HTML object.measure, 10 s for terminal calls and 2 s for text.measure. Missing, disconnected or unresponsive clients fail unavailable, except text.measure falls back to the glyph table. Attach again to replace capabilities, boards or focus; closing detaches. Answer delegated calls without awaiting a new request on this same link, and answer text.measure without any server request because it may hold the board lock. */
+    /** Attach this connection as a Mac client serving the named methods and open boards, including background boards. The optional identity is persistent per app home; the returned cli_ id identifies only this connection. Older schema versions are refused unavailable; newer versions speak the server's version, and equal versions work across schema hashes. Unknown attach params and serves names are ignored. Calls normally go to the capable viewer that focused this board last, then focused most recently, then attached last. Browser calls, browser object.reload and view.render targeting one browser instead go only to the tile's persisted drawingMachine identity. A singleton target list also names one browser. Multi-object render lists and rectangles stay on the viewer's compositor, including streamed browsers owned elsewhere. An eligible creator supplies a new browser's default; otherwise the earliest eligible attached Mac supplies it. The first eligible attachment fills existing missing owners. Disconnect never migrates a page. Delegated requests retain their method, with canonical board/target ids. Prompt mentions are queued by easld. HTML measurement receives resolved props and width. Rendering is requested inline without out; only the server writes caller-requested render files. agent.prompt and agent.restart answer with easld's own result, built and measured before the client is asked: easld's agent entry of the terminal with only the keyboard focus the client saw (`focused`), a typed prompt's `submittedAt` as the client gave it, in UTC to the second (else, or when it isn't in RFC 3339's syntax, when easld heard it), and `waitable` as the client said. Other results pass through. Errors pass through with their code, their message cut, where it must be, to the line easld can send under the caller's request id; one whose code leaves no room even without its message goes as internal. Reload waits timeoutMs plus 5 s; render waits timeoutMs plus 30 s. Browser wait uses its requested timeout plus grace. Other deadlines are 5 s for view.get, 30 s for view.snapshot, 25 s for HTML object.measure, 10 s for terminal calls and 2 s for text.measure. Missing, disconnected or unresponsive clients fail unavailable, except text.measure falls back to the glyph table. Attach again to replace capabilities, boards or focus; closing detaches. Answer delegated calls without awaiting a new request on this same link, and answer text.measure without any server request because it may hold the board lock. */
     attach(params: ClientAttachParams): Promise<ClientAttachResult>;
     /** The clients attached to easld, including background viewers. Each entry names its app, host, served boards and methods. Entries, boards and methods are sorted by id or name. The Mac app answers unsupported. */
     list(params?: ClientListParams): Promise<ClientListResult>;
   };
   browser: {
-    /** Run a page-scoped cmux browser command on this browser tile's persisted drawingMachine. Easld forwards only to that attached identity, never to the most recently focused viewer. The drawing Mac uses its own page and profile. Results and errors pass through in memory; no page body, image, cookie or profile is stored by easld. Offline returns unavailable naming the drawing machine. Structural cmux open, list and close stay on easld. The Mac app's host API answers unsupported; its own agents use the cmux socket. */
+    /** Run a page-scoped cmux browser command on this browser tile's persisted drawingMachine. Easld forwards only to that attached identity, never to the most recently focused viewer. The drawing Mac uses its own page and profile. Results and errors pass through in memory, an error's message cut, where it must be, to the line easld can send; no page body, image, cookie or profile is stored by easld. Offline returns unavailable naming the drawing machine. Structural cmux open, list and close stay on easld. The Mac app's host API answers unsupported; its own agents use the cmux socket. */
     call(params: BrowserCallParams): Promise<BrowserCallResult>;
     /** A drawing Mac reports committed page URL and title metadata to easld. Only an attached client serving this board whose persistent identity matches the tile's drawingMachine may report. URL commits preserve agent, user or system credit; pageTitle is bookkeeping with no rev bump. No page body, image, cookie, log or profile field is accepted. The Mac app's host API answers unsupported. */
     report(params: BrowserReportParams): Promise<BrowserReportResult>;
@@ -2653,6 +2785,12 @@ export function bindMethods(call: (method: string, params: object, envKeys: stri
   return {
     image: {
       preview: (params: ImagePreviewParams) => call("image.preview", params ?? {}, []) as Promise<ImagePreviewResult>,
+    },
+    code: {
+      preview: (params: CodePreviewParams) => call("code.preview", params ?? {}, []) as Promise<CodePreviewResult>,
+    },
+    changes: {
+      preview: (params: ChangesPreviewParams) => call("changes.preview", params ?? {}, []) as Promise<ChangesPreviewResult>,
     },
     surface: {
       stream: (params: SurfaceStreamParams) => call("surface.stream", params ?? {}, []) as Promise<SurfaceStreamResult>,
@@ -2758,7 +2896,7 @@ export function bindMethods(call: (method: string, params: object, envKeys: stri
   };
 }
 
-export const METHODS = ["image.preview","surface.stream","surface.ack","surface.progress","surface.input","surface.answer","surface.stop","system.ping","agent.prompt_epoch","app.metrics","app.update","board.get","board.undo","board.redo","board.history","board.list","board.stale","board.open","board.open_remote","board.close","board.export","object.get","object.find","object.create","object.update","object.upsert","object.delete","object.measure","object.reload","object.batch","layout.place","layout.stack","layout.translate","layout.grid","layout.check","tray.list","tray.stage","tray.unstage","tray.drain","tray.commit","agent.report","agent.report_session","agent.release","agent.list","agent.prompt","agent.wait","agent.read","agent.inbox","agent.restart","follow.report","view.seen","view.attention","view.get","view.open_file","view.open_url","view.render","view.snapshot","session.spawn","session.list","session.kill","relay.open","events.subscribe","viewer.activity","client.attach","client.list","browser.call","browser.report","text.measure"] as const;
+export const METHODS = ["image.preview","code.preview","changes.preview","surface.stream","surface.ack","surface.progress","surface.input","surface.answer","surface.stop","system.ping","agent.prompt_epoch","app.metrics","app.update","board.get","board.undo","board.redo","board.history","board.list","board.stale","board.open","board.open_remote","board.close","board.export","object.get","object.find","object.create","object.update","object.upsert","object.delete","object.measure","object.reload","object.batch","layout.place","layout.stack","layout.translate","layout.grid","layout.check","tray.list","tray.stage","tray.unstage","tray.drain","tray.commit","agent.report","agent.report_session","agent.release","agent.list","agent.prompt","agent.wait","agent.read","agent.inbox","agent.restart","follow.report","view.seen","view.attention","view.get","view.open_file","view.open_url","view.render","view.snapshot","session.spawn","session.list","session.kill","relay.open","events.subscribe","viewer.activity","client.attach","client.list","browser.call","browser.report","text.measure"] as const;
 
 /** Reads the client re-sends when the connection drops after sending (the app restarted), with `timeoutMs` reduced by the time already spent. */
 export const RESEND_METHODS: readonly string[] = ["agent.wait"];

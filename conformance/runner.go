@@ -373,11 +373,19 @@ func (r rawRecord) normalized(norm *normalizer, scenarioIgnore map[string]string
 		rec.Request = norm.value(r.request, "", false)
 	}
 	if r.response != nil {
-		resp := map[string]any{}
-		for k, v := range r.response {
-			resp[k] = v
+		resp := norm.value(r.response, "", false).(map[string]any)
+		if r.step.Call == "board.get" {
+			// Saved results retain easld's opening for templates, but it varies by run.
+			result, _ := resp["result"].(map[string]any)
+			delete(result, "opening")
 		}
-		rec.Response = norm.value(resp, "", false)
+		if r.step.Call == "events.subscribe" {
+			// easld only: what of the protocol its subscribers may use.
+			result, _ := resp["result"].(map[string]any)
+			delete(result, "boardCursor")
+			delete(result, "boardRoutes")
+		}
+		rec.Response = resp
 	}
 	for _, e := range r.events {
 		rec.Events = append(rec.Events, norm.value(e, "", false))

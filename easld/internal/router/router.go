@@ -1,11 +1,12 @@
 // Package router maps schema/easl-api.json methods onto boards: a port of ApiRouter.swift as
 // it behaves without the Mac app's closures (no window, terminal surfaces, WebKit or renderer),
 // whose work goes to an attached Mac client instead (the client protocol, package clients).
-// Every request runs under the registry's lock, as Swift runs everything on the main actor; a
-// call forwarded to a client releases it while it waits.
+// Requests resolve against the registry under its lock, as Swift does on the main actor.
+// Work such as waiting for a forwarded call or producing an image preview runs off the lock.
 package router
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,15 +17,19 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/twaldin/easl/easld/internal/api"
 	"github.com/twaldin/easl/easld/internal/board"
 	"github.com/twaldin/easl/easld/internal/clients"
 	"github.com/twaldin/easl/easld/internal/measure"
+	"github.com/twaldin/easl/easld/internal/mention"
 	"github.com/twaldin/easl/easld/internal/model"
 	"github.com/twaldin/easl/easld/internal/relay"
 	"github.com/twaldin/easl/easld/internal/server"
 	"github.com/twaldin/easl/easld/internal/session"
+	"github.com/twaldin/easl/easld/internal/store"
 	"github.com/twaldin/easl/easld/internal/surfaces"
 	"github.com/twaldin/easl/easld/internal/swiftjson"
 )
@@ -43,12 +48,85 @@ func fail(code, format string, args ...any) error {
 
 func invalid(format string, args ...any) error { return fail(api.CodeInvalidParams, format, args...) }
 
+// bounded is an error whose message easld writes in its reply only as far as line, the line it
+// can send (Board.MaxLine; 0: no limit), leaves room for under the request's id (failureReply): a
+// delegate's, relayed as the delegate wrote it (await), or a submission's, answered again from
+// its receipt.
+type bounded struct {
+	err  error
+	line int
+}
+
+func (e *bounded) Error() string { return e.err.Error() }
+func (e *bounded) Unwrap() error { return e.err }
+
+// failureReply is the error reply to request id for err: a bounded error cut so that the line
+// fits (cutFailure).
+func failureReply(id any, err error) map[string]any {
+	f := asFailure(err)
+	var b *bounded
+	if errors.As(err, &b) {
+		f = cutFailure(f, b.line, func(f *Failure) int { return lineLen(errorReply(id, f)) })
+	}
+	return errorReply(id, f)
+}
+
+// cutFailure is f as a line of at most limit bytes, newline included, carries it, lineOf being
+// the line that carries a failure: f itself when it already fits, or limit is 0; else f with its
+// message cut at a rune's edge, ending "…", what is left of it and the code as they were; but a
+// code that leaves no room even with no message goes as `internal`, saying so as far as the line
+// has room.
+func cutFailure(f *Failure, limit int, lineOf func(*Failure) int) *Failure {
+	if limit <= 0 {
+		return f
+	}
+	over := lineOf(f) - limit
+	if over <= 0 {
+		return f
+	}
+	cut := &Failure{f.Code, cutJSON(f.Message, over)}
+	if lineOf(cut) <= limit {
+		return cut
+	}
+	canonical := &Failure{api.CodeInternal, "the error's code is too long to send"}
+	if over := lineOf(canonical) - limit; over > 0 {
+		canonical.Message = cutJSON(canonical.Message, over)
+	}
+	return canonical
+}
+
+// cutJSON is s cut at a rune's edge, ending "…", so that its JSON is at least over bytes shorter;
+// "" when nothing of it is left so.
+func cutJSON(s string, over int) string {
+	const ellipsis = "…"
+	room := swiftjson.EscapedLen(s, true, math.MaxInt) - over - len(ellipsis)
+	n := 0
+	for i := 0; i < len(s); {
+		_, size := utf8.DecodeRuneInString(s[i:])
+		cost := swiftjson.EscapedLen(s[i:i+size], true, math.MaxInt)
+		if n+cost > room {
+			if i == 0 {
+				return ""
+			}
+			return s[:i] + ellipsis
+		}
+		n += cost
+		i += size
+	}
+	return s
+}
+
 // Conn is what the router needs of a connection.
 type Conn interface {
 	Send(v any) bool
 	IsOpen() bool
 	// Done is closed when the connection closes.
 	Done() <-chan struct{}
+	// Context ends once the connection closes or its server begins closing.
+	Context() context.Context
+	// Go runs f on a goroutine of the connection's own, which its server waits for on close as
+	// it does for a request's; false, f not run, once the connection or server is closing.
+	Go(f func()) bool
 }
 
 // Router serves the API over a board registry.
@@ -59,15 +137,40 @@ type Router struct {
 	// surfaces are the browser streams easld relays from a tile's drawing Mac to their viewers.
 	surfaces *surfaces.Registry
 
+	previewSlots     chan struct{}
+	readPreview      func(context.Context, string, string, int) (*measure.ImagePreview, error)
+	codePreviewSlots chan struct{}
+	readCodePreview  func(context.Context, map[string]any, string, int, int) (api.CodePreview, error)
+
+	codeLocationSlots chan struct{}
+	readLiveCode      func(context.Context, map[string]any, string, *measure.RefSource) *measure.CodeSnapshot
+	codeCounterpart   func(string, string) (string, bool)
+
+	changesPreviewSlots chan struct{}
+	readChangesPreview  func(context.Context, map[string]any, string, int, int) (api.ChangesPreview, error)
+
 	pendingPrompts map[string]time.Time
 	promptEpoch    string
 	promptReceipts map[string]*promptReceipt
 	waiters        []*waiter
-	// messageHolds: which connection holds each message agent.inbox handed out and its
-	// integration hasn't acked yet; offered again once that connection closes.
-	messageHolds map[messageHold]Conn
+	// messageHolds: which poll holds each message agent.inbox handed out and its integration
+	// hasn't acked yet; offered again once that poll's connection closes.
+	messageHolds map[messageHold]holder
+	pollSeq      uint64
+	// watched: the connections holding messages whose close releaseClosed waits for (watchHolds).
+	watched map[Conn]bool
 	// inboxWaiters are agent.inbox long polls waiting for a message to their terminal.
 	inboxWaiters []*inboxWaiter
+	// prepared are renderings made ahead, with their reads let go of the lock, that inboxResult
+	// takes as they are: agent.prompt's for the polls waiting for its message (queueMessage), a
+	// poll's own (readInbox). Nil otherwise.
+	prepared map[messageHold]preparedItem
+	// fetch makes a Reads' reads with the lock let go ((*mention.Reads).Fetch).
+	fetch func(reads *mention.Reads, ctx context.Context)
+	// stopping ends once easld begins shutting down (Shutdown): a prompt still reading its
+	// mentions or waiting for the lock then queues nothing.
+	stopping context.Context
+	stop     context.CancelFunc
 	// restarts: the terminals agent.restart is having a client kill and relaunch, each with
 	// the restart (a number from restartSeq) that holds it. Until it is done nothing reaches the
 	// terminal: agent.prompt is refused, agent.inbox offers nothing, another restart is refused.
@@ -93,6 +196,9 @@ type Router struct {
 	// Reopens is the file listing the boards easld reopens at start when it owns their
 	// terminals (Restore): each board opened is added. "": none.
 	Reopens string
+
+	restoreRefusals []restoreRefusal
+
 	// Log takes easld's notes on the sessions it starts for owned terminals (startNote: an agent
 	// resumed, or the command run and why), a line each; nil: none.
 	Log io.Writer
@@ -107,13 +213,27 @@ type Router struct {
 	startedSessions map[string]startedSession
 }
 
-// New is a router over reg; it observes every board's events (agent.wait), and measures the
-// text of reg's boards through its clients.
+// New is a router over reg; it observes every board's events (agent.wait), measures the text of
+// reg's boards through its clients, and keeps what an API write leaves of them within a line it
+// can send (Board.MaxLine): easld ends a connection rather than queue it a line longer than
+// server.MaxPendingOutput.
 func New(reg *board.Registry) *Router {
-	r := &Router{reg: reg, clients: clients.New(), pendingPrompts: map[string]time.Time{}, messageHolds: map[messageHold]Conn{}, restarts: map[string]uint64{}, closing: map[string]*boardClose{}, typing: map[string]int{}, diagrams: map[string]*diagramJob{},
+	r := &Router{reg: reg, clients: clients.New(), pendingPrompts: map[string]time.Time{}, messageHolds: map[messageHold]holder{}, watched: map[Conn]bool{}, restarts: map[string]uint64{}, closing: map[string]*boardClose{}, typing: map[string]int{}, diagrams: map[string]*diagramJob{},
 		cmux: map[string]*cmuxSocket{}, adopted: map[string]int{},
-		FirstReportGrace: 15 * time.Second, PromptStartGrace: 60 * time.Second}
+		FirstReportGrace: 15 * time.Second, PromptStartGrace: 60 * time.Second, fetch: (*mention.Reads).Fetch}
+	r.previewSlots = make(chan struct{}, 2)
+	r.readPreview = measure.BoardImagePreview
+	r.codePreviewSlots = make(chan struct{}, 2)
+	r.readCodePreview = measure.ReadCodePreview
+	r.codeLocationSlots = make(chan struct{}, 2)
+	r.readLiveCode = func(ctx context.Context, props map[string]any, root string, ref *measure.RefSource) *measure.CodeSnapshot {
+		return measure.SnapshotCodeRange(ctx, props, root, ref, nil)
+	}
+	r.codeCounterpart = store.Counterpart
+	r.changesPreviewSlots = make(chan struct{}, 2)
+	r.readChangesPreview = measure.ReadChangesPreview
 	r.promptEpoch = newPromptEpoch()
+	r.stopping, r.stop = context.WithCancel(context.Background())
 	r.promptReceipts = make(map[string]*promptReceipt)
 	r.surfaces = surfaces.New(r.clients, r.surfaceEnds)
 	reg.Hook = func(b *board.Board, e model.Event) {
@@ -121,13 +241,27 @@ func New(reg *board.Registry) *Router {
 		r.observe(b, e)
 		r.observeSurfaces(b, e)
 	}
-	reg.Bounced = r.bounce
+	reg.Bounced = func(b *board.Board, bounce board.Bounce) { r.bounce(b, bounce, "") }
+	reg.NoticesDropped = r.noticesDropped
 	reg.Terminals = r.terminals
 	reg.Opened = r.opened
-	reg.Texts = r.clients
+	reg.TerminalHome = func() string {
+		if r.Owns != nil {
+			home := r.Owns.Home
+			if strings.HasPrefix(home, "/") && utf8.ValidString(home) && strings.IndexFunc(home, unicode.IsControl) == -1 {
+				return home
+			}
+		}
+		return ""
+	}
+	reg.Texts, reg.MaxLine = r.clients, server.MaxPendingOutput
 	r.clients.OnPresence(r.clientsChanged)
 	return r
 }
+
+// Shutdown: easld is closing. A prompt still reading its mentions, or waiting for the lock,
+// queues nothing from now on, so nothing changes the boards once the server has closed.
+func (r *Router) Shutdown() { r.stop() }
 
 // Clients is the attached clients.
 func (r *Router) Clients() *clients.Registry { return r.clients }
@@ -150,7 +284,10 @@ func (r *Router) Handle(req any, c *server.Conn) any {
 
 // HandleConn is Handle for any connection. The sessions of owned terminals a request created or
 // deleted are up or gone (or their failure logged) before it is answered, and a finite diagram
-// reload has waited for its graph: both happen once the registry's lock is let go.
+// reload has waited for its graph: both happen once the registry's lock is let go, as a board's
+// first routing does, after which its board.get is read again. A measured
+// read (layout.check, text.measure) creates and deletes none, so waits for no session. A
+// successful preview queues its own reply before releasing its admission slot.
 func (r *Router) HandleConn(req any, c Conn) any {
 	if reply, ok := r.hostCall(req); ok {
 		return reply
@@ -158,33 +295,70 @@ func (r *Router) HandleConn(req any, c Conn) any {
 	if reply, ok := r.surfaceCall(req, c); ok {
 		return reply
 	}
-	reply, before, after := r.locked(req, c)
-	if after != before {
+	blankFrom := blankSender(req)
+	reply, before, after := r.locked(req, c, blankFrom)
+	for {
+		first, ok := reply.(*board.FirstRouting)
+		if !ok {
+			break
+		}
+		first.Make()
+		r.reg.Mu.Lock()
+		first.Keep()
+		r.reg.Mu.Unlock()
+		reply, before, after = r.locked(req, c, blankFrom)
+	}
+	if after != before && !measuredRead(req) {
 		r.waitSessions(after)
 	}
 	if wait, ok := reply.(diagramWait); ok {
 		return r.awaitDiagram(wait)
 	}
 	if read, ok := reply.(imagePreviewRead); ok {
-		result, err := read.run()
-		if err != nil {
-			return errorReply(read.requestID, asFailure(err))
+		return r.replyImagePreview(c, read)
+	}
+	if read, ok := reply.(codePreviewRead); ok {
+		return r.replyCodePreview(c, read)
+	}
+	if read, ok := reply.(changesPreviewRead); ok {
+		return r.replyChangesPreview(c, read)
+	}
+	if prep, ok := reply.(questionImagePrep); ok {
+		warnings := classifyQuestionImages(prep.root, prep.paths)
+		var wroteBefore, wroteAfter uint64
+		reply, wroteBefore, wroteAfter = r.commitQuestionImages(prep, warnings)
+		if wroteAfter != wroteBefore && !measuredRead(req) {
+			r.waitSessions(wroteAfter)
 		}
-		return okReply(read.requestID, result)
 	}
 	return reply
 }
 
-// locked handles req under the registry's lock, with the session jobs queued before and after.
-func (r *Router) locked(req any, c Conn) (reply any, before, after uint64) {
-	r.reg.Mu.Lock()
-	defer r.reg.Mu.Unlock()
-	before = r.queuedSessions()
-	reply = r.handle(req, c)
-	return reply, before, r.queuedSessions()
+type requestWork struct {
+	started  time.Time
+	sessions uint64
 }
 
-func (r *Router) handle(req any, c Conn) any {
+// locked handles req under the registry's lock, with the session jobs queued before and after.
+// blankFrom is blankSender's verdict, made before the lock.
+func (r *Router) locked(req any, c Conn, blankFrom bool) (reply any, before, after uint64) {
+	work := requestWork{started: time.Now()}
+	r.reg.Mu.Lock()
+	defer r.reg.Mu.Unlock()
+	work.sessions = r.queuedSessions()
+	reply = r.handle(req, c, blankFrom, &work)
+	return reply, work.sessions, r.queuedSessions()
+}
+
+// measuredRead: req is layout.check or text.measure, which queue no session job but let the
+// registry's lock go while a client measures their text (unlockedTexts): the jobs locked counts
+// as queued meanwhile are other requests', which those requests wait for.
+func measuredRead(req any) bool {
+	m, _ := req.(map[string]any)
+	return m["method"] == "layout.check" || m["method"] == "text.measure"
+}
+
+func (r *Router) handle(req any, c Conn, blankFrom bool, work *requestWork) any {
 	m, _ := req.(map[string]any)
 	id := m["id"]
 	method, ok := m["method"].(string)
@@ -195,9 +369,9 @@ func (r *Router) handle(req any, c Conn) any {
 	if !present || params == nil {
 		params = map[string]any{}
 	}
-	result, err := r.call(id, method, params, c)
+	result, err := r.call(id, method, params, c, blankFrom, work)
 	if err != nil {
-		return errorReply(id, asFailure(err))
+		return failureReply(id, err)
 	}
 	if result == nil {
 		return nil
@@ -205,9 +379,23 @@ func (r *Router) handle(req any, c Conn) any {
 	if wait, ok := result.(diagramWait); ok {
 		return wait
 	}
+	if first, ok := result.(*board.FirstRouting); ok {
+		return first
+	}
 	if read, ok := result.(imagePreviewRead); ok {
 		read.requestID = id
 		return read
+	}
+	if read, ok := result.(codePreviewRead); ok {
+		read.requestID = id
+		return read
+	}
+	if read, ok := result.(changesPreviewRead); ok {
+		read.requestID = id
+		return read
+	}
+	if prep, ok := result.(questionImagePrep); ok {
+		return prep
 	}
 	// Swift encodes every result with JSONEncoder (JSONValue.encode), which throws on NaN and
 	// infinities; the change is made, the reply is that error.
@@ -247,6 +435,7 @@ func nonFinite(v any) (swiftjson.NonFinite, bool) {
 			return nf, true
 		}
 		return nonFinite(x.Props)
+	case *swiftjson.Tape: // written to as the numbers in it are found: its Err is that
 	case []model.Object:
 		for _, o := range x {
 			if nf, bad := nonFinite(o); bad {
@@ -263,14 +452,14 @@ func nonFinite(v any) (swiftjson.NonFinite, bool) {
 	return swiftjson.NonFinite{}, false
 }
 
-func (r *Router) call(id any, method string, raw any, c Conn) (any, error) {
+func (r *Router) call(id any, method string, raw any, c Conn, blankFrom bool, work *requestWork) (any, error) {
 	if method == "client.attach" {
 		// A newer client may send params this server doesn't know: they are ignored.
 		raw = known(method, raw)
 	}
 	if method == "agent.prompt" {
 		p, _ := raw.(map[string]any)
-		return r.prompt(p)
+		return r.prompt(r.stopping, id, p, blankFrom)
 	}
 	if err := checkParams(method, raw); err != nil {
 		return nil, err
@@ -283,6 +472,8 @@ func (r *Router) call(id any, method string, raw any, c Conn) (any, error) {
 		return r.clientList(), nil
 	case "text.measure":
 		return r.textMeasure(p)
+	case "code.validate_location":
+		return r.validateCodeLocation(p, c, work)
 	case "events.subscribe":
 		boardID := ""
 		if s, ok := p["board"].(string); ok {
@@ -301,7 +492,7 @@ func (r *Router) call(id any, method string, raw any, c Conn) (any, error) {
 			}
 		}
 		r.reg.Subscribe(c, boardID, events)
-		c.Send(okReply(id, map[string]any{}))
+		c.Send(okReply(id, map[string]any{"boardCursor": true, "boardRoutes": true}))
 		return nil, nil
 	case "agent.wait":
 		return r.wait(id, p, c)
@@ -310,13 +501,13 @@ func (r *Router) call(id any, method string, raw any, c Conn) (any, error) {
 	case "agent.read":
 		return r.read(p)
 	case "agent.restart":
-		return r.restart(p)
+		return r.restart(id, p)
 	case "view.render":
 		return r.render(id, p)
 	case "view.snapshot":
 		return r.snapshot(p)
 	case "tray.drain":
-		return r.drain(p)
+		return r.drain(id, p)
 	case "object.get":
 		return r.get(p)
 	case "object.find":
@@ -326,17 +517,17 @@ func (r *Router) call(id any, method string, raw any, c Conn) (any, error) {
 	case "object.reload":
 		return r.reload(id, p)
 	case "object.batch":
-		return r.batch(p, c)
+		return r.batch(id, p, c, work)
 	case "layout.check":
 		return r.check(p)
 	case "object.create", "object.update", "object.upsert":
-		return r.write(method, p, c)
+		return r.write(id, method, p, c, work)
 	case "browser.call":
 		return r.browserCall(p)
 	case "browser.report":
-		return r.browserReport(p, c)
+		return r.browserReport(id, p, c)
 	}
-	return r.dispatch(method, p, c)
+	return r.dispatch(id, method, p, c)
 }
 
 func okReply(id, result any) map[string]any {
@@ -395,6 +586,13 @@ func asFailure(err error) *Failure {
 // naming what the method takes.
 func checkParams(method string, raw any) error {
 	spec, ok := api.Methods[method]
+	// The desktop-only location check does not change the shared v2 schema.
+	if method == "code.validate_location" {
+		spec, ok = api.ParamSpec{
+			Accepted: []string{"board", "opening", "path", "line", "endLine"},
+			Required: []string{"board", "opening", "path"},
+		}, true
+	}
 	given, isObject := raw.(map[string]any)
 	if !ok || !isObject {
 		return nil
@@ -402,6 +600,12 @@ func checkParams(method string, raw any) error {
 	accepted := map[string]bool{}
 	for _, a := range spec.Accepted {
 		accepted[a] = true
+	}
+	if value, present := given["requireLocation"]; method == "object.create" && present {
+		if _, ok := value.(bool); !ok {
+			return invalid("requireLocation must be a boolean")
+		}
+		accepted["requireLocation"] = true
 	}
 	if value, present := given["allowTerminalExpiry"]; present && accepted["allowTerminalExpiry"] {
 		if _, ok := value.(bool); !ok {
@@ -497,14 +701,21 @@ func strings_(list any) []string {
 	return out
 }
 
-// boardOf is the target board: explicit board, else the caller tile's, else the frontmost.
+// boardOf is the target board: explicit board, else the caller tile's, else the frontmost. An
+// `opening` needs the explicit board, and that board still in it (inOpening).
 func (r *Router) boardOf(p map[string]any) (*board.Board, error) {
 	if id, ok := p["board"].(string); ok {
 		b, ok := r.reg.Board(id)
 		if !ok {
 			return nil, board.NotFound("board %s", id)
 		}
+		if err := inOpening(b, p); err != nil {
+			return nil, err
+		}
 		return r.availableBoard(b)
+	}
+	if _, named := p["opening"]; named {
+		return nil, invalid("opening needs board")
 	}
 	if caller, ok := p["caller"].(string); ok {
 		if b, ok := r.reg.Containing(caller); ok {
@@ -523,6 +734,71 @@ func (r *Router) boardForObject(id string) (*board.Board, error) {
 		return nil, board.NotFound("object %s", id)
 	}
 	return r.availableBoard(b)
+}
+
+// objectBoard is the open board whose object `id` a write with params p names: p's `board`, when
+// it gives one, else the one open board that holds such an object. Without `board`, an id that
+// more than one open board holds (a board restored from another's file) is ambiguous, rather
+// than whichever of them sorts first. With `opening` too, the board must still be in that
+// opening (inOpening).
+func (r *Router) objectBoard(p map[string]any, id string) (*board.Board, error) {
+	_, named := p["opening"]
+	raw, scoped := p["board"]
+	if !scoped {
+		if named {
+			return nil, invalid("opening needs board")
+		}
+		var holders []string
+		for _, b := range r.reg.SortedBoards() {
+			if _, ok := b.Objects()[id]; ok {
+				holders = append(holders, b.ID())
+			}
+		}
+		if len(holders) > 1 {
+			return nil, invalid("object %s is on more than one open board (%s): name its board", id, strings.Join(holders, ", "))
+		}
+		return r.boardForObject(id)
+	}
+	name, ok := raw.(string)
+	if !ok {
+		return nil, invalid("board must be a board id")
+	}
+	b, ok := r.reg.Board(name)
+	if !ok {
+		return nil, board.NotFound("board %s", name)
+	}
+	if err := inOpening(b, p); err != nil {
+		return nil, err
+	}
+	if _, ok := b.Objects()[id]; !ok {
+		return nil, board.NotFound("object %s on board %s", id, b.ID())
+	}
+	return r.availableBoard(b)
+}
+
+// inOpening refuses params p that name an `opening` of b other than the one b is in now: b has
+// closed and opened again since, which is a conflict whatever it now holds.
+func inOpening(b *board.Board, p map[string]any) error {
+	opening, named := p["opening"]
+	if !named {
+		return nil
+	}
+	if opening, ok := opening.(string); !ok {
+		return invalid("opening must be a string")
+	} else if opening != b.Opening() {
+		return fail(api.CodeConflict, "board %s has closed and opened again since opening %s: read it again", b.ID(), opening)
+	}
+	return nil
+}
+
+// heldBoard is the open board an op on object id acts on: the board p names, in the opening it
+// names, as each op of a batch names the batch's, else the one holding id.
+func (r *Router) heldBoard(p map[string]any, id string) (*board.Board, error) {
+	_, scoped := p["board"]
+	if _, named := p["opening"]; scoped || named {
+		return r.objectBoard(p, id)
+	}
+	return r.boardForObject(id)
 }
 
 // callerOf honours a caller only when it is a terminal tile on an open board.

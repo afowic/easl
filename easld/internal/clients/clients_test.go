@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -348,6 +349,28 @@ func TestCallFailsUnavailableWhenTheClientDisconnects(t *testing.T) {
 	expectFailure(t, failure, api.CodeUnavailable, "easl 0.2.0 on studio (client "+c.ID+") disconnected before answering view.render")
 }
 
+// What the glyph table measures it measures the same each time it is asked, a caption's text as another
+// kind of item too, and while it is asked by many at once.
+func TestMeasureTextRepeatsTheGlyphTable(t *testing.T) {
+	r := New()
+	items := []measure.TextItem{{Kind: "arrowLabel", Text: "calls"}, {Kind: "text", Text: "calls"}, {Kind: "arrowLabel", Text: "a caption long enough to wrap onto a second line"},
+		{Kind: "label", Text: "calls"}, {Kind: "arrowLabel", Text: "calls"}}
+	want := textmeasure.Approximate(items)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 3 {
+				if got := r.MeasureText(items); !slices.Equal(got, want) {
+					t.Errorf("measured %v, want %v", got, want)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
 func TestMeasureTextFallsBackToTheGlyphTableWhenTheClientMissesItsDeadline(t *testing.T) {
 	r := New()
 	r.MeasureDeadline = 50 * time.Millisecond
@@ -548,13 +571,45 @@ func TestRemoveBoardFailsOnlyItsCallsAndKeepsTheClientServingOtherBoards(t *test
 	}
 }
 
+func TestPromptDispatchChecksTheCurrentAttachment(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		serves []string
+		boards []string
+	}{
+		{"now ambiguous", []string{"agent.prompt"}, []string{board, "brd_b"}},
+		{"no longer serving prompts", []string{"view.get"}, []string{board}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			r := New()
+			conn := newConn()
+			t.Cleanup(conn.hangUp)
+			attach(t, r, conn, current("", "", []string{"agent.prompt"}, []string{board}, board))
+			selected := r.Choose("agent.prompt", board)
+			if selected == nil {
+				t.Fatal("a single-board prompt delegate was not selectable")
+			}
+			attach(t, r, conn, current("", "", test.serves, test.boards, board))
+			_, failure := r.Call(context.Background(), selected, board, "agent.prompt", map[string]any{"target": "term_a", "text": "not safe to type"}, 0)
+			if failure == nil || failure.Code != api.CodeUnavailable || failure.Transport {
+				t.Fatalf("expected a definite dispatch refusal, got %+v", failure)
+			}
+			select {
+			case request := <-conn.sent:
+				t.Fatalf("refused prompt reached the delegate: %v", request)
+			default:
+			}
+		})
+	}
+}
+
 func TestRemoveBoardCannotRejectThenEnqueueAnOverlappingPrompt(t *testing.T) {
 	r := New()
 	conn := &enqueueGateConn{fakeConn: newConn(), started: make(chan struct{}), release: make(chan struct{})}
 	t.Cleanup(conn.hangUp)
 	release := sync.OnceFunc(func() { close(conn.release) })
 	t.Cleanup(release)
-	c := attach(t, r, conn, current("0.2.0", "studio", []string{"agent.prompt", "view.get", "text.measure"}, []string{board, "brd_b"}, board))
+	c := attach(t, r, conn, current("0.2.0", "studio", []string{"agent.prompt"}, []string{board}, board))
 	closed := make(chan *Failure, 1)
 	go func() {
 		_, failure := r.Call(context.Background(), c, board, "agent.prompt", map[string]any{"target": "term_a", "text": "late prompt"}, time.Minute)
@@ -594,6 +649,8 @@ func TestRemoveBoardCannotRejectThenEnqueueAnOverlappingPrompt(t *testing.T) {
 	}
 	_, failure := r.Call(context.Background(), c, board, "agent.prompt", map[string]any{"target": "term_a", "text": "must not be typed"}, time.Minute)
 	expectFailure(t, failure, api.CodeNotFound, "board brd_a was closed")
+
+	attach(t, r, conn, current("0.2.0", "studio", []string{"view.get", "text.measure"}, []string{"brd_b"}, "brd_b"))
 
 	for _, next := range []struct {
 		board, method, result string

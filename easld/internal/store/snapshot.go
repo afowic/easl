@@ -1,8 +1,12 @@
 package store
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"math"
+	"slices"
 	"sort"
 	"time"
 
@@ -26,6 +30,9 @@ type Snapshot struct {
 	Root     string
 	Revision int
 	Objects  []model.Object
+	// Filed is each object's JSON as the file holds it (model.Object.WriteFile), in the file's order,
+	// in place of Objects: a snapshot taken only to be encoded, by a board that kept them.
+	Filed [][]byte
 	// Tray is nil when absent (older files); the board always writes it.
 	Tray         []model.Mention
 	HasTray      bool
@@ -40,9 +47,16 @@ type Snapshot struct {
 	// Messages are the peer messages each terminal's integration hasn't acked yet
 	// (Board.messages); nil when absent.
 	Messages map[string][]Message
+	// HTMLMessages are the page messages (canvasKit.send) waiting for each terminal
+	// (Board.htmlMessages); nil when absent.
+	HTMLMessages map[string][]Message
 	// RelaunchedAgents are the terminals whose relaunched agent (agent.restart) hasn't reported
 	// yet (Board.relaunchedAgents); nil when absent.
 	RelaunchedAgents []string
+	// ExitedAgents are the terminals whose message integration exited without its release, so
+	// nothing there takes messages until an agent reports again (Board.exitedAgents); nil when
+	// absent.
+	ExitedAgents []string
 	// Unknown holds the file's top-level keys easld doesn't know (written by a newer app), so a
 	// board easld rewrites keeps them.
 	Unknown map[string]any
@@ -97,7 +111,7 @@ func (s *Snapshot) MigrateFormat() {
 var snapshotKeys = map[string]bool{
 	"format": true, "id": true, "root": true, "revision": true, "objects": true, "tray": true, "attention": true,
 	"promptTarget": true, "finalAnswers": true, "turnErrors": true, "lifecycleSeq": true, "repo": true, "aliases": true,
-	"messages": true, "relaunchedAgents": true,
+	"messages": true, "htmlMessages": true, "relaunchedAgents": true, "exitedAgents": true,
 }
 
 // Message is an out-of-band agent.prompt queued for a terminal (AgentMessage), saved with the
@@ -115,14 +129,34 @@ type Message struct {
 	// Mentions are the board objects the sender attached, as a hand-off's.
 	Mentions []model.Mention
 	QueuedAt time.Time
+	// HTML is the sending HTML tile (canvasKit.send); "" unless a page sent it.
+	HTML string
+	// MayStartTurn is a page message's native turn decision; nil (an older file) or false
+	// never starts a turn.
+	MayStartTurn *bool
+	// NoticeAcknowledged: a page message's wake notice was consumed; its payload stays queued.
+	NoticeAcknowledged bool
 }
 
-// Attribution is `agent` when a terminal sent the message, `user` for a script.
+// Attribution is `agent` when a terminal sent the message, `html` when a page did, `user` for a
+// script.
 func (m Message) Attribution() string {
+	if m.HTML != "" {
+		return "html"
+	}
 	if m.From == "" {
 		return "user"
 	}
 	return "agent"
+}
+
+// RetainedBytes is what the board file stores for m (HtmlSendBudget.retainedBytes).
+func (m Message) RetainedBytes() int {
+	data, err := swiftjson.Encode(m.json(func(t time.Time) any { return model.FileTime(t) }), false, true)
+	if err != nil {
+		return math.MaxInt
+	}
+	return len(data)
 }
 
 func (m Message) json(timeOf func(time.Time) any) map[string]any {
@@ -136,6 +170,13 @@ func (m Message) json(timeOf func(time.Time) any) map[string]any {
 	}
 	if m.Label != "" {
 		out["label"] = m.Label
+	}
+	if m.HTML != "" {
+		out["html"] = m.HTML
+		out["noticeAcknowledged"] = m.NoticeAcknowledged
+		if m.MayStartTurn != nil {
+			out["mayStartTurn"] = *m.MayStartTurn
+		}
 	}
 	return out
 }
@@ -226,16 +267,23 @@ func (r RepoRecord) json() map[string]any {
 
 // JSON is the snapshot as the board file holds it (dates ISO 8601), unknown keys included.
 func (s *Snapshot) JSON() map[string]any {
-	file := func(t time.Time) any { return model.FileTime(t) }
 	objects := make([]any, len(s.Objects))
 	for i, o := range s.Objects {
 		objects[i] = o.FileJSON()
 	}
+	m := s.document()
+	m["objects"] = objects
+	return m
+}
+
+// document is the snapshot's JSON but for its objects.
+func (s *Snapshot) document() map[string]any {
+	file := func(t time.Time) any { return model.FileTime(t) }
 	m := make(map[string]any, len(snapshotKeys)+len(s.Unknown))
 	for k, v := range s.Unknown {
 		m[k] = v
 	}
-	m["id"], m["root"], m["revision"], m["objects"] = s.ID, s.Root, float64(s.Revision), objects
+	m["id"], m["root"], m["revision"] = s.ID, s.Root, float64(s.Revision)
 	if s.Format != nil {
 		m["format"] = float64(*s.Format)
 	}
@@ -276,22 +324,16 @@ func (s *Snapshot) JSON() map[string]any {
 		m["aliases"] = stringMap(s.Aliases)
 	}
 	if s.Messages != nil {
-		queues := make(map[string]any, len(s.Messages))
-		for tile, waiting := range s.Messages {
-			list := make([]any, len(waiting))
-			for i, message := range waiting {
-				list[i] = message.json(file)
-			}
-			queues[tile] = list
-		}
-		m["messages"] = queues
+		m["messages"] = queuesJSON(s.Messages, file)
+	}
+	if s.HTMLMessages != nil {
+		m["htmlMessages"] = queuesJSON(s.HTMLMessages, file)
 	}
 	if s.RelaunchedAgents != nil {
-		tiles := make([]any, len(s.RelaunchedAgents))
-		for i, tile := range s.RelaunchedAgents {
-			tiles[i] = tile
-		}
-		m["relaunchedAgents"] = tiles
+		m["relaunchedAgents"] = tilesJSON(s.RelaunchedAgents)
+	}
+	if s.ExitedAgents != nil {
+		m["exitedAgents"] = tilesJSON(s.ExitedAgents)
 	}
 	return m
 }
@@ -307,7 +349,64 @@ func stringMap(in map[string]string) map[string]any {
 // Encode is the board file's bytes, as BoardStore.encoder writes them (sortedKeys, ISO 8601);
 // a swiftjson.NonFinite error when a number is NaN or infinite.
 func (s *Snapshot) Encode() ([]byte, error) {
-	return swiftjson.Encode(s.JSON(), false, true)
+	m := s.document()
+	// The objects are written from the snapshot's own: Board.Snapshot copies each one's props,
+	// so they need not be copied again to be encoded. They sit among the other keys, sorted.
+	m["objects"] = nil
+	keys := slices.Sorted(maps.Keys(m))
+	if s.Filed != nil {
+		return s.encodeFiled(m, keys)
+	}
+	return swiftjson.EncodeCompact(func(w *swiftjson.Writer) {
+		w.BeginObject()
+		for _, k := range keys {
+			w.Key(k)
+			if k != "objects" {
+				w.Any(m[k])
+				continue
+			}
+			w.BeginArray()
+			for _, o := range s.Objects {
+				o.WriteFile(w)
+			}
+			w.EndArray()
+		}
+		w.EndObject()
+	})
+}
+
+// encodeFiled is Encode of the document m, whose sorted keys are keys, its objects as Filed has them.
+func (s *Snapshot) encodeFiled(m map[string]any, keys []string) ([]byte, error) {
+	size := 4 << 10
+	for _, object := range s.Filed {
+		size += len(object) + 1
+	}
+	out := make([]byte, 0, size)
+	for i, k := range keys {
+		out = append(out, "{,"[min(i, 1)])
+		name, err := swiftjson.Encode(k, false, true)
+		if err != nil {
+			return nil, err
+		}
+		out = append(append(out, name...), ':')
+		if k != "objects" {
+			value, err := swiftjson.Encode(m[k], false, true)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, value...)
+			continue
+		}
+		out = append(out, '[')
+		for i, object := range s.Filed {
+			if i > 0 {
+				out = append(out, ',')
+			}
+			out = append(out, object...)
+		}
+		out = append(out, ']')
+	}
+	return append(out, '}'), nil
 }
 
 // --- decoding ---
@@ -324,6 +423,11 @@ func DecodeSnapshot(data []byte) (*Snapshot, error) {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, err
 	}
+	return decodeSnapshot(raw)
+}
+
+// decodeSnapshot is DecodeSnapshot of raw, the board file decoded as encoding/json decodes it.
+func decodeSnapshot(raw any) (*Snapshot, error) {
 	m, ok := raw.(map[string]any)
 	if !ok {
 		return nil, decodeError("not an object")
@@ -448,42 +552,92 @@ func DecodeSnapshot(data []byte) (*Snapshot, error) {
 	if s.Aliases, err = decodeStringMap(m, "aliases"); err != nil {
 		return nil, err
 	}
-	if v, present := m["messages"]; present && v != nil {
-		queues, ok := v.(map[string]any)
-		if !ok {
-			return nil, decodeError("messages is not an object")
-		}
-		s.Messages = map[string][]Message{}
-		for tile, x := range queues {
-			items, ok := x.([]any)
-			if !ok {
-				return nil, decodeError("messages.%s is not an array", tile)
-			}
-			s.Messages[tile] = []Message{}
-			for i, item := range items {
-				message, err := decodeMessage(item)
-				if err != nil {
-					return nil, decodeError("messages.%s[%d]: %v", tile, i, err)
-				}
-				s.Messages[tile] = append(s.Messages[tile], message)
-			}
-		}
+	if s.Messages, err = decodeQueues(m, "messages"); err != nil {
+		return nil, err
 	}
-	if v, present := m["relaunchedAgents"]; present && v != nil {
-		items, ok := v.([]any)
-		if !ok {
-			return nil, decodeError("relaunchedAgents is not an array")
-		}
-		s.RelaunchedAgents = []string{}
-		for i, x := range items {
-			tile, ok := x.(string)
-			if !ok {
-				return nil, decodeError("relaunchedAgents[%d] is not a string", i)
-			}
-			s.RelaunchedAgents = append(s.RelaunchedAgents, tile)
-		}
+	if s.HTMLMessages, err = decodeQueues(m, "htmlMessages"); err != nil {
+		return nil, err
+	}
+	if s.RelaunchedAgents, err = decodeTiles(m, "relaunchedAgents"); err != nil {
+		return nil, err
+	}
+	if s.ExitedAgents, err = decodeTiles(m, "exitedAgents"); err != nil {
+		return nil, err
 	}
 	return s, nil
+}
+
+func tilesJSON(tiles []string) []any {
+	items := make([]any, len(tiles))
+	for i, tile := range tiles {
+		items[i] = tile
+	}
+	return items
+}
+
+// decodeTiles is the list of tile ids at key, nil when absent.
+func decodeTiles(m map[string]any, key string) ([]string, error) {
+	v, present := m[key]
+	if !present || v == nil {
+		return nil, nil
+	}
+	items, ok := v.([]any)
+	if !ok {
+		return nil, decodeError("%s is not an array", key)
+	}
+	tiles := []string{}
+	for i, x := range items {
+		tile, ok := x.(string)
+		if !ok {
+			return nil, decodeError("%s[%d] is not a string", key, i)
+		}
+		tiles = append(tiles, tile)
+	}
+	return tiles, nil
+}
+
+func queuesJSON(queues map[string][]Message, timeOf func(time.Time) any) map[string]any {
+	out := make(map[string]any, len(queues))
+	for tile, waiting := range queues {
+		list := make([]any, len(waiting))
+		for i, message := range waiting {
+			list[i] = message.json(timeOf)
+		}
+		out[tile] = list
+	}
+	return out
+}
+
+// decodeQueues is the message queues under key, by terminal; nil when absent.
+func decodeQueues(m map[string]any, key string) (map[string][]Message, error) {
+	v, present := m[key]
+	if !present || v == nil {
+		return nil, nil
+	}
+	queues, ok := v.(map[string]any)
+	if !ok {
+		return nil, decodeError("%s is not an object", key)
+	}
+	out := map[string][]Message{}
+	for tile, x := range queues {
+		items, ok := x.([]any)
+		if !ok {
+			return nil, decodeError("%s.%s is not an array", key, tile)
+		}
+		out[tile] = []Message{}
+		for i, item := range items {
+			// A page row with an empty origin is malformed: dropped, never read as ordinary.
+			if row, _ := item.(map[string]any); row["html"] == "" {
+				continue
+			}
+			message, err := decodeMessage(item)
+			if err != nil {
+				return nil, decodeError("%s.%s[%d]: %v", key, tile, i, err)
+			}
+			out[tile] = append(out[tile], message)
+		}
+	}
+	return out, nil
 }
 
 func decodeMessage(v any) (Message, error) {
@@ -504,15 +658,27 @@ func decodeMessage(v any) (Message, error) {
 	if message.QueuedAt, ok = decodeTime(m["queuedAt"]); !ok {
 		return message, fmt.Errorf("queuedAt is not an ISO 8601 date")
 	}
-	for _, key := range []string{"from", "label"} {
+	for _, key := range []string{"from", "label", "html"} {
 		if x, present := m[key]; present && x != nil {
 			if _, ok := x.(string); !ok {
 				return message, fmt.Errorf("%s is not a string", key)
 			}
 		}
 	}
+	for _, key := range []string{"mayStartTurn", "noticeAcknowledged"} {
+		if x, present := m[key]; present && x != nil {
+			if _, ok := x.(bool); !ok {
+				return message, fmt.Errorf("%s is not a boolean", key)
+			}
+		}
+	}
 	message.From, _ = m["from"].(string)
 	message.Label, _ = m["label"].(string)
+	message.HTML, _ = m["html"].(string)
+	if may, ok := m["mayStartTurn"].(bool); ok {
+		message.MayStartTurn = &may
+	}
+	message.NoticeAcknowledged, _ = m["noticeAcknowledged"].(bool)
 	list, ok := m["mentions"].([]any)
 	if !ok {
 		return message, fmt.Errorf("missing mentions")
@@ -548,8 +714,15 @@ func decodeStringMap(m map[string]any, key string) (map[string]string, error) {
 	return out, nil
 }
 
-// intOf decodes an Int as JSONDecoder does: a number with no fractional part.
-func intOf(v any) (int, bool) { return model.Int(v) }
+// intOf decodes an Int as JSONDecoder does: a number with no fractional part, that an int holds
+// (Int(exactly:)), never one a conversion would wrap, as past 2^63 (2^31 where an int is 32 bits).
+func intOf(v any) (int, bool) {
+	f, ok := v.(float64)
+	if !ok || f < math.MinInt || f >= -math.MinInt {
+		return 0, false
+	}
+	return model.Int(f)
+}
 
 func decodeTime(v any) (time.Time, bool) {
 	s, ok := v.(string)
@@ -727,27 +900,48 @@ func decodeRepo(v any) (*RepoRecord, error) {
 		rec.Region, _ = w["region"].(string)
 		r.Worktrees = append(r.Worktrees, rec)
 	}
+	// The app's `[BoardID]?` reads a null list as none, but no element that isn't a board id, null
+	// included: such a board is refused, not read as one without it and written back so.
 	if v, present := m["merged"]; present && v != nil {
 		items, ok := v.([]any)
 		if !ok {
 			return nil, decodeError("repo.merged is not an array")
 		}
-		r.Merged = []string{}
-		for _, x := range items {
-			if s, ok := x.(string); ok {
-				r.Merged = append(r.Merged, s)
+		r.Merged = make([]string, len(items))
+		for i, x := range items {
+			if r.Merged[i], ok = x.(string); !ok {
+				return nil, decodeError("repo.merged[%d] isn't a board id: the app's [BoardID] decodes nothing else there, null included", i)
 			}
 		}
 	}
 	return r, nil
 }
 
-// SortObjects orders objects as Board.snapshot does: by z (ties by id, so files are stable).
+// SortObjects orders objects as Board.snapshot does: by z (ties by id, so files are stable;
+// objects equal in both keep their order). It sorts positions and then moves each object once:
+// objects are big enough that sorting them in place spends its time copying them.
 func SortObjects(list []model.Object) {
-	sort.SliceStable(list, func(i, j int) bool {
-		if list[i].Z != list[j].Z {
-			return list[i].Z < list[j].Z
-		}
-		return list[i].ID < list[j].ID
+	order := make([]int32, len(list))
+	for i := range order {
+		order[i] = int32(i)
+	}
+	slices.SortFunc(order, func(i, j int32) int {
+		return cmp.Or(cmp.Compare(list[i].Z, list[j].Z), cmp.Compare(list[i].ID, list[j].ID), cmp.Compare(i, j))
 	})
+	// list[k] becomes the object that was at order[k]: follow each cycle of that permutation.
+	for start := range order {
+		if int(order[start]) == start {
+			continue
+		}
+		first := list[start]
+		k := start
+		for int(order[k]) != start {
+			list[k] = list[order[k]]
+			next := int(order[k])
+			order[k] = int32(k)
+			k = next
+		}
+		list[k] = first
+		order[k] = int32(k)
+	}
 }

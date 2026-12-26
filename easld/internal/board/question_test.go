@@ -37,7 +37,8 @@ func ask(t *testing.T, b *Board, props map[string]any, f *model.Frame, caller st
 	if err != nil {
 		t.Fatal(err)
 	}
-	return b.Create(model.Question, stored, f, "", caller)
+	o, _ := b.Create(model.Question, stored, f, "", caller)
+	return o
 }
 
 // write updates a question as object.update does.
@@ -62,7 +63,7 @@ func statusOf(b *Board, id string) any { return b.Objects()[id].Props["status"] 
 
 func TestANewQuestionIsSizedByItsPropsAndAskedByItsCaller(t *testing.T) {
 	b := New("brd", "/r")
-	terminal := b.Create(model.Terminal, map[string]any{}, frame(0, 0, 1000, 620), "", "")
+	terminal, _ := b.Create(model.Terminal, map[string]any{}, frame(0, 0, 1000, 620), "", "")
 	q := ask(t, b, askProps(nil), nil, terminal.ID)
 	if q.Frame.W != 460 || q.Frame.H != 294 {
 		t.Errorf("two options: %v", q.Frame)
@@ -145,7 +146,7 @@ func TestClosingAQuestionShrinksItToTheClosedTileUnlessTheCallGivesAFrame(t *tes
 
 func TestAnAnswerIsStampedWithWhenAndByWhomWhateverTheCallSays(t *testing.T) {
 	b := New("brd", "/r")
-	terminal := b.Create(model.Terminal, map[string]any{}, frame(0, 0, 1000, 620), "", "")
+	terminal, _ := b.Create(model.Terminal, map[string]any{}, frame(0, 0, 1000, 620), "", "")
 	patch := func() map[string]any {
 		return map[string]any{"status": "answered", "answer": map[string]any{
 			"option": "b", "at": "1999-01-01T00:00:00Z", "by": map[string]any{"kind": "agent", "tile": "obj_other"},
@@ -240,7 +241,7 @@ func TestAQuestionMovesOpenToAnsweredCancelledOrExpiredAndNoFurther(t *testing.T
 		t.Error("a refused write changed the question")
 	}
 	// Only a question is judged: the same props on a note are just props.
-	note := b.Create(model.Note, map[string]any{"markdown": "x"}, frame(0, 9000, 100, 100), "", "")
+	note, _ := b.Create(model.Note, map[string]any{"markdown": "x"}, frame(0, 9000, 100, 100), "", "")
 	props, f, err := b.QuestionUpdate(note.ID, map[string]any{"status": "bogus"}, true, nil, "", answeredAt)
 	if err != nil || f != nil || props["status"] != "bogus" {
 		t.Errorf("note: %v %v %v", props, f, err)
@@ -256,9 +257,9 @@ func TestAQuestionMovesOpenToAnsweredCancelledOrExpiredAndNoFurther(t *testing.T
 
 func TestAnAnsweredQuestionIsHandedToItsAskingTerminalWithItsOwnHeader(t *testing.T) {
 	b := New("brd", "/r")
-	terminal := b.Create(model.Terminal, map[string]any{}, frame(0, 0, 1000, 620), "", "")
-	other := b.Create(model.Terminal, map[string]any{}, frame(2000, 0, 1000, 620), "", "")
-	note := b.Create(model.Note, map[string]any{"markdown": "# Plan"}, frame(0, 900, 300, 200), "", "")
+	terminal, _ := b.Create(model.Terminal, map[string]any{}, frame(0, 0, 1000, 620), "", "")
+	other, _ := b.Create(model.Terminal, map[string]any{}, frame(2000, 0, 1000, 620), "", "")
+	note, _ := b.Create(model.Note, map[string]any{"markdown": "# Plan"}, frame(0, 900, 300, 200), "", "")
 
 	q := ask(t, b, askProps(map[string]any{"recommended": "a", "context": []any{map[string]any{"path": "a.go", "lines": map[string]any{"start": 1.0, "end": 4.0}}}}), nil, terminal.ID)
 	// Not yet: nothing waits for the terminal.
@@ -306,8 +307,8 @@ func TestAnAnsweredQuestionIsHandedToItsAskingTerminalWithItsOwnHeader(t *testin
 
 func TestOnlyAnAnswerToATerminalOnThisBoardIsHandedOff(t *testing.T) {
 	b := New("brd", "/r")
-	terminal := b.Create(model.Terminal, map[string]any{}, frame(0, 0, 1000, 620), "", "")
-	note := b.Create(model.Note, map[string]any{"markdown": "x"}, frame(0, 900, 300, 200), "", "")
+	terminal, _ := b.Create(model.Terminal, map[string]any{}, frame(0, 0, 1000, 620), "", "")
+	note, _ := b.Create(model.Note, map[string]any{"markdown": "x"}, frame(0, 900, 300, 200), "", "")
 	answer := map[string]any{"status": "answered", "answer": map[string]any{"option": "a"}}
 
 	named := ask(t, b, askProps(map[string]any{"asker": map[string]any{"name": "cos", "tile": "obj_elsewhere"}}), nil, "")
@@ -341,7 +342,7 @@ func TestExpiringQuestionsClosesTheDueOpenOnesAsTheSystem(t *testing.T) {
 	never := ask(t, b, askProps(map[string]any{"asker": asker}), nil, "")
 	answered := ask(t, b, askProps(map[string]any{"asker": asker, "expiresAt": past}), nil, "")
 	write(t, b, answered.ID, map[string]any{"status": "answered", "answer": map[string]any{"option": "a"}}, nil, "")
-	note := b.Create(model.Note, map[string]any{"markdown": "x", "expiresAt": past}, frame(0, 9000, 100, 100), "", "")
+	note, _ := b.Create(model.Note, map[string]any{"markdown": "x", "expiresAt": past}, frame(0, 9000, 100, 100), "", "")
 
 	events := recorder(b)
 	got := b.ExpireQuestions(now)
@@ -378,7 +379,7 @@ func TestExpiringQuestionsClosesTheDueOpenOnesAsTheSystem(t *testing.T) {
 		t.Errorf("expired twice: %v", again)
 	}
 	// An `expiresAt` that isn't a time never expires.
-	odd := b.Create(model.Question, map[string]any{"question": "q", "options": []any{}, "asker": asker, "expiresAt": "soon"}, frame(0, 9500, 460, 194), "", "")
+	odd, _ := b.Create(model.Question, map[string]any{"question": "q", "options": []any{}, "asker": asker, "expiresAt": "soon"}, frame(0, 9500, 460, 194), "", "")
 	if got := b.ExpireQuestions(now.Add(100 * 365 * 24 * time.Hour)); len(got) != 1 || got[0] == odd.ID || statusOf(b, odd.ID) != nil {
 		t.Errorf("an unreadable expiresAt: %v", got)
 	}
@@ -561,7 +562,7 @@ func TestQuestionsPastDueWhenABoardOpensExpireThen(t *testing.T) {
 	}
 	q := ask(t, first, expiring(time.Now().Add(300*time.Millisecond)), nil, "")
 	id := first.ID()
-	closeErr := reg.Close(id, nil)
+	closeErr := reg.Close(id, nil, nil)
 	reg.Mu.Unlock()
 	if closeErr != nil {
 		t.Fatal(closeErr)
@@ -631,7 +632,7 @@ func TestArchiveQuestionsHonorsEligibilityBoundaries(t *testing.T) {
 		stored.Props["archiveAfter"] = delay
 		b.objects[id] = stored
 	}
-	note := b.Create(model.Note, map[string]any{"markdown": "x"}, frame(0, 9000, 100, 100), "", "")
+	note, _ := b.Create(model.Note, map[string]any{"markdown": "x"}, frame(0, 9000, 100, 100), "", "")
 
 	got := b.ArchiveQuestions(now)
 	want := map[string]bool{due.ID: true, zero.ID: true, halfMinute.ID: true, garbage.ID: true}
@@ -719,7 +720,7 @@ func TestSystemArchiveIsPersistedWithoutAnUndoStep(t *testing.T) {
 	second := closedQuestion(t, b, nil, time.Now().Add(-time.Minute))
 	var noteID string
 	err := b.Atomically(func() error {
-		note := b.Create(model.Note, map[string]any{"markdown": "x"}, &frame, "", "")
+		note, _ := b.Create(model.Note, map[string]any{"markdown": "x"}, &frame, "", "")
 		noteID = note.ID
 		if got := b.ArchiveQuestions(time.Now()); len(got) != 1 || got[0] != second.ID {
 			t.Fatalf("archived inside the step: %v", got)
@@ -862,7 +863,7 @@ func TestLoadArchivesOnlyDueClosedQuestionsWithoutChurn(t *testing.T) {
 	t.Cleanup(func() {
 		reg.Mu.Lock()
 		defer reg.Mu.Unlock()
-		_ = reg.Close(id, nil)
+		_ = reg.Close(id, nil, nil)
 	})
 	format := store.Format
 	old := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
@@ -937,11 +938,11 @@ func TestLoadArchivesOnlyDueClosedQuestionsWithoutChurn(t *testing.T) {
 	if err != nil || disk == nil || disk.Revision != 19 {
 		t.Fatalf("disk: %v rev %v", err, disk)
 	}
-	if scrubDueQuestions(disk, time.Now()) {
-		t.Fatal("a second scrub changed normalized questions")
+	if due := FromSnapshot(disk).dueArchives(time.Now()); len(due) != 0 {
+		t.Fatalf("the saved board still holds questions due to archive: %v", due)
 	}
 	reg.Mu.Lock()
-	if err := reg.Close(id, nil); err != nil {
+	if err := reg.Close(id, nil, nil); err != nil {
 		reg.Mu.Unlock()
 		t.Fatal(err)
 	}
@@ -985,7 +986,7 @@ func TestAHostsDefaultDelayArchivesOnlyQuestionsThatNameNoDelayOfTheirOwn(t *tes
 	t.Cleanup(func() {
 		reg.Mu.Lock()
 		defer reg.Mu.Unlock()
-		_ = reg.Close(boardID, nil)
+		_ = reg.Close(boardID, nil, nil)
 	})
 	reg.Mu.Lock()
 	b, err := reg.Open(root)

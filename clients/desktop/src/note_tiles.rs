@@ -1,0 +1,1025 @@
+use super::{
+    PREVIEW_LINE, TILE_HEADER, Viewer, bodied, pixels, whole_rows,
+};
+use super::board_picture::State;
+use super::note_markdown::{self, DiagramResult, DiagramState, Document, Hit, Row, height, last_top};
+use super::note_style::{self, SIDE, TOP};
+use super::miniature::{Pen, Small, whole};
+use super::note_mermaid::{Renderer, Theme};
+use easl_desktop::{BoardObject, Frame, Kind, Link, NoteKind, PreviewError, Scene, TransportError, note_preview};
+use gpui::{Context, Div, Window, div, prelude::*};
+use smol::channel::{self, Receiver};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    future::Future,
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+const PARALLEL: usize = 2;
+const CACHE_ENTRIES: usize = 32;
+/// How much of a note shows at the most, in pixels of its text at 100%: more than a tile of any sensible
+/// height has.
+const MAX_VISIBLE: usize = 2720;
+// Notes listed whole (at most 400 scalars) lay out in a few KiB each. They keep their own bound,
+// so they never take or evict an entry a long note's full text needs.
+const SHORT_ENTRIES: usize = 64;
+const RETRY_INITIAL: Duration = Duration::from_millis(250);
+const RETRY_MAX: Duration = Duration::from_secs(4);
+
+#[derive(Clone, Copy)]
+pub(super) struct Layout {
+    pub(super) rows: Frame,
+    pub(super) width: u16,
+    /// How many pixels of its text at 100% show.
+    count: usize,
+    /// How large its text is: the board's zoom times the note's content zoom, as if its tile were
+    /// that much smaller.
+    pub(super) scale: f64,
+}
+
+impl Layout {
+    /// The rows of the note whose tile's `frame` on screen is at `zoom`, and which shows its text
+    /// `content` times as large.
+    pub(super) fn new(frame: Frame, zoom: f64, content: f64) -> Option<Self> {
+        if !bodied(frame, zoom) {
+            return None;
+        }
+        let scale = zoom * content;
+        let room = frame.h - 2. - (TILE_HEADER + TOP) * zoom;
+        let count = whole_rows(room, scale).min(MAX_VISIBLE);
+        (count >= 1).then(|| Self {
+            rows: Frame {
+                x: frame.x + 1.,
+                y: frame.y + 1. + (TILE_HEADER + TOP) * zoom,
+                w: frame.w - 2.,
+                h: count as f64 * scale,
+            },
+            width: ((frame.w / zoom - 2. - 2. * SIDE) / content + 1e-6) as u16,
+            count,
+            scale,
+        })
+    }
+}
+
+struct Content {
+    /// The Markdown that the board does not list whole.
+    whole: Option<Box<str>>,
+    document: Arc<Document>,
+    width: u16,
+    /// The fonts that it is wrapped for.
+    fonts: u32,
+    rows: Vec<Row>,
+    diagrams: Vec<DiagramState>,
+    /// The diagram that is drawn now, and the number of that render.
+    rendering: Option<(usize, u64)>,
+}
+
+impl Content {
+    fn new(markdown: &str, width: u16) -> Self {
+        Self::from_document(Document::new(markdown), width)
+    }
+
+    fn from_document(document: Document, width: u16) -> Self {
+        let rows = document.wrap(width);
+        let diagrams = document.diagrams(width).map(|_| DiagramState::Source).collect();
+        let fonts = note_style::widths().version;
+        Self { whole: None, document: Arc::new(document), width, fonts, rows, diagrams, rendering: None }
+    }
+
+    fn reflow(&mut self) {
+        self.rows = self.document.wrap_diagrams(self.width, &self.diagrams);
+    }
+
+    fn ready_diagram(&self) -> Option<usize> {
+        if self.rendering.is_some() {
+            return None;
+        }
+        self.diagrams.iter().position(|state| !matches!(state, DiagramState::Shown(_)))
+    }
+}
+
+/// The height of a tile `width` wide that shows all of the note at 100%, without a scroll.
+pub(super) fn fitting_height(markdown: &str, width: f64, diagrams: &Renderer) -> f64 {
+    let mut content = Content::new(markdown, (width.max(40.) - 2. - 2. * SIDE) as u16);
+    if !content.diagrams.is_empty() {
+        content.diagrams = content.document.diagrams(content.width)
+            .map(|(source, width)| DiagramState::Shown(diagrams.render(source, width, Theme::Dark)))
+            .collect();
+        content.reflow();
+    }
+    TILE_HEADER + 2. * TOP + height(&content.rows).max(note_style::Style::of(NoteKind::Prose).line.into()) as f64
+}
+
+struct Prepared<'a> {
+    rows: &'a [Row],
+    first: usize,
+}
+
+type Loaded = Result<Content, PreviewError>;
+
+struct Job {
+    cancel: Option<Receiver<()>>,
+    outcome: Receiver<Loaded>,
+}
+
+#[derive(Clone, Copy)]
+enum Read {
+    Ready(Duration),
+    Pending { slot: usize, delay: Duration },
+    Backoff { until: Instant, delay: Duration },
+    Done,
+}
+
+struct Entry {
+    rev: u64,
+    /// Of the text that the board listed for it.
+    text: u64,
+    /// Listed cut short, so it reads its full text.
+    long: bool,
+    sample: u64,
+    seen: u64,
+    content: Option<Content>,
+    visible: usize,
+    scale: f64,
+    offset: f64,
+    /// How far under its first row the row is that stays where it is as the rows get another size.
+    held: f64,
+    /// The byte of its Markdown that shows at the top the next time.
+    top: Option<usize>,
+    /// Shows text that the board does not have yet: this version of it.
+    draft: Option<u64>,
+    read: Read,
+}
+
+fn text_key(text: Option<&str>) -> u64 {
+    let mut key = DefaultHasher::new();
+    text.hash(&mut key);
+    key.finish()
+}
+
+/// `markdown` as the board lists it.
+fn listed(markdown: &str) -> Cow<'_, str> {
+    match markdown.char_indices().nth(400) {
+        Some((end, _)) => format!("{}…", &markdown[..end]).into(),
+        None => markdown.into(),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Scroll {
+    Edge,
+    Cap,
+    Moved { repaint: bool },
+}
+
+impl Entry {
+    fn new(object: &BoardObject, sample: u64, seen: u64) -> Self {
+        Self {
+            rev: object.rev,
+            text: text_key(object.preview()),
+            long: object.listed_start(),
+            sample,
+            seen,
+            content: None,
+            visible: 0,
+            scale: 1.,
+            offset: 0.,
+            held: 0.,
+            top: None,
+            draft: None,
+            read: if object.listed_start() { Read::Ready(RETRY_INITIAL) } else { Read::Done },
+        }
+    }
+
+    fn request(&mut self, retry_at: Option<Instant>) -> bool {
+        if let Read::Backoff { until, delay } = self.read
+            && retry_at.is_some_and(|now| now >= until)
+        {
+            self.read = Read::Ready(delay);
+        }
+        matches!(self.read, Read::Ready(_))
+    }
+
+    fn cancel(&mut self) -> Option<usize> {
+        let Read::Pending { slot, delay } = self.read else { return None };
+        self.read = Read::Ready(delay);
+        Some(slot)
+    }
+
+    fn finish(&mut self, result: Loaded, now: Instant) -> bool {
+        let Read::Pending { delay, .. } = self.read else { unreachable!("no pending note read") };
+        self.read = Read::Done;
+        match result {
+            Ok(content) => self.content = Some(content),
+            Err(PreviewError::Transport(TransportError::ReplyTooLarge)) => {
+                let content = self.content.as_mut().unwrap();
+                Arc::make_mut(&mut content.document).mark_truncated();
+                content.rendering = None;
+                content.reflow();
+            }
+            Err(PreviewError::Transport(
+                TransportError::AmbiguousNote | TransportError::InvalidReply(_),
+            )) => return false,
+            Err(PreviewError::Transport(TransportError::Server { code, .. }))
+                if matches!(code.as_str(), "not_found" | "invalid" | "invalid_params" | "unsupported" | "unknown_method") =>
+            {
+                return false;
+            }
+            Err(_) => {
+                self.read = Read::Backoff { until: now + delay, delay: (delay * 2).min(RETRY_MAX) };
+                return false;
+            }
+        }
+        true
+    }
+
+    fn prepare(&mut self, markdown: &str, layout: Layout) -> Option<Prepared<'_>> {
+        let content = self.content.get_or_insert_with(|| {
+            if self.long {
+                Content::from_document(Document::excerpt(markdown), layout.width)
+            } else {
+                Content::new(markdown, layout.width)
+            }
+        });
+        if let Some(top) = self.top.take() {
+            self.offset = content.document.row_of(top, content.width, &content.diagrams) as f64;
+        }
+        let held = std::mem::take(&mut self.held);
+        let set = (layout.width, note_style::widths().version);
+        let anew = (content.width, content.fonts) != set;
+        if anew || held != 0. {
+            let place = note_markdown::place(&content.rows, self.offset + held / self.scale);
+            if anew {
+                (content.width, content.fonts) = set;
+                content.rendering = None;
+                for state in &mut content.diagrams {
+                    if let DiagramState::Shown(drawn) = state {
+                        *state = DiagramState::Old(drawn.clone());
+                    }
+                }
+                content.reflow();
+            }
+            self.offset = (note_markdown::row_at(&content.rows, place) - held / layout.scale).max(0.);
+        }
+        self.visible = layout.count;
+        self.scale = layout.scale;
+        let rows = &content.rows;
+        let offset = self.offset.min(last_top(rows, layout.count) as f64);
+        if matches!(self.read, Read::Done) {
+            self.offset = offset;
+        }
+        (!rows.is_empty()).then_some(Prepared { rows, first: offset as usize })
+    }
+
+    fn scroll(&mut self, delta: f64) -> Scroll {
+        let Some(content) = self.content.as_ref() else { return Scroll::Edge };
+        let max = last_top(&content.rows, self.visible) as f64;
+        let current = self.offset.min(max);
+        let next = (current + delta * PREVIEW_LINE / self.scale).clamp(0., max);
+        if next != current {
+            self.offset = next;
+            Scroll::Moved { repaint: next as usize != current as usize }
+        } else if delta > 0. && content.rows.last().is_some_and(Row::is_footer) {
+            Scroll::Cap
+        } else {
+            Scroll::Edge
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct NoteTiles {
+    pub(super) link: Option<Link>,
+    /// How many more notes than a window it may hold at once.
+    pub(super) extra: usize,
+    /// Those that are drawn in parts which show all of it together, so that none needs a scroll bar.
+    pub(super) whole: HashSet<String>,
+    scope: Option<(u64, u64, String, Option<String>)>,
+    sample: u64,
+    frame: u64,
+    completion_frame: u64,
+    waiting_for_slot: bool,
+    entries: HashMap<String, Entry>,
+    /// The place that a note goes to once it is in view.
+    pending_top: Option<(String, usize)>,
+    jobs: [Option<Job>; PARALLEL],
+    mermaid: Arc<Renderer>,
+    renders: usize,
+    render_serial: u64,
+}
+
+impl NoteTiles {
+    pub(super) fn idle(&self) -> bool {
+        self.jobs.iter().all(Option::is_none)
+    }
+
+    pub(super) fn draws_diagrams(&self) -> bool {
+        self.renders > 0
+    }
+
+    /// What a picture shows of the note `id`, and all of its rows.
+    pub(super) fn pictured(&self, id: &str) -> (State, usize) {
+        let Some(entry) = self.entries.get(id) else { return (State::LATE, 0) };
+        let state = match entry.read {
+            Read::Done => State::Rendered,
+            Read::Backoff { .. } => State::Failed("the note could not be read".into()),
+            Read::Ready(_) | Read::Pending { .. } => State::LATE,
+        };
+        (state, entry.content.as_ref().map_or(0, |content| height(&content.rows)))
+    }
+
+    /// The first row that shows.
+    pub(super) fn offset(&self, id: &str) -> Option<f64> {
+        self.entries.get(id).map(|entry| entry.offset)
+    }
+
+    pub(super) fn scroll_to(&mut self, id: &str, row: f64) {
+        if let Some(entry) = self.entries.get_mut(id) {
+            entry.offset = row;
+        }
+    }
+
+    pub(super) fn sync(&mut self, link: u64, sample: u64, scene: Option<&Scene>) {
+        let scope = scene.map(|s| (link, s.epoch, s.board.as_str(), s.opening.as_deref()));
+        if self.scope.as_ref().map(|(link, epoch, board, opening)| {
+            (*link, *epoch, board.as_str(), opening.as_deref())
+        }) != scope {
+            self.scope = scene.map(|s| (link, s.epoch, s.board.clone(), s.opening.clone()));
+            self.entries.clear();
+            for job in self.jobs.iter_mut().flatten() {
+                job.cancel = None;
+            }
+        } else if self.sample != sample && !self.entries.is_empty() {
+            if let Some(scene) = scene {
+                for object in scene.on_board().filter(|o| o.kind == Kind::Note && o.preview().is_some()) {
+                    let Some(entry) = self.entries.get_mut(&object.id) else { continue };
+                    if entry.rev != object.rev {
+                        if let Some(slot) = entry.cancel() {
+                            self.jobs[slot].as_mut().unwrap().cancel = None;
+                        }
+                        if entry.long != object.listed_start() && entry.draft.is_none() {
+                            // Readmitted under the other kind's bound.
+                            continue;
+                        }
+                        let fresh = Entry::new(object, sample, entry.seen);
+                        // A move or a zoom leaves the text as it is.
+                        let content = entry.content.take().filter(|_| entry.text == fresh.text);
+                        // What was read of it before is the rest of what the board lists now.
+                        let read = if content.as_ref().is_some_and(|content| content.whole.is_some()) && entry.draft.is_some() {
+                            Read::Done
+                        } else {
+                            fresh.read
+                        };
+                        *entry = Entry {
+                            content, visible: entry.visible, scale: entry.scale, offset: entry.offset, held: entry.held,
+                            top: entry.top, read, ..fresh
+                        };
+                    }
+                    entry.sample = sample;
+                }
+            }
+            self.entries.retain(|_, entry| {
+                if entry.sample == sample {
+                    return true;
+                }
+                if let Some(slot) = entry.cancel() {
+                    self.jobs[slot].as_mut().unwrap().cancel = None;
+                }
+                false
+            });
+        }
+        self.sample = sample;
+    }
+
+    pub(super) fn begin<'a>(
+        &mut self, object_count: usize, candidates: impl Iterator<Item = &'a BoardObject>,
+        visible: impl Fn(&BoardObject) -> bool,
+    ) {
+        self.frame += 1;
+        self.waiting_for_slot = false;
+        if !self.entries.is_empty() && self.entries.len() + object_count > CACHE_ENTRIES {
+            // Pin visible entries before admitting new ones, regardless of painting order.
+            for object in candidates {
+                if let Some(entry) = self.entries.get_mut(&object.id) && visible(object) {
+                    entry.seen = self.frame;
+                }
+            }
+            self.cancel_hidden();
+        }
+    }
+
+    fn admit(&mut self, object: &BoardObject) -> Option<&mut Entry> {
+        if self.entries.contains_key(&object.id) {
+            let entry = self.entries.get_mut(&object.id).unwrap();
+            entry.seen = self.frame;
+            return Some(entry);
+        }
+        let long = object.listed_start();
+        let bound = self.extra + if long { CACHE_ENTRIES } else { SHORT_ENTRIES };
+        if self.entries.values().filter(|entry| entry.long == long).count() >= bound {
+            let evictable = |entry: &Entry| {
+                entry.long == long && entry.seen != self.frame && !matches!(entry.read, Read::Pending { .. })
+            };
+            let oldest = self.entries.values().filter(|entry| evictable(entry)).map(|entry| entry.seen).min()?;
+            self.entries.extract_if(|_, entry| evictable(entry) && entry.seen == oldest).next();
+        }
+        let entry = self.entries.entry(object.id.clone()).or_insert_with(|| {
+            let mut entry = Entry::new(object, self.sample, self.frame);
+            if self.scope.is_none() {
+                entry.read = Read::Done;
+            }
+            entry.top = self.pending_top.take_if(|(id, _)| *id == object.id).map(|(_, top)| top);
+            entry
+        });
+        entry.seen = self.frame;
+        Some(entry)
+    }
+
+    /// `draft` is its text that the board does not have yet, and which version of it that is. Tab goes to
+    /// its links if it is `selected`.
+    pub(super) fn observe(
+        &mut self, object: &BoardObject, draft: Option<(&str, u64)>, layout: Layout, selected: bool, cx: &Context<Viewer>,
+    ) -> (Option<Div>, bool) {
+        let (zoom, bar) = (layout.scale / object.content_zoom, !self.whole.contains(&object.id));
+        if let Some((markdown, version)) = draft
+            && let Some(entry) = self.admit(object)
+        {
+            if entry.draft != Some(version) {
+                if let Some(slot) = entry.cancel() {
+                    self.jobs[slot].as_mut().unwrap().cancel = None;
+                }
+                let entry = self.entries.get_mut(&object.id).unwrap();
+                entry.text = text_key(Some(&listed(markdown)));
+                entry.content = Some(Content { whole: Some(markdown.into()), ..Content::new(markdown, layout.width) });
+                entry.draft = Some(version);
+                entry.read = Read::Done;
+            }
+        } else if let Some(entry) = self.entries.get_mut(&object.id)
+            && entry.draft.take().is_some()
+            && entry.text != text_key(object.preview())
+        {
+            // It is not what the board has after all.
+            *entry = Entry { offset: entry.offset, ..Entry::new(object, self.sample, self.frame) };
+        }
+        let (preview, wanted) = self.prepare(object, layout);
+        let body = preview.map(|preview| {
+            div().pt(pixels(TOP * zoom)).child(note_markdown::paint(
+                preview.rows, preview.first, layout.count, layout.rows.h, [zoom, layout.scale].map(|zoom| zoom as f32),
+                bar, Some((&object.id, selected, cx)),
+            ))
+        });
+        (body, wanted)
+    }
+
+    /// Draws the note in the picture of its tile, once it has its whole text.
+    pub(super) fn draw_small(&mut self, object: &BoardObject, pen: &mut Pen<'_>) -> Small<()> {
+        let content = object.content_zoom;
+        let Some(layout) = Layout::new(whole(object), 1., content) else { return Small::Drawn };
+        let loads = self.scope.is_some();
+        if let Some(rows) = self.prepare(object, layout).0 {
+            let top = 1. + pen.whole(TILE_HEADER) + pen.whole(TOP);
+            note_markdown::draw_small(rows.rows, rows.first, layout.count, [1., top], content, pen);
+        } else if object.preview().is_some() && !self.entries.contains_key(&object.id) {
+            return Small::Waits(None);
+        }
+        let Some(entry) = self.entries.get(&object.id) else { return Small::Drawn };
+        let undrawn = |state: &DiagramState| !matches!(state, DiagramState::Shown(_));
+        match entry.read {
+            Read::Ready(_) if loads => Small::Waits(Some(())),
+            Read::Pending { .. } => Small::Waits(None),
+            _ if entry.content.as_ref().is_some_and(|content| content.diagrams.iter().any(undrawn)) => Small::Waits(None),
+            _ => Small::Drawn,
+        }
+    }
+
+    fn prepare(&mut self, object: &BoardObject, layout: Layout) -> (Option<Prepared<'_>>, bool) {
+        let Some(markdown) = object.preview() else {
+            return (None, false);
+        };
+        let retry_at = (self.frame != self.completion_frame).then(Instant::now);
+        let Some(entry) = self.admit(object) else { return (None, false) };
+        let wanted = entry.request(retry_at);
+        (entry.prepare(markdown, layout), wanted)
+    }
+
+    pub(super) fn wants_diagram(&self, object: &BoardObject, can_read: bool) -> bool {
+        self.entries.get(&object.id).is_some_and(|entry| {
+            entry.seen == self.frame && (!can_read || matches!(entry.read, Read::Done))
+                && entry.content.as_ref().and_then(Content::ready_diagram).is_some()
+        })
+    }
+
+    pub(super) fn start_diagram(
+        &mut self, object: &BoardObject, window: &mut Window, cx: &mut Context<Viewer>,
+    ) -> bool {
+        if self.renders == PARALLEL {
+            return false;
+        }
+        let content = self.entries.get_mut(&object.id).unwrap().content.as_mut().unwrap();
+        let index = content.ready_diagram().unwrap();
+        let (source, width) = content.document.diagrams(content.width).nth(index).unwrap();
+        let (source, renderer) = (source.clone(), self.mermaid.clone());
+        self.render_serial += 1;
+        let serial = self.render_serial;
+        content.rendering = Some((index, serial));
+        self.renders += 1;
+        let id = object.id.clone();
+        let layout = content.document.clone();
+        let mut diagrams = content.diagrams.clone();
+        let tile_width = content.width;
+        let render = cx.background_executor().spawn(async move {
+            let result = renderer.render(&source, width, Theme::Dark);
+            diagrams[index] = DiagramState::Shown(result.clone());
+            (result, layout.wrap_diagrams(tile_width, &diagrams))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (result, rows) = render.await;
+            let _ = this.update_in(cx, |viewer, _, cx| {
+                viewer.sync_note_previews();
+                if viewer.notes.finish_diagram(&id, index, serial, result, rows) {
+                    cx.notify();
+                }
+            });
+        }).detach();
+        true
+    }
+
+    fn finish_diagram(&mut self, id: &str, index: usize, serial: u64, result: DiagramResult, rows: Vec<Row>) -> bool {
+        self.renders -= 1;
+        if let Some(content) = self.entries.get_mut(id).and_then(|entry| entry.content.as_mut())
+            && content.rendering == Some((index, serial))
+        {
+            content.rendering = None;
+            content.diagrams[index] = DiagramState::Shown(result);
+            content.rows = rows;
+        }
+        self.scope.is_some()
+    }
+
+    pub(super) fn cancel_hidden(&mut self) {
+        for entry in self.entries.values_mut() {
+            if entry.seen != self.frame && let Some(slot) = entry.cancel() {
+                self.jobs[slot].as_mut().unwrap().cancel = None;
+            }
+        }
+    }
+
+    pub(super) fn start(
+        &mut self,
+        board: &Scene,
+        object: &BoardObject,
+        window: &mut Window,
+        cx: &mut Context<Viewer>,
+    ) -> bool {
+        let Some(slot) = self.jobs.iter().position(Option::is_none) else {
+            self.waiting_for_slot = true;
+            return false;
+        };
+        let rev = object.rev;
+        let id = object.id.clone();
+        let entry = self.entries.get_mut(&id).unwrap();
+        let Read::Ready(delay) = entry.read else { unreachable!("only start requested notes") };
+        let width = entry.content.as_ref().unwrap().width;
+        let prefix = object.preview().unwrap().strip_suffix('…').unwrap().to_owned();
+        let link = self.link.as_ref().unwrap().clone();
+        let board = board.board.clone();
+        let (canceled, cancel) = channel::bounded::<()>(1);
+        let (send, outcome) = channel::bounded(1);
+        entry.read = Read::Pending { slot, delay };
+        self.jobs[slot] = Some(Job { cancel: Some(cancel), outcome: outcome.clone() });
+        cx.background_executor().spawn({
+            let id = id.clone();
+            async move {
+                let result = note_preview(&link, &board, &id, rev, canceled.closed()).await
+                    .and_then(|note| {
+                        // object.get cannot name the opening. Don't cache text unlike this snapshot.
+                        if note.markdown.len() <= prefix.len() || !note.markdown.starts_with(&prefix) {
+                            return Err(PreviewError::Invalid("note preview changed since board snapshot"));
+                        }
+                        Ok(Content { whole: Some(note.markdown.as_str().into()), ..Content::new(&note.markdown, width) })
+                    });
+                let _ = send.try_send(result);
+            }
+        }).detach();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = outcome.recv().await;
+            let _ = this.update_in(cx, |viewer, _, cx| {
+                viewer.sync_note_previews();
+                if viewer.notes.complete(slot, &id, result, Instant::now()) {
+                    cx.notify();
+                }
+            });
+        }).detach();
+        true
+    }
+
+    fn complete(
+        &mut self,
+        slot: usize,
+        id: &str,
+        result: Result<Loaded, channel::RecvError>,
+        now: Instant,
+    ) -> bool {
+        let mut repaint = self.waiting_for_slot;
+        if self.jobs[slot].take().unwrap().cancel.is_some() {
+            let result = result.unwrap_or(Err(PreviewError::Invalid("note preview worker closed")));
+            repaint |= self.entries.get_mut(id).unwrap().finish(result, now);
+        }
+        if repaint && self.scope.is_some() {
+            // Completion frames may drain queued reads, but cannot start retries.
+            self.completion_frame = self.frame + 1;
+            return true;
+        }
+        false
+    }
+
+    /// What of the Markdown of `object` is at `at` on screen, where `layout` shows it.
+    pub(super) fn hit(&self, object: &BoardObject, layout: Layout, [x, y]: [f64; 2], window: &Window) -> Option<Hit> {
+        let (content, markdown) = self.shown(object)?;
+        let first = self.entries[&object.id].offset as usize;
+        let y = first as f64 + (y - layout.rows.y) / layout.scale;
+        // The space beside the text is the tile's, whatever its content zoom.
+        let x = (x - layout.rows.x - SIDE * layout.scale / object.content_zoom) / layout.scale;
+        Some(match content.document.hit(markdown, content.width, &content.diagrams, [x as f32, y as f32], window) {
+            Hit::Text(at, top) => Hit::Text(at, top - first as f32),
+            task => task,
+        })
+    }
+
+    /// The whole Markdown of `object`, if the board lists it or it was read.
+    pub(super) fn markdown<'a>(&'a self, object: &'a BoardObject) -> Option<&'a str> {
+        if object.listed_start() { Some(self.shown(object)?.1) } else { object.preview() }
+    }
+
+    fn shown<'a>(&'a self, object: &'a BoardObject) -> Option<(&'a Content, &'a str)> {
+        let entry = self.entries.get(&object.id).filter(|entry| entry.rev == object.rev)?;
+        let content = entry.content.as_ref()?;
+        Some((content, content.whole.as_deref().or_else(|| object.preview().filter(|_| !entry.long))?))
+    }
+
+    /// Whether all of the note shows.
+    pub(super) fn shows_all(&self, id: &str) -> bool {
+        self.entries.get(id).is_none_or(|entry| {
+            entry.content.as_ref().is_none_or(|content| height(&content.rows) <= entry.visible)
+        })
+    }
+
+    /// Shows the note from the byte `top` of its Markdown on, also one that was not in view yet.
+    pub(super) fn show_from(&mut self, id: &str, top: usize) {
+        if let Some(entry) = self.entries.get_mut(id) {
+            entry.top = Some(top);
+        } else {
+            self.pending_top = Some((id.to_owned(), top));
+        }
+    }
+
+    pub(super) fn scroll(&mut self, id: &str, rev: u64, delta: f64) -> Scroll {
+        self.entries.get_mut(id).filter(|entry| entry.rev == rev)
+            .map_or(Scroll::Edge, |entry| entry.scroll(delta))
+    }
+
+    /// The first pixel of its text that shows, how many do, and the most that the first can be, if it
+    /// scrolls.
+    pub(super) fn scrolled(&self, id: &str, rev: u64) -> Option<[f64; 3]> {
+        let entry = self.entries.get(id).filter(|entry| entry.rev == rev)?;
+        let most = last_top(&entry.content.as_ref()?.rows, entry.visible) as f64;
+        (most > 0. && !self.whole.contains(id)).then(|| [entry.offset.min(most), entry.visible as f64, most])
+    }
+
+    /// Has what is `y` pixels under the first row stay where it is as the note's text gets another size.
+    pub(super) fn hold(&mut self, id: &str, y: f64) {
+        if let Some(entry) = self.entries.get_mut(id) {
+            entry.held = y.max(0.);
+        }
+    }
+
+    pub(super) fn retry_due(&self, id: &str, rev: u64) -> bool {
+        self.entries.get(id).is_some_and(|entry| {
+            entry.rev == rev && matches!(entry.read, Read::Backoff { until, .. } if Instant::now() >= until)
+        })
+    }
+
+    pub(super) fn stop(&mut self) -> impl Future<Output = ()> + use<> {
+        let outcomes = self.jobs.each_mut().map(|job| {
+            job.as_mut().map(|job| {
+                job.cancel = None;
+                job.outcome.clone()
+            })
+        });
+        async move {
+            for outcome in outcomes.into_iter().flatten() {
+                let _ = outcome.recv().await;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn scene(markdown: &str, count: usize, rev: u64, opening: &str) -> Scene {
+        let objects = (0..count).map(|i| json!({
+            "id": format!("obj_{i:03}"), "type": "note", "rev": rev, "z": i,
+            "frame": {"x": 0, "y": 0, "w": 190, "h": 90}, "props": {"markdown": markdown}
+        })).collect::<Vec<_>>();
+        let snapshot = json!({
+            "board": "brd_test", "root": "/test", "opening": opening, "revision": rev, "objects": objects,
+        });
+        Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap())
+    }
+
+    fn layout(w: f64, h: f64) -> Layout {
+        Layout::new(Frame { x: 0., y: 0., w, h }, 1., 1.).unwrap()
+    }
+
+    fn pending(tiles: &mut NoteTiles, id: &str) -> channel::Sender<Loaded> {
+        let entry = tiles.entries.get_mut(id).unwrap();
+        let Read::Ready(delay) = entry.read else { panic!("note is not ready to fetch") };
+        let (_, cancel) = channel::bounded(1);
+        let (send, outcome) = channel::bounded(1);
+        assert!(tiles.jobs[0].is_none());
+        tiles.jobs[0] = Some(Job { cancel: Some(cancel), outcome });
+        entry.read = Read::Pending { slot: 0, delay };
+        send
+    }
+
+    #[test]
+    fn exactly_400_scalars_including_ellipsis_does_not_request_full_text() {
+        let board = scene(&format!("{}…", "☀".repeat(399)), 1, 1, "one");
+        let mut tiles = NoteTiles::default();
+        tiles.sync(1, 1, Some(&board));
+        tiles.begin(board.objects.len(), board.objects.iter(), |_| true);
+        assert!(!tiles.prepare(&board.objects[0], layout(190., 90.)).1);
+    }
+
+    #[test]
+    fn a_note_stays_where_it_was_read_as_its_text_grows() {
+        let paragraph = |i| format!("{i} the text of a paragraph that takes a few more rows once it is larger\n\n");
+        let markdown: String = (0..4).map(paragraph).collect();
+        let frame = Frame { x: 0., y: 0., w: 320., h: 90. };
+        let [small, large] = [1., 1.6].map(|content| Layout::new(frame, 1., content).unwrap());
+        let first = scene(&markdown, 1, 1, "one");
+        let mut tiles = NoteTiles::default();
+        tiles.sync(1, 1, Some(&first));
+        tiles.begin(1, first.objects.iter(), |_| true);
+        tiles.prepare(&first.objects[0], small);
+        assert!(matches!(tiles.scroll("obj_000", 1, 4.), Scroll::Moved { .. }));
+        let under = |tiles: &NoteTiles, y: f64, scale: f64| {
+            let entry = &tiles.entries["obj_000"];
+            note_markdown::place(&entry.content.as_ref().unwrap().rows, entry.offset + y / scale)
+        };
+
+        // What is under the pointer.
+        let before = under(&tiles, 30., 1.);
+        tiles.hold("obj_000", 30.);
+        tiles.prepare(&first.objects[0], large);
+        assert!((under(&tiles, 30., 1.6) - before).abs() < 1e-6);
+
+        // The first row, and the board has it at another revision by then.
+        let before = under(&tiles, 0., 1.6);
+        let second = scene(&markdown, 1, 2, "one");
+        tiles.sync(1, 2, Some(&second));
+        tiles.begin(1, second.objects.iter(), |_| true);
+        tiles.prepare(&second.objects[0], small);
+        assert!((under(&tiles, 0., 1.) - before).abs() < 1e-6 && before > 0.);
+    }
+
+    #[test]
+    fn an_offline_note_uses_its_listed_text_without_requesting_more() {
+        let markdown = format!("[jump](easl:key/target) {}…", "x".repeat(376));
+        let board = scene(&markdown, 1, 1, "one");
+        let note = &board.objects[0];
+        assert!(note.listed_start());
+        let mut tiles = NoteTiles::default();
+        tiles.sync(1, 1, None);
+        tiles.begin(board.objects.len(), board.objects.iter(), |_| true);
+        let (preview, wanted) = tiles.prepare(note, layout(190., 90.));
+        assert!(preview.unwrap().rows.len() > 1);
+        assert!(!wanted, "a closed board cannot return full note text");
+        assert!(matches!(tiles.scroll(&note.id, 1, 1.), Scroll::Moved { repaint: true }));
+    }
+
+    #[test]
+    fn full_text_survives_pans_until_lru_eviction_without_refetching() {
+        let listed = format!("{}…", "short line\n".repeat(36) + "line");
+        assert_eq!(listed.chars().count(), 401);
+        let board = scene(&listed, CACHE_ENTRIES + 1, 1, "one");
+        let bounds = layout(190., 90.);
+        let mut tiles = NoteTiles::default();
+        tiles.sync(1, 1, Some(&board));
+        let first = &board.objects[0];
+        let rest = &board.objects[1..CACHE_ENTRIES];
+        let extra = &board.objects[CACHE_ENTRIES];
+        tiles.begin(board.objects.len(), board.objects.iter(), |_| true);
+        assert!(tiles.prepare(first, bounds).1);
+        let _send = pending(&mut tiles, &first.id);
+        let full = Content::new(&"full line after the listing\n".repeat(95), bounds.width);
+        assert!(tiles.complete(0, &first.id, Ok(Ok(full)), Instant::now()));
+        tiles.begin(board.objects.len(), board.objects.iter(), |_| true);
+        assert!(!tiles.prepare(first, bounds).1);
+        assert!(matches!(tiles.scroll(&first.id, 1, 70.), Scroll::Moved { .. }));
+        assert_eq!(tiles.entries[&first.id].offset, 70. * PREVIEW_LINE);
+
+        tiles.begin(board.objects.len(), board.objects.iter(), |_| true);
+        for object in rest {
+            assert!(tiles.prepare(object, bounds).1);
+        }
+        tiles.begin(board.objects.len(), board.objects.iter(), |object| object.id != first.id);
+        assert!(tiles.prepare(extra, bounds).1);
+        assert!(!tiles.entries.contains_key(&first.id));
+        assert!(tiles.entries.contains_key(&rest[0].id));
+        assert_eq!(tiles.entries.len(), CACHE_ENTRIES);
+        tiles.begin(board.objects.len(), board.objects.iter(), |object| object.id == first.id);
+        assert!(tiles.prepare(first, bounds).1);
+    }
+
+    #[test]
+    fn short_notes_neither_crowd_out_nor_evict_long_notes() {
+        let long = format!("{}…", "short line\n".repeat(36) + "line");
+        let short = "A short note.";
+        let notes = (0..CACHE_ENTRIES + SHORT_ENTRIES + 3).map(|i| json!({
+            "id": format!("obj_{i:03}"), "type": "note", "rev": 1, "z": i,
+            "frame": {"x": 0, "y": 0, "w": 190, "h": 90},
+            "props": {"markdown": if i < SHORT_ENTRIES + 1 { short } else { long.as_str() }},
+        })).collect::<Vec<_>>();
+        let snapshot = json!({"board": "brd_test", "root": "/test", "opening": "one", "revision": 1, "objects": notes});
+        let board = Scene::from_snapshot(serde_json::from_str(&snapshot.to_string()).unwrap());
+        let (shorts, longs) = board.objects.split_at(SHORT_ENTRIES + 1);
+        let bounds = layout(190., 90.);
+        let mut tiles = NoteTiles::default();
+        tiles.sync(1, 1, Some(&board));
+
+        // More visible short notes than their bound, then a long one: it still reads.
+        tiles.begin(board.objects.len(), board.objects.iter(), |_| true);
+        for object in shorts {
+            assert!(!tiles.prepare(object, bounds).1, "short notes never read");
+        }
+        assert!(tiles.prepare(&longs[0], bounds).1, "a visible long note reads past visible short ones");
+        let _send = pending(&mut tiles, &longs[0].id);
+        let full = Content::new(&"full line after the listing\n".repeat(95), bounds.width);
+        assert!(tiles.complete(0, &longs[0].id, Ok(Ok(full)), Instant::now()));
+        let count = |tiles: &NoteTiles, long| tiles.entries.values().filter(|entry| entry.long == long).count();
+        assert_eq!((count(&tiles, false), count(&tiles, true)), (SHORT_ENTRIES, 1));
+
+        // Fill the long bound with offscreen entries; short notes then cannot evict them.
+        tiles.begin(board.objects.len(), board.objects.iter(), |object| longs.iter().any(|long| long.id == object.id));
+        for object in &longs[1..CACHE_ENTRIES] {
+            assert!(tiles.prepare(object, bounds).1);
+        }
+        assert_eq!(count(&tiles, true), CACHE_ENTRIES);
+        tiles.begin(board.objects.len(), board.objects.iter(), |object| shorts.iter().any(|short| short.id == object.id));
+        for object in shorts {
+            tiles.prepare(object, bounds);
+        }
+        assert_eq!((count(&tiles, false), count(&tiles, true)), (SHORT_ENTRIES, CACHE_ENTRIES));
+        assert!(tiles.entries[&longs[0].id].content.as_ref().unwrap().rows.len() > 40, "fetched text survives");
+    }
+
+    #[test]
+    fn a_closed_worker_frees_its_slot_and_backs_off_without_waking_idle() {
+        let board = scene(&format!("{}…", "x".repeat(400)), 1, 1, "one");
+        let mut tiles = NoteTiles::default();
+        tiles.sync(1, 1, Some(&board));
+        let note = &board.objects[0];
+        let bounds = layout(90., 80.);
+        tiles.begin(board.objects.len(), board.objects.iter(), |_| true);
+        assert!(tiles.prepare(note, bounds).1);
+        let mut now = Instant::now();
+        for delay in [250, 500, 1000, 2000, 4000, 4000] {
+            let send = pending(&mut tiles, &note.id);
+            drop(send);
+            let result = smol::block_on(tiles.jobs[0].as_ref().unwrap().outcome.recv());
+            assert!(!tiles.complete(0, &note.id, result, now));
+            assert!(tiles.jobs[0].is_none());
+            assert!(matches!(tiles.scroll(&note.id, 1, 1.), Scroll::Moved { .. }));
+            now += Duration::from_millis(delay);
+            let entry = tiles.entries.get_mut(&note.id).unwrap();
+            assert!(!entry.request(None));
+            assert!(!entry.request(Some(now - Duration::from_millis(1))));
+            assert!(entry.request(Some(now)));
+        }
+    }
+
+    #[test]
+    fn an_old_opening_or_revision_can_neither_publish_nor_claim_scroll() {
+        let markdown = format!("{}…", "x".repeat(400));
+        let board = scene(&markdown, 1, 1, "one");
+        let mut tiles = NoteTiles::default();
+        let note = &board.objects[0];
+        let bounds = layout(90., 80.);
+        tiles.sync(1, 1, Some(&board));
+        tiles.begin(board.objects.len(), board.objects.iter(), |_| true);
+        assert!(tiles.prepare(note, bounds).1);
+        let _send = pending(&mut tiles, &note.id);
+        assert!(matches!(tiles.scroll(&note.id, 1, 3.), Scroll::Moved { .. }));
+
+        let edited = scene("Short", 1, 2, "one");
+        tiles.sync(1, 2, Some(&edited));
+        assert_eq!(tiles.scroll(&note.id, 1, 3.), Scroll::Edge);
+        let stale = Content::new(&"old text\n".repeat(70), bounds.width);
+        assert!(!tiles.complete(0, &note.id, Ok(Ok(stale)), Instant::now()));
+        assert!(!tiles.prepare(&edited.objects[0], bounds).1);
+        assert_eq!(tiles.entries[&note.id].offset, 0.);
+        assert_eq!(tiles.scroll(&note.id, 2, 3.), Scroll::Edge);
+
+        let reopened = scene(&markdown, 1, 2, "two");
+        tiles.sync(1, 3, Some(&reopened));
+        assert!(tiles.prepare(&reopened.objects[0], bounds).1);
+    }
+
+    #[test]
+    fn permanent_refusals_do_not_retry_and_scroll_clamps_at_each_edge() {
+        let board = scene(&format!("{}…", "x".repeat(400)), 1, 1, "one");
+        let mut tiles = NoteTiles::default();
+        let note = &board.objects[0];
+        let bounds = layout(90., 80.);
+        tiles.sync(1, 1, Some(&board));
+        tiles.begin(board.objects.len(), board.objects.iter(), |_| true);
+        assert!(tiles.prepare(note, bounds).1);
+        let _send = pending(&mut tiles, &note.id);
+        let refused = PreviewError::Transport(TransportError::AmbiguousNote);
+        assert!(!tiles.complete(0, &note.id, Ok(Err(refused)), Instant::now()));
+        tiles.begin(board.objects.len(), board.objects.iter(), |_| true);
+        assert!(!tiles.prepare(note, bounds).1);
+        assert_eq!(tiles.scroll(&note.id, 1, -1.), Scroll::Edge);
+        assert_eq!(tiles.scroll(&note.id, 1, 1000.), Scroll::Moved { repaint: true });
+        assert_eq!(tiles.scroll(&note.id, 1, 1.), Scroll::Edge);
+
+        let resized = layout(500., 900.);
+        assert!(!tiles.prepare(note, resized).1);
+        assert_eq!(tiles.entries[&note.id].offset, 0.);
+        assert_eq!(tiles.scroll(&note.id, 1, 1.), Scroll::Edge);
+    }
+
+    #[test]
+    fn a_tile_as_wide_as_before_keeps_its_rows_and_a_wider_one_wraps_again() {
+        let source = "Some words that will fit in fewer rows when there is more room.";
+        let board = scene(source, 1, 1, "one");
+        let note = &board.objects[0];
+        let mut tiles = NoteTiles::default();
+        tiles.sync(1, 1, Some(&board));
+        tiles.begin(board.objects.len(), board.objects.iter(), |_| true);
+        tiles.prepare(note, layout(90., 80.));
+        let rows = |tiles: &NoteTiles| {
+            let content = tiles.entries[&note.id].content.as_ref().unwrap();
+            (content.rows.as_ptr(), content.rows.len())
+        };
+        let before = rows(&tiles);
+        tiles.prepare(note, layout(90., 120.));
+        assert_eq!(rows(&tiles), before);
+        tiles.prepare(note, layout(330., 80.));
+        assert!(rows(&tiles).1 < before.1);
+    }
+
+    #[test]
+    fn a_late_diagram_cannot_replace_rows_after_a_resize_or_reopen() {
+        let board = scene("```mermaid\ngraph TD\nA --> B\n```\nAfter", 1, 1, "one");
+        let note = &board.objects[0];
+        let mut tiles = NoteTiles::default();
+        tiles.sync(1, 1, Some(&board));
+        tiles.begin(board.objects.len(), board.objects.iter(), |_| true);
+        for (serial, reopen) in [(1, false), (2, true)] {
+            tiles.prepare(note, layout(300., 180.));
+            assert!(tiles.wants_diagram(note, false));
+            let content = tiles.entries.get_mut(&note.id).unwrap().content.as_mut().unwrap();
+            let (source, width) = content.document.diagrams(content.width).next().unwrap();
+            let result = tiles.mermaid.render(source, width, Theme::Dark);
+            assert!(result.is_ok());
+            let rows = content.document.wrap_diagrams(content.width, &[DiagramState::Shown(result.clone())]);
+            content.rendering = Some((0, serial));
+            tiles.renders = 1;
+
+            if reopen {
+                let other = scene(note.preview().unwrap(), 1, 1, "two");
+                tiles.sync(1, 2, Some(&other));
+                tiles.begin(other.objects.len(), other.objects.iter(), |_| true);
+            }
+            tiles.prepare(note, layout(620., 180.));
+            assert!(tiles.finish_diagram(&note.id, 0, serial, result, rows));
+            assert!(tiles.wants_diagram(note, false));
+        }
+    }
+
+    #[test]
+    fn the_bounded_preview_footer_consumes_only_the_forward_edge_tick() {
+        let board = scene(&format!("{}…", "x".repeat(400)), 1, 1, "one");
+        let note = &board.objects[0];
+        let bounds = layout(90., 80.);
+        let mut tiles = NoteTiles::default();
+        tiles.sync(1, 1, Some(&board));
+        tiles.begin(board.objects.len(), board.objects.iter(), |_| true);
+        assert!(tiles.prepare(note, bounds).1);
+        let _send = pending(&mut tiles, &note.id);
+        let oversized = PreviewError::Transport(TransportError::ReplyTooLarge);
+        assert!(tiles.complete(0, &note.id, Ok(Err(oversized)), Instant::now()));
+        assert!(!tiles.prepare(note, bounds).1);
+        assert_eq!(tiles.scroll(&note.id, 1, 1000.), Scroll::Moved { repaint: true });
+        assert_eq!(tiles.scroll(&note.id, 1, 1.), Scroll::Cap);
+        assert_eq!(tiles.scroll(&note.id, 1, -1.), Scroll::Moved { repaint: true });
+    }
+}

@@ -10,7 +10,7 @@ Swift packages linked into easl, pinned in `Package.swift` / `Package.resolved`;
 | [swift-markdown](https://github.com/swiftlang/swift-markdown) | 0.9.0 | Apache-2.0 | (c) 2021 Apple Inc. and the Swift project authors |
 | [SwiftMath](https://github.com/mgriebling/SwiftMath) | 1.7.3 | MIT; math fonts: SIL OFL 1.1, except Latin Modern Math and TeX Gyre Termes Math under the GUST Font License (LPPL-1.3c-or-later) | (c) 2023 Computer Inspirations |
 | [swift-cmark](https://github.com/swiftlang/swift-cmark) (cmark-gfm) | 0.9.0 | BSD-2-Clause, with parts under MIT (see its COPYING below) | (c) 2014 John MacFarlane |
-| [SwiftTreeSitter](https://github.com/ChimeHQ/SwiftTreeSitter) | 0.25.0 | BSD-3-Clause | (c) 2021, Chime |
+| [SwiftTreeSitter](https://github.com/ChimeHQ/SwiftTreeSitter) | 0.10.0 | BSD-3-Clause | (c) 2021, Chime |
 | [tree-sitter](https://github.com/tree-sitter/tree-sitter) | 0.25.10 | MIT | (c) 2018-2024 Max Brunsfeld |
 | [tree-sitter-swift](https://github.com/alex-pinkus/tree-sitter-swift) | 0.7.3-with-generated-files | MIT | (c) 2021 alex-pinkus |
 | [tree-sitter-typescript](https://github.com/tree-sitter/tree-sitter-typescript) | 0.23.2 | MIT | (c) 2017 Max Brunsfeld |
@@ -32,6 +32,19 @@ Swift packages linked into easl, pinned in `Package.swift` / `Package.resolved`;
 | Package | Version | License | Copyright |
 | --- | --- | --- | --- |
 | [golang.org/x/image](https://pkg.go.dev/golang.org/x/image) (`easld` image resampling) | 0.41.0 | BSD-3-Clause | Copyright 2009 The Go Authors |
+
+### Easl Desktop's Linux archive
+
+The archive holds `easld` and [zmx](https://github.com/neurosnap/zmx)'s own release binary, unchanged (`scripts/fetch-zmx.sh`). `easld` links these besides the two above, and zmx links parts of Ghostty at commit 8af6897c0afc, which come from the projects in the next table.
+
+| Component | Version | License | Copyright |
+| --- | --- | --- | --- |
+| [zmx](https://github.com/neurosnap/zmx) | 0.8.1 | MIT | (c) 2025 Eric Bower |
+| [musl](https://musl.libc.org) (in zmx) | bundled with Zig 0.16 | MIT | (c) 2005-2020 Rich Felker, et al. |
+| [regexp2](https://github.com/dlclark/regexp2) | 1.11.0 | MIT | (c) Doug Clark; parts ported from dotnet/corefx, (c) Microsoft Corporation, and from Go, (c) 2012 The Go Authors (BSD-3-Clause) |
+| [uniseg](https://github.com/rivo/uniseg) | 0.4.7 | MIT | (c) 2019 Oliver Kuederle |
+| [goldmark](https://github.com/yuin/goldmark) | 1.7.17 | MIT | (c) 2019 Yusuke Inuzuka |
+| [golang.org/x/net](https://pkg.go.dev/golang.org/x/net), [x/sys](https://pkg.go.dev/golang.org/x/sys), [x/text](https://pkg.go.dev/golang.org/x/text), and [Go](https://go.dev)'s standard library | 0.55.0, 0.45.0, 0.37.0, 1.26 | BSD-3-Clause (the text under "Go image") | Copyright 2009 The Go Authors |
 
 ### Inside the libghostty binary
 

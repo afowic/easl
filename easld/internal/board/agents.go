@@ -127,6 +127,7 @@ func (b *Board) ReportLifecycle(r Report) error {
 			}
 			return nil
 		}
+		keep(b, b.lifecycleSeq, key)
 		b.lifecycleSeq[key] = *r.Seq
 	}
 	before, _ := terminal.Props["agent"].(map[string]any)
@@ -134,6 +135,7 @@ func (b *Board) ReportLifecycle(r Report) error {
 	state, message := r.State, r.Message
 	switch {
 	case state == "blocked" && r.Call != nil:
+		keep(b, b.pendingApprovals, r.Tile)
 		if r.Serial {
 			b.pendingApprovals[r.Tile] = nil
 		}
@@ -142,23 +144,26 @@ func (b *Board) ReportLifecycle(r Report) error {
 		b.resolveApproval(r.Tile, *r.Call)
 	case state == "blocked":
 	default:
-		delete(b.pendingApprovals, r.Tile)
+		forget(b, b.pendingApprovals, r.Tile)
 	}
 	if waiting := b.pendingApprovals[r.Tile]; len(waiting) > 0 {
 		state, message = "blocked", waiting[0].message
 	}
 	if state == "working" {
-		delete(b.seenSinceWorking, r.Tile)
+		forget(b, b.seenSinceWorking, r.Tile)
 		previous := LifecycleState(terminal)
 		if previous != "working" && previous != "blocked" {
 			b.agentStartedTurn(r.Tile)
+			keep(b, b.finalAnswers, r.Tile)
 			delete(b.finalAnswers, r.Tile)
 			if !outcomes {
+				keep(b, b.turnErrors, r.Tile)
 				delete(b.turnErrors, r.Tile)
 			}
 		}
 	}
 	if state == "idle" && r.Final != nil && strings.TrimSpace(*r.Final) != "" {
+		keep(b, b.finalAnswers, r.Tile)
 		b.finalAnswers[r.Tile] = *r.Final
 	}
 	was := lifecycleOf(terminal)
@@ -196,11 +201,14 @@ func (b *Board) ReportLifecycle(r Report) error {
 	}
 	switch r.TurnOutcome {
 	case "success":
+		keep(b, b.turnErrors, r.Tile)
 		delete(b.turnErrors, r.Tile)
 	case "aborted":
+		keep(b, b.turnErrors, r.Tile)
 		b.turnErrors[r.Tile] = "interrupted"
 	default:
 		if reportedError != "" {
+			keep(b, b.turnErrors, r.Tile)
 			b.turnErrors[r.Tile] = reportedError
 		}
 	}
@@ -239,7 +247,9 @@ func (b *Board) ReportLifecycle(r Report) error {
 	if _, err := b.Update(r.Tile, nil, nil, nil, map[string]any{"lifecycle": lifecycle, "agent": agent}, r.Tile, ""); err != nil {
 		return err
 	}
-	delete(b.relaunchedAgents, r.Tile)
+	forget(b, b.relaunchedAgents, r.Tile)
+	keep(b, b.exitedAgents, r.Tile)
+	delete(b.exitedAgents, r.Tile)
 	if took, _ := TruncInt(before["protocol"]); took >= 1 && (before["kind"] != r.Kind || version == nil) {
 		b.endAgentSession(r.Tile)
 	}
@@ -272,6 +282,7 @@ func (b *Board) resolveApproval(tile, call string) {
 	waiting := b.pendingApprovals[tile]
 	for i, a := range waiting {
 		if a.call == call {
+			keep(b, b.pendingApprovals, tile)
 			waiting = append(waiting[:i:i], waiting[i+1:]...)
 			if len(waiting) == 0 {
 				delete(b.pendingApprovals, tile)
@@ -406,7 +417,7 @@ func (b *Board) ReportSession(tile, kind string, sessionID, sessionPath, agentMo
 	if _, err = b.Update(tile, nil, nil, nil, map[string]any{"agent": agent}, tile, ""); err != nil {
 		return err
 	}
-	delete(b.relaunchedAgents, tile)
+	forget(b, b.relaunchedAgents, tile)
 	if recorded && sessionID != nil && *sessionID != previous {
 		b.endAgentSession(tile)
 	}
@@ -428,10 +439,13 @@ func (b *Board) ReleaseAgent(tile string) error {
 		return nil
 	}
 	if _, restarting := b.restartingAgents[tile]; restarting {
+		keep(b, b.restartingAgents, tile)
 		b.restartingAgents[tile] = true
 		return nil
 	}
-	delete(b.pendingApprovals, tile)
+	forget(b, b.pendingApprovals, tile)
+	keep(b, b.exitedAgents, tile)
+	delete(b.exitedAgents, tile)
 	if _, err := b.Update(tile, nil, nil, nil, map[string]any{"lifecycle": nil, "agent": nil}, tile, ""); err != nil {
 		return err
 	}
@@ -450,12 +464,14 @@ func (b *Board) AgentRestartBegan(tile string) {
 }
 
 // AgentRestartEnded: agent.restart of `tile` is over (Board.agentRestartEnded): a release held
-// meanwhile applies unless the relaunch was recorded, which took its place.
+// meanwhile applies unless the relaunch was recorded, which took its place, as agent.release does
+// (Sending): one that would leave a line easld can't send is refused, and the tile keeps what it
+// shows.
 func (b *Board) AgentRestartEnded(tile string) {
 	released := b.restartingAgents[tile]
 	delete(b.restartingAgents, tile)
 	if _, ok := b.objects[tile]; released && ok {
-		_ = b.ReleaseAgent(tile)
+		_ = b.Sending(func() error { return b.ReleaseAgent(tile) }, nil)
 	}
 }
 
@@ -477,23 +493,57 @@ func (b *Board) RestartedAgent(tile string, command []string, agent any) error {
 	if err != nil {
 		return err
 	}
-	delete(b.pendingApprovals, tile)
+	forget(b, b.pendingApprovals, tile)
+	keep(b, b.exitedAgents, tile)
+	delete(b.exitedAgents, tile)
+	keep(b, b.relaunchedAgents, tile)
 	b.relaunchedAgents[tile] = true
-	delete(b.restartingAgents, tile)
+	forget(b, b.restartingAgents, tile)
+	record := b.relaunchRecord(terminal, command, agent)
+	if _, err := b.Update(tile, nil, nil, nil, record, tile, ""); err != nil {
+		return err
+	}
+	b.emit(EventAgentLifecycle, map[string]any{"tile": tile, "lifecycle": model.Clone(record["lifecycle"])})
+	b.DropComposerPrompts(tile)
+	return nil
+}
+
+// relaunchRecord is the props RestartedAgent writes of terminal relaunched as command, its agent
+// as given: the command, the agent, and the lifecycle a done the user hasn't seen or a turn that
+// ended on an error keeps (nil: none).
+func (b *Board) relaunchRecord(terminal model.Object, command []string, agent any) map[string]any {
 	words := make([]any, len(command))
 	for i, w := range command {
 		words[i] = w
 	}
 	var kept any
-	if shown := terminal.Props["lifecycle"]; unseenDone(shown) && !b.seenSinceWorking[tile] || failedTurn(shown) {
+	if shown := terminal.Props["lifecycle"]; unseenDone(shown) && !b.seenSinceWorking[terminal.ID] || failedTurn(shown) {
 		kept = model.Clone(shown)
 	}
-	if _, err := b.Update(tile, nil, nil, nil, map[string]any{"command": words, "lifecycle": kept, "agent": agent}, tile, ""); err != nil {
-		return err
+	return map[string]any{"command": words, "lifecycle": kept, "agent": agent}
+}
+
+// Relaunched is terminal tile as the record of its relaunch as command, its agent as given, leaves
+// it once the killed agent has let it go (RestartedAgent): its command, agent and lifecycle those
+// of the record, without writing it. What agent.restart answers that a client relaunches, built
+// before the client is asked.
+func (b *Board) Relaunched(tile string, command []string, agent any) (model.Object, error) {
+	terminal, err := b.Object(tile)
+	if err != nil {
+		return terminal, err
 	}
-	b.emit(EventAgentLifecycle, map[string]any{"tile": tile, "lifecycle": model.Clone(kept)})
-	b.DropComposerPrompts(tile)
-	return nil
+	terminal = terminal.Clone()
+	if terminal.Props == nil {
+		terminal.Props = map[string]any{}
+	}
+	for k, v := range b.relaunchRecord(terminal, command, agent) {
+		if v == nil {
+			delete(terminal.Props, k)
+		} else {
+			terminal.Props[k] = v
+		}
+	}
+	return terminal, nil
 }
 
 // unseenDone: a terminal lifecycle that is a done the user hasn't seen, the answer waiting for
@@ -517,28 +567,61 @@ func (b *Board) AwaitsRelaunchedAgent(tile string) bool {
 	return b.relaunchedAgents[tile]
 }
 
+// AgentExited: the message integration in terminal tile died without its release
+// (MessageIntegrationDied); nothing there takes a prompt or a page message until an agent
+// reports there again or the tile is released.
+func (b *Board) AgentExited(tile string) bool { return b.exitedAgents[tile] }
+
+// MessageIntegrationDied: terminal tile's shell is confirmed back at its prompt while an
+// integration that took messages never released it (killed or crashed; Board.terminalProgram).
+// One still working or blocked is released. One idle or done keeps its lifecycle and answer but
+// takes no messages any more: its protocol goes and what was queued for it bounces, or is
+// dropped for page messages (endAgentSession).
+func (b *Board) MessageIntegrationDied(tile string) {
+	terminal, ok := b.objects[tile]
+	if !ok || !TakesMessages(terminal) {
+		return
+	}
+	if state := LifecycleState(terminal); state == "working" || state == "blocked" {
+		_ = b.ReleaseAgent(tile)
+		return
+	}
+	lifecycle, reported := terminal.Props["lifecycle"]
+	if !reported {
+		return
+	}
+	if _, err := b.Update(tile, nil, nil, nil, map[string]any{"agent": map[string]any{"protocol": nil}}, tile, ""); err != nil {
+		return
+	}
+	keep(b, b.exitedAgents, tile)
+	b.exitedAgents[tile] = true
+	b.endAgentSession(tile)
+	b.emit(EventAgentLifecycle, map[string]any{"tile": tile, "lifecycle": model.Clone(lifecycle)})
+}
+
 // NotifyingAgentSubmitted: Return was pressed in a terminal whose agent reports by
 // notification; its state is unknown until its next notification.
-func (b *Board) NotifyingAgentSubmitted(tile string) bool {
+func (b *Board) NotifyingAgentSubmitted(tile string) error {
 	terminal, ok := b.objects[tile]
 	if !ok || !NotifyingReports(terminal) || LifecycleState(terminal) == "unknown" {
-		return false
+		return nil
 	}
 	agent, _ := terminal.Props["agent"].(map[string]any)
 	kind, ok := agent["kind"].(string)
 	if !ok {
-		return false
+		return InvalidParams("terminal %s reports by notification but has no agent kind", tile)
 	}
 	lifecycle := map[string]any{"state": "unknown", "via": NotifyingVia}
-	if model.Equal(terminal.Props["lifecycle"], lifecycle) && model.Equal(terminal.Props["agent"], map[string]any{"kind": kind}) {
-		return true
+	if _, err := b.Update(tile, nil, nil, nil, map[string]any{"lifecycle": lifecycle, "agent": map[string]any{"kind": kind}}, tile, ""); err != nil {
+		return err
 	}
-	_, _ = b.Update(tile, nil, nil, nil, map[string]any{"lifecycle": lifecycle, "agent": map[string]any{"kind": kind}}, tile, "")
 	b.emit(EventAgentLifecycle, map[string]any{"tile": tile, "lifecycle": model.Clone(lifecycle)})
-	return true
+	return nil
 }
 
-// Replay applies spooled agent reports, oldest first (AgentReportSpool / Board.replay).
+// Replay applies spooled agent reports, oldest first (AgentReportSpool / Board.replay), each as
+// agent.report or agent.release applies it (Sending): one that would leave a line easld can't send
+// is refused, its seq with it, as it would have been had easld been there to take it.
 func (b *Board) Replay(entries []SpoolEntry) {
 	for _, e := range entries {
 		if o, ok := b.objects[e.Tile]; !ok || o.Type != model.Terminal {
@@ -551,7 +634,7 @@ func (b *Board) Replay(entries []SpoolEntry) {
 		params["tile"] = e.Tile
 		switch e.Method {
 		case "agent.report":
-			_ = b.ReportParams(params)
+			_ = b.Sending(func() error { return b.ReportParams(params) }, nil)
 		case "agent.release":
 			source, ok := params["source"].(string)
 			if !ok {
@@ -561,8 +644,11 @@ func (b *Board) Replay(entries []SpoolEntry) {
 			if last, ok := b.lifecycleSeq[key]; ok && e.Seq <= last {
 				continue
 			}
-			b.lifecycleSeq[key] = e.Seq
-			_ = b.ReleaseAgent(e.Tile)
+			_ = b.Sending(func() error {
+				keep(b, b.lifecycleSeq, key)
+				b.lifecycleSeq[key] = e.Seq
+				return b.ReleaseAgent(e.Tile)
+			}, nil)
 		}
 	}
 }
@@ -623,25 +709,20 @@ func (b *Board) AttentionMarkers(ids map[string]bool) []map[string]any {
 }
 
 // RaiseAttention raises (or re-raises) the marker on id, clearing the caller's markers from
-// earlier turns. The stamp is fixed here and reused by the event and later snapshots.
+// earlier turns. The stamp is fixed here and reused by the event and later snapshots. As an API
+// write (Sending), a marker that would grow board.get past MaxLine is refused (too_large).
 func (b *Board) RaiseAttention(id string, message *string, caller string) (store.Attention, []string, error) {
 	if _, ok := b.objects[id]; !ok {
 		return store.Attention{}, nil, NotFound("object %s", id)
 	}
 	var cleared []string
 	if caller != "" {
-		var ids []string
-		for k := range b.attention {
-			ids = append(ids, k)
-		}
-		sort.Strings(ids)
-		for _, k := range ids {
-			old := b.attention[k]
+		for _, old := range b.attention {
 			if old.RaisedBy != nil && *old.RaisedBy == caller && old.EarlierTurn != nil && *old.EarlierTurn && old.Object != id {
-				b.ClearAttention(old.Object)
 				cleared = append(cleared, old.Object)
 			}
 		}
+		sort.Strings(cleared)
 	}
 	now := time.Now()
 	marker := store.Attention{Object: id, Message: message, RaisedAt: now, Stamp: AttentionStamp(now)}
@@ -649,7 +730,10 @@ func (b *Board) RaiseAttention(id string, message *string, caller string) (store
 		c := caller
 		marker.RaisedBy = &c
 	}
-	b.attention[id] = marker
+	for _, k := range cleared {
+		b.ClearAttention(k)
+	}
+	b.setMarker(marker)
 	b.changed()
 	b.emit(EventAttentionChanged, AttentionJSON(marker))
 	return marker, cleared, nil
@@ -657,10 +741,9 @@ func (b *Board) RaiseAttention(id string, message *string, caller string) (store
 
 // ClearAttention removes the marker on id; false when it had none.
 func (b *Board) ClearAttention(id string) bool {
-	if _, ok := b.attention[id]; !ok {
+	if !b.dropMarker(id) {
 		return false
 	}
-	delete(b.attention, id)
 	b.changed()
 	b.emit(EventAttentionChanged, map[string]any{"id": id, "active": false})
 	return true
@@ -676,6 +759,7 @@ func (b *Board) MarkSeen(tile string) bool {
 	if state == "working" || state == "blocked" {
 		return false
 	}
+	keep(b, b.seenSinceWorking, tile)
 	b.seenSinceWorking[tile] = true
 	if state != "done" {
 		return true
@@ -714,11 +798,11 @@ func (b *Board) Seen(id string, rev *int, marker map[string]any) (cleared, seen 
 
 func (b *Board) agentStartedTurn(tile string) {
 	changed := false
-	for id, m := range b.attention {
+	for _, m := range b.attention {
 		if m.RaisedBy != nil && *m.RaisedBy == tile && (m.EarlierTurn == nil || !*m.EarlierTurn) {
 			t := true
 			m.EarlierTurn = &t
-			b.attention[id] = m
+			b.setMarker(m)
 			changed = true
 		}
 	}
@@ -855,8 +939,9 @@ func (b *Board) Follow(tile, path string, rng *model.LineRange, changes []model.
 		}
 		return b.unrecorded(func() error {
 			frame := b.Place(w, h, tile, &FollowMinimumSize, false)
-			follow = b.Create(model.Code, created, &frame, "", tile)
-			return nil
+			var err error
+			follow, err = b.Create(model.Code, created, &frame, "", tile)
+			return err
 		})
 	}()
 	if err != nil {
@@ -950,6 +1035,14 @@ func (b *Board) NewCodeSize(props map[string]any) (float64, float64) {
 	pinned, _ := props["pinnedCommit"].(string)
 	if _, follow := props["followOf"].(string); !ok || ref != "" || pinned != "" || follow {
 		return w, h
+	}
+	if props["range"] != nil {
+		text, err := b.CodeSource(props).RangeText(props, b.root)
+		if err != nil || strings.IndexByte(text[:min(len(text), 8192)], 0) >= 0 {
+			return w, h
+		}
+		lines := measure.SideLines(text)
+		return measure.AutoWidth(measure.LongestColumns(lines), len(lines), measure.ZoomOf(props), w), h
 	}
 	file := b.AbsolutePath(path)
 	info, err := os.Stat(file)

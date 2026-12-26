@@ -1,0 +1,1690 @@
+//! The HTML and video tiles that this viewer runs itself: a still of each, the pages that the user is
+//! in or can go to next, and the one video that plays.
+
+use super::board_picture::Lent;
+use super::board_tabs::BoardKey;
+use super::browser_tiles::{Browsers, Opening};
+use super::file_open::CODE;
+use super::web_engine::{DRAWN, Engine, Fault, SUPPORTED};
+use super::web_message::Target;
+use super::web_page::{self, Act, Control, Drawn, Left, Memory, Scroller, Source, Start, Wires};
+use super::web_pictures::{Kept, Store, Taken};
+use super::{
+    Availability, BODY_ZOOM, CanvasHit, Handle, TILE_HEADER, Tool, Viewer, bodied, graph_body, image_tiles::{Art, rendered}, tile_notice::{INSTALL, NEEDS_BROWSER, Notice}, xy,
+};
+use easl_desktop::browser_surface::Picture;
+use easl_desktop::{BatchEdit, BoardObject, EditAction, Frame, Kind, Link, PasteObject, Scene};
+use crate::palette::{look, rgb};
+use gpui::{Context, Div, MouseButton, MouseDownEvent, Pixels, RenderImage, ScrollEvent, SharedString, Task, Window, div, prelude::*, px};
+use serde_json::{Map, Value, json};
+use smol::channel::{self, Receiver, Sender};
+use smol::future;
+use std::{collections::HashMap, future::Future, sync::Arc, time::{Duration, Instant}};
+
+/// The most that all stills take together, those of the boards that the user left included.
+const CACHE_BYTES: usize = if cfg!(test) { 64 * 1024 * 1024 } else { 128 * 1024 * 1024 };
+const SIDE: f64 = 2048.;
+/// The tallest tile that a page's size asks for: Swift's `ObjectMeasure.maxHtmlFitHeight`.
+const MAX_FIT: f64 = 4000.;
+/// How long the pointer is on a page before it runs, so that it is there by the click.
+const HOVER: Duration = Duration::from_millis(60);
+/// Pages that run at once, so that the user can scroll and click there with no wait. Each is a process
+/// of the browser, of some 25 MB.
+const PAGES: usize = 8;
+/// Of those, how many are on their way at once that the user did not ask for.
+const COMING: usize = 2;
+/// How long the view rests before the pages in it run.
+const REST: Duration = Duration::from_millis(70);
+/// How long a page goes on out of view: one that the user only looked at, as in the Mac app, and one
+/// that they used, whose state goes with it.
+const LOOKED: Duration = Duration::from_secs(30);
+const USED: Duration = Duration::from_secs(120);
+/// How long a page that the user is in takes before the tile says that it loads, and how long a board
+/// is open before the tiles say so that show what they looked like before.
+const PATIENCE: Duration = Duration::from_millis(700);
+const QUIET: Duration = Duration::from_secs(3);
+/// How often a page is drawn anew that was not done in time, and how long after the first time. Each
+/// further time comes after twice as long.
+const TRIES: u32 = 5;
+const PAUSE: Duration = Duration::from_secs(2);
+/// The heading of Swift's `HtmlKit.emptyTemplate`.
+const EMPTY: &str = "<h1 class=\"text-xl font-semibold\">Untitled</h1>";
+
+struct Still {
+    image: Arc<RenderImage>,
+    /// Pixels to a point at 100%. None: the page was left like this, so it is not drawn again
+    /// just to be sharper.
+    scale: Option<f64>,
+    /// What the page was laid out at.
+    size: [f64; 2],
+}
+
+impl Still {
+    fn bytes(&self) -> usize {
+        self.image.as_bytes(0).map_or(0, <[u8]>::len)
+    }
+}
+
+#[derive(Default)]
+struct Entry {
+    /// The revision that `still` and `label` are of. 0: none yet.
+    rev: u64,
+    size: [f64; 2],
+    /// Pixels to a point that would be sharp where it shows now.
+    scale: f64,
+    key: Option<u64>,
+    still: Option<Still>,
+    label: Option<SharedString>,
+    /// `label` is why it could not be drawn.
+    failed: bool,
+    /// How often it was not done in time, and when it is drawn again.
+    tries: u32,
+    rests: Option<Instant>,
+    memory: Memory,
+    /// What a wheel can scroll in the page as `still` shows it. None: nobody asked the page.
+    scrollers: Option<Vec<Scroller>>,
+    seen: u64,
+    /// The user left the board since `still` was drawn: it shows until it has been drawn again, as a
+    /// page can show more than its tile holds.
+    again: bool,
+}
+
+impl Entry {
+    /// Has it wait for its next try, unless it had them all.
+    fn rests(&mut self) -> bool {
+        let again = self.tries < TRIES;
+        (self.tries, self.rests) = if again { (self.tries + 1, Some(Instant::now() + PAUSE * (1 << self.tries))) } else { (0, None) };
+        again
+    }
+}
+
+type Entries = HashMap<String, Entry>;
+
+struct Job {
+    id: String,
+    /// What its picture may take beyond the one it replaces.
+    bytes: usize,
+    /// Videos are drawn one at a time: one from an SSH host is copied here first.
+    video: bool,
+    /// Its tile was out of view as it began.
+    ahead: bool,
+    /// The tile's revision when the job last had to look whether it still shows that page.
+    rev: u64,
+    look: Sender<()>,
+    /// Dropped to stop it.
+    cancel: Option<Sender<()>>,
+    done: Receiver<()>,
+}
+
+/// The opening of a board on a host that a page or a picture is of.
+#[derive(Clone, PartialEq)]
+struct Place {
+    link: Link,
+    board: String,
+    /// What the pictures of the board are kept under.
+    kept: u64,
+    opening: Option<String>,
+    epoch: u64,
+    /// The colors and fonts that the pages are drawn in.
+    look: u64,
+    /// Which one of the user's visits it is: an epoch counts on one connection only.
+    visit: u64,
+}
+
+impl Place {
+    fn is(&self, link: &Link, scene: &Scene) -> bool {
+        self.epoch == scene.epoch && self.board == scene.board && self.opening == scene.opening && self.link == *link
+            && self.look == look()
+    }
+
+    /// Whether the board has not been opened again since `before`, so that its revisions still count.
+    fn continues(&self, before: &Place) -> bool {
+        self == before
+            || self.opening.is_some() && self.opening == before.opening && self.board == before.board && self.link == before.link
+    }
+}
+
+struct Live {
+    id: String,
+    ticket: u64,
+    place: Place,
+    rev: u64,
+    size: [f64; 2],
+    zoom: f64,
+    control: Sender<Control>,
+    label: Option<SharedString>,
+    video: bool,
+    /// It is not there yet, so that it cannot take a key.
+    loading: bool,
+    /// Whether the tile shows it, and not a picture of before.
+    drawn: bool,
+    /// Has it start, once the last page of its tile is gone.
+    start: Option<Sender<Start>>,
+    /// Whether the user has clicked or typed in it.
+    used: bool,
+    /// Whether it is in view, when it was last, and what looks again when it has been away for too long.
+    shown: bool,
+    last: Instant,
+    rest: Option<Task<()>>,
+}
+
+impl Live {
+    /// Whether the browser still has work to do before the tile shows it.
+    fn comes(&self) -> bool {
+        self.shown && !self.drawn
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Wanted {
+    id: String,
+    size: [f64; 2],
+    scale: f64,
+    /// Its still is right as it is, but for its scale.
+    sharper: bool,
+    /// How far it is from the middle of the view.
+    away: f64,
+}
+
+#[derive(Default)]
+pub(super) struct WebTiles {
+    pub(super) link: Option<Link>,
+    engine: Engine,
+    /// What `entries` are of, and since when.
+    place: Option<Place>,
+    since: Option<Instant>,
+    /// When a tile that rests is drawn again.
+    wakes: Option<Instant>,
+    entries: Entries,
+    /// The boards that the user left, the last one last.
+    left: Vec<(Place, Entries)>,
+    /// Has the stills of the last time that the app ran, and those of the board that is about to open.
+    pub(super) store: Store,
+    early: Option<(u64, Vec<(String, Kept)>)>,
+    visits: u64,
+    frame: u64,
+    /// The middle of the view, on the board, and how many pixels a point of it covers.
+    middle: [f64; 2],
+    sharp: f64,
+    wanted: Vec<Wanted>,
+    /// The revision of the board at which every tile out of view had a picture too.
+    drawn_ahead: Option<u64>,
+    jobs: Vec<Job>,
+    /// The pages that run, and the video that plays.
+    live: Vec<Live>,
+    /// Those before them that have not gone yet.
+    ending: Vec<Live>,
+    /// Where the view is, and what waits for it to rest there. None: it does.
+    view: ([f64; 2], f64),
+    resting: Option<Task<()>>,
+    /// The page whose tile the pointer is over, which runs if that stays there, and what waits for that.
+    hover: Option<(String, Option<Task<()>>)>,
+    /// Why no page can run here.
+    absent: Option<SharedString>,
+    /// Pages and videos that this viewer does not draw itself.
+    pub(super) pictured: HashMap<String, Lent>,
+}
+
+/// The size of a tile's body at 100%.
+pub(super) fn body_size(object: &BoardObject) -> [f64; 2] {
+    let body = graph_body(object.frame, 1.);
+    [body.w.max(1.), body.h.max(1.)]
+}
+
+/// The most that a still of a page takes. Its sides are rounded in the page's own pixels.
+fn cost([w, h]: [f64; 2], scale: f64) -> usize {
+    ((w * scale + 24.) * (h * scale + 24.) * 4.) as usize
+}
+
+/// The scale to draw a page at so that it is sharp where it shows `wanted` pixels to a point,
+/// without a side past [`SIDE`].
+fn tier([w, h]: [f64; 2], wanted: f64) -> f64 {
+    let tier = [0.25, 0.5, 1., 2.].into_iter().find(|tier| *tier >= wanted - 0.01).unwrap_or(2.);
+    tier.min(SIDE / w.max(h))
+}
+
+pub(super) fn trouble(fault: &Fault) -> SharedString {
+    match fault {
+        Fault::NoBrowser => NEEDS_BROWSER.into(),
+        Fault::Unsupported => "Snapshot unavailable".into(),
+        Fault::Gone => "Page stopped".into(),
+        Fault::Slow => "Page not responding".into(),
+        Fault::Refused(reason) => reason.clone().into(),
+    }
+}
+
+impl WebTiles {
+    /// Keeps only what belongs to the board and its tiles. `live` is whether the host still answers.
+    /// `open` is whether a board has a tab still.
+    fn sync(&mut self, scene: Option<&Scene>, live: bool, open: impl Fn(&Place) -> bool, mut gone: impl FnMut(Arc<RenderImage>)) {
+        let now = self.link.as_ref().zip(scene);
+        let same = now.zip(self.place.as_ref()).is_some_and(|((link, scene), place)| place.is(link, scene));
+        if !same {
+            self.visits += 1;
+            self.travel(now.map(|(link, scene)| Place {
+                link: link.clone(), board: scene.board.clone(), kept: BoardKey::new(link.clone(), scene.board.clone()).viewport_id(),
+                opening: scene.opening.clone(), epoch: scene.epoch, look: look(), visit: self.visits,
+            }));
+        }
+        self.left.retain_mut(|(place, entries)| {
+            let kept = open(place);
+            if !kept {
+                entries.drain().filter_map(|(_, entry)| entry.still).for_each(|still| gone(still.image));
+            }
+            kept
+        });
+        if !same || !live {
+            self.cancel();
+        }
+    }
+
+    /// Keeps the stills of the board that the user leaves, and shows again those of the one they come to.
+    fn travel(&mut self, to: Option<Place>) {
+        let entries = std::mem::take(&mut self.entries);
+        if let Some(from) = std::mem::replace(&mut self.place, to)
+            && !entries.is_empty()
+        {
+            self.left.push((from, entries));
+        }
+        (self.drawn_ahead, self.since) = (None, Some(Instant::now()));
+        let Some(place) = &self.place else { return };
+        if let Some(at) = self.left.iter().position(|(left, _)| left.link == place.link && left.board == place.board) {
+            let (left, entries) = self.left.remove(at);
+            self.entries = entries;
+            let reopened = !place.continues(&left);
+            for entry in self.entries.values_mut() {
+                if reopened {
+                    // Its revisions count anew, and a tile may have another video.
+                    (entry.rev, entry.memory) = (0, Memory::default());
+                }
+                (entry.key, entry.label, entry.again) = (None, None, true);
+            }
+        }
+        if let Some((board, pictures)) = self.early.take() && board == place.kept {
+            self.show_again(pictures);
+        }
+    }
+
+    /// What the pictures of the board are kept under.
+    pub(super) fn board(&self) -> Option<u64> {
+        self.place.as_ref().map(|place| place.kept)
+    }
+
+    /// The tiles of `board` that have a still, if the user left it.
+    pub(super) fn pictures_of(&self, board: u64) -> impl Iterator<Item = &str> {
+        self.left.iter().filter(move |(place, _)| place.kept == board)
+            .flat_map(|(_, entries)| entries.iter().filter(|(_, entry)| entry.still.is_some()).map(|(id, _)| id.as_str()))
+    }
+
+    /// Shows the `pictures` that were kept of `board`, or has them ready for when it opens.
+    pub(super) fn restore(&mut self, board: u64, pictures: Vec<(String, Kept)>, window: &mut Window) {
+        if self.board() == Some(board) {
+            self.show_again(pictures);
+            self.trim(|image| drop(window.drop_image(image)));
+        } else {
+            self.early = Some((board, pictures));
+        }
+    }
+
+    /// Shows `pictures` in the tiles that have none, until their pages draw.
+    fn show_again(&mut self, pictures: Vec<(String, Kept)>) {
+        for (id, Kept { image, taken }) in pictures {
+            let entry = self.entries.entry(id).or_default();
+            if entry.still.is_none() {
+                entry.still = Some(Still { image, scale: taken.scale, size: taken.size });
+                (entry.rev, entry.key, entry.size, entry.again) = (0, None, taken.body, true);
+            }
+        }
+    }
+
+    /// Keeps the still of `id` for the next time that the board `kept` opens.
+    fn put(&self, kept: u64, id: &str, entry: &Entry) {
+        if let Some(Still { image, scale, size }) = &entry.still {
+            let taken = Taken { browser: false, size: *size, body: entry.size, scale: *scale };
+            self.store.put(kept, id, Kept { image: image.clone(), taken });
+        }
+    }
+
+    fn cancel(&mut self) {
+        for job in &mut self.jobs {
+            job.cancel = None;
+        }
+    }
+
+    /// Begins a frame, which has `middle` of the board in its middle.
+    pub(super) fn begin(&mut self, middle: [f64; 2]) {
+        self.frame += 1;
+        self.middle = middle;
+        self.wanted.clear();
+    }
+
+    fn away(&self, frame: Frame) -> f64 {
+        (frame.x + frame.w / 2. - self.middle[0]).hypot(frame.y + frame.h / 2. - self.middle[1])
+    }
+
+    /// Whether this viewer draws pages and videos itself, sharp at every zoom. It asks a Mac app
+    /// for snapshots only once it knows that there is no browser here.
+    pub(super) fn draws(&self) -> bool {
+        SUPPORTED && self.absent.is_none()
+    }
+
+    /// What this viewer shows of the tile, or None for the Mac app's snapshot. `scale` is how many
+    /// pixels a point of the page covers now, and `undrawn` whether no Mac app draws it.
+    pub(super) fn observe(&mut self, object: &BoardObject, scale: f64, undrawn: bool) -> Option<Art> {
+        if let Some((image, label)) = self.pictured.get(&object.id) {
+            return Some(Art::Local(image.clone(), label.clone()));
+        }
+        if !SUPPORTED || object.problem().is_some() {
+            return None;
+        }
+        if let Some(live) = self.live.iter().chain(&self.ending).find(|live| live.id == object.id) {
+            let label = live.label.clone();
+            let entry = self.entries.get_mut(&object.id);
+            let still = entry.and_then(|entry| {
+                entry.seen = self.frame;
+                entry.still.as_ref()
+            });
+            return Some(Art::Local(still.map(|still| still.image.clone()), label));
+        }
+        if !undrawn && self.entries.get(&object.id).is_none_or(|entry| entry.rev < object.rev) {
+            return None;
+        }
+        self.sharp = scale;
+        let away = self.away(object.frame);
+        let entry = self.entries.entry(object.id.clone()).or_default();
+        let size = body_size(object);
+        let scale = tier(size, scale);
+        (entry.seen, entry.scale) = (self.frame, scale);
+        let changed = entry.rev < object.rev || entry.size != size || entry.again;
+        let stale = changed
+            || entry.still.as_ref().is_some_and(|still| still.scale.is_some_and(|drawn| drawn < scale - 0.01));
+        let rests = entry.rests.is_some_and(|until| Instant::now() < until);
+        if undrawn && stale && !rests && self.absent.is_none() {
+            self.wanted.push(Wanted { id: object.id.clone(), size, scale, sharper: !changed, away });
+        }
+        let image = entry.still.as_ref().map(|still| still.image.clone());
+        // An old picture stays until there is another, and the tile says why there is none.
+        let label = self.absent.clone().filter(|_| image.is_none() || entry.again)
+            .or_else(|| entry.label.clone())
+            .or_else(|| {
+                let old = (entry.rev == 0 || entry.tries > 0) && self.since.is_some_and(|since| since.elapsed() > QUIET);
+                (stale && (image.is_none() || old)).then(|| "Loading…".into())
+            });
+        Some(Art::Local(image, label))
+    }
+
+    /// How many times the size of `object`'s tile its still shows.
+    pub(super) fn stretch(&self, object: &BoardObject) -> f32 {
+        let Some(entry) = self.entries.get(&object.id) else { return 1. };
+        let Some(still) = &entry.still else { return 1. };
+        super::image_tiles::stretch(still.size, entry.size.map(|side| side / object.content_zoom))
+    }
+
+    /// Whether the tile still has to be drawn as it is now.
+    pub(super) fn waits(&self, id: &str) -> bool {
+        self.wanted.iter().any(|wanted| wanted.id == id) || self.jobs.iter().any(|job| job.id == id)
+    }
+
+    pub(super) fn still(&self, id: &str) -> Option<&Arc<RenderImage>> {
+        self.entries.get(id)?.still.as_ref().map(|still| &still.image)
+    }
+
+    /// What the still of `id` may take: all but what the others in view have.
+    fn room(&self, id: &str) -> usize {
+        let others = self.entries.iter().filter(|(other, entry)| *other != id && entry.seen == self.frame)
+            .filter_map(|(_, entry)| entry.still.as_ref()).map(Still::bytes).sum();
+        CACHE_BYTES.saturating_sub(others)
+    }
+
+    /// The next tile to draw: the first of `wanted` without a picture, else the first, as sharp as there is
+    /// room for. If one that needs a picture has no room, it is the one in view whose still takes the
+    /// most for nothing. `busy` is whether a tile has to wait.
+    fn choose(&mut self, busy: impl Fn(&str) -> bool) -> Option<Wanted> {
+        let drawing: usize = self.jobs.iter().map(|job| job.bytes).sum();
+        let fitting = |wanted: &Wanted| {
+            let room = self.room(&wanted.id).saturating_sub(drawing);
+            let scale = [1., 0.5, 0.25].map(|part| wanted.scale * part).into_iter()
+                .find(|scale| cost(wanted.size, *scale) <= room)?;
+            let drawn = self.entries.get(&wanted.id)?.still.as_ref().and_then(|still| still.scale);
+            if wanted.sharper && drawn.is_some_and(|drawn| drawn >= scale - 0.01) {
+                return None;
+            }
+            Some(Wanted { scale, ..wanted.clone() })
+        };
+        let blank = |wanted: &&Wanted| self.entries.get(&wanted.id).is_none_or(|entry| entry.still.is_none());
+        // A page that runs is sharp by itself, and what is on its way comes sooner without other work.
+        let wait = self.resting.is_some() || self.live.iter().any(Live::comes);
+        let free = self.wanted.iter().filter(|wanted| !busy(&wanted.id) && !(wanted.sharper && wait));
+        let next = free.clone().filter(blank).chain(free.filter(|wanted| !blank(wanted))).find_map(fitting);
+        if next.is_some() || !self.jobs.is_empty() || self.wanted.iter().all(|wanted| wanted.sharper) {
+            return next;
+        }
+        let (id, entry) = self.entries.iter_mut()
+            .filter(|(_, entry)| entry.seen == self.frame)
+            .filter(|(_, entry)| entry.still.as_ref().is_some_and(|still| still.bytes() > 2 * cost(entry.size, entry.scale)))
+            .max_by_key(|(_, entry)| entry.still.as_ref().map(Still::bytes))?;
+        entry.key = None;
+        Some(Wanted { id: id.clone(), size: entry.size, scale: entry.scale, sharper: false, away: 0. })
+    }
+
+    /// The nearest tile out of view that has no picture, once those in view need none, if there is room for it.
+    fn ahead(&mut self, scene: &Scene) -> Option<Wanted> {
+        let place = self.place.as_ref()?;
+        if !self.wanted.is_empty() || !self.jobs.is_empty() || !self.draws() || self.sharp == 0.
+            || self.drawn_ahead == Some(scene.revision)
+        {
+            return None;
+        }
+        let held: usize = self.entries.values().filter_map(|entry| entry.still.as_ref()).map(Still::bytes).sum();
+        let bare = |object: &&BoardObject| {
+            super::image_tiles::rendered(&object.kind) && object.problem().is_none()
+                && self.entries.get(&object.id).is_none_or(|entry| entry.still.is_none() && entry.rev < object.rev && entry.rests.is_none())
+                && !self.pictured.contains_key(&object.id) && !self.store.has(place.kept, &object.id)
+        };
+        let next = scene.on_board().filter(|object| object.drawable_frame().is_some()).filter(bare)
+            .map(|object| {
+                let size = body_size(object);
+                Wanted { id: object.id.clone(), size, scale: tier(size, self.sharp), sharper: false, away: self.away(object.frame) }
+            })
+            .filter(|wanted| held + cost(wanted.size, wanted.scale) <= CACHE_BYTES)
+            .min_by(|one, other| one.away.total_cmp(&other.away));
+        match &next {
+            Some(wanted) => drop(self.entries.entry(wanted.id.clone()).or_default()),
+            None => self.drawn_ahead = Some(scene.revision),
+        }
+        next
+    }
+
+    /// How large an HTML tile `width` wide is with all of its page in view: `object.measure`, as
+    /// this app draws the page.
+    pub(super) fn measure(
+        &self, link: Link, board: &str, props: Value, width: f64,
+    ) -> impl Future<Output = Result<[f64; 2], Fault>> + Send + use<> {
+        let engine = self.engine.clone();
+        let source = Source {
+            link, board: board.to_owned(), opening: None, root: props["root"].as_str().unwrap_or_default().to_owned(),
+            id: "obj_measured".into(), size: [width - 2., 1.],
+        };
+        async move {
+            let [_, height] = web_page::extent(&engine, source, &props).await?;
+            Ok([width, (height.ceil() + TILE_HEADER + 2.).min(MAX_FIT)])
+        }
+    }
+
+    pub(super) fn engine(&self) -> Engine {
+        self.engine.clone()
+    }
+
+    /// Where the user last left the pages of `board`.
+    pub(super) fn left(&self, link: &Link, board: &str) -> HashMap<String, Memory> {
+        let entries = self.left.iter().map(|(place, entries)| (place, entries)).chain(self.place.iter().map(|place| (place, &self.entries)));
+        entries.filter(|(place, _)| place.link == *link && place.board == board)
+            .flat_map(|(_, entries)| entries.iter().map(|(id, entry)| (id.clone(), entry.memory)))
+            .collect()
+    }
+
+    /// Draws the tiles that need it, a few at a time.
+    pub(super) fn draw(&mut self, scene: &Scene, window: &mut Window, cx: &mut Context<Viewer>) {
+        for job in &mut self.jobs {
+            if !job.ahead && self.entries.get(&job.id).is_none_or(|entry| entry.seen != self.frame) {
+                job.cancel = None;
+            }
+            if let Some(object) = scene.object(&job.id).filter(|object| object.rev != job.rev) {
+                job.rev = object.rev;
+                let _ = job.look.try_send(());
+            }
+        }
+        self.recall(window, cx);
+        self.wake(cx);
+        // A tile's picture from afar can want it at another scale than the tile itself.
+        self.wanted.sort_unstable_by(|one, other| one.away.total_cmp(&other.away).then(other.scale.total_cmp(&one.scale)));
+        while self.jobs.len() < DRAWN && self.start(scene, window, cx) {}
+    }
+
+    /// Has the pictures read that were kept of the tiles in view that show none.
+    fn recall(&self, window: &mut Window, cx: &mut Context<Viewer>) {
+        let Some(board) = self.board() else { return };
+        for Wanted { id, .. } in self.wanted.iter().filter(|wanted| self.entries.get(&wanted.id).is_none_or(|entry| entry.still.is_none())) {
+            let Some(reading) = self.store.recall(board, id) else { continue };
+            let id = id.clone();
+            cx.spawn_in(window, async move |viewer, cx| {
+                let Some(kept) = reading.await else { return };
+                let _ = viewer.update_in(cx, |viewer, window, cx| {
+                    viewer.web.restore(board, vec![(id, kept)], window);
+                    cx.notify();
+                });
+            }).detach();
+        }
+    }
+
+    /// Starts to draw one more tile, if one needs it.
+    fn start(&mut self, scene: &Scene, window: &mut Window, cx: &mut Context<Viewer>) -> bool {
+        let Some((link, place)) = self.link.clone().zip(self.place.clone()) else { return false };
+        let is_video = |id: &str| scene.object(id).is_some_and(|object| object.kind == Kind::Video);
+        let drawing: Vec<_> = self.jobs.iter().map(|job| job.id.clone()).collect();
+        let video = self.jobs.iter().any(|job| job.video);
+        let next = self.choose(|id| drawing.iter().any(|drawing| drawing == id) || video && is_video(id));
+        let ahead = next.is_none();
+        let Some(Wanted { id, size, scale, .. }) = next.or_else(|| self.ahead(scene)) else { return false };
+        let Some(rev) = scene.object(&id).map(|object| object.rev) else { return false };
+        let entry = &self.entries[&id];
+        let bytes = cost(size, scale).saturating_sub(entry.still.as_ref().map_or(0, Still::bytes));
+        let known = entry.key.filter(|_| {
+            entry.still.as_ref().is_some_and(|still| still.scale.is_none_or(|drawn| drawn >= scale - 0.01))
+        });
+        let (memory, shown) = (entry.memory, entry.still.is_some());
+        let source = source(scene, &id, link, size);
+        let display = window.scale_factor();
+        let engine = self.engine.clone();
+        let (cancel, canceled) = channel::bounded::<()>(1);
+        let (finish, done) = channel::bounded::<()>(1);
+        let (look, looks) = channel::bounded(1);
+        let (say, said) = channel::unbounded::<SharedString>();
+        self.jobs.push(Job { id: id.clone(), bytes, video: is_video(&id), ahead, rev, look, cancel: Some(cancel), done });
+        let work = cx.background_executor().spawn(async move {
+            let _finish = finish;
+            future::or(
+                async {
+                    let label = |label| drop(say.try_send(label));
+                    web_page::still(&engine, source, (scale, display), memory, (known, shown), looks, label).await.transpose()
+                },
+                async {
+                    let _ = canceled.recv().await;
+                    None
+                },
+            ).await
+        });
+        cx.spawn_in(window, async move |viewer, cx| {
+            while let Ok(label) = said.recv().await {
+                let _ = viewer.update(cx, |viewer, cx| {
+                    if let Some(entry) = viewer.web.entries.get_mut(&id) {
+                        entry.label = Some(label);
+                        cx.notify();
+                    }
+                });
+            }
+            let drawn = work.await;
+            let _ = viewer.update_in(cx, |viewer, window, cx| {
+                viewer.web.jobs.retain(|job| job.id != id);
+                // Another host may have a tile of that name by now.
+                match drawn.filter(|_| viewer.web.place == Some(place)) {
+                    Some(Ok(drawn)) => viewer.web.keep(&id, size, Some(scale), drawn, |image| drop(window.drop_image(image))),
+                    Some(Err(fault)) => viewer.web.fail(&id, rev, size, &fault),
+                    // Its entry may still say how far it got.
+                    None => if let Some(entry) = viewer.web.entries.get_mut(&id) {
+                        entry.label = None;
+                    },
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        true
+    }
+
+    /// Has the next tile that rests drawn again when it has rested.
+    fn wake(&mut self, cx: &mut Context<Viewer>) {
+        let now = Instant::now();
+        let next = self.entries.values().filter_map(|entry| entry.rests).filter(|until| *until > now).min();
+        if next.is_none() || next == self.wakes {
+            return;
+        }
+        self.wakes = next;
+        let timer = cx.background_executor().timer(next.unwrap_or(now) - now);
+        cx.spawn(async move |viewer, cx| {
+            timer.await;
+            let _ = viewer.update(cx, |_, cx| cx.notify());
+        }).detach();
+    }
+
+    /// Keeps what was drawn, and gives up what is out of view for it. Where even that is not room
+    /// enough the tile keeps what it had, and is drawn again as small as it has to be.
+    fn keep(&mut self, id: &str, size: [f64; 2], scale: Option<f64>, drawn: Drawn, mut gone: impl FnMut(Arc<RenderImage>)) {
+        let room = self.room(id);
+        let Some(entry) = self.entries.get_mut(id) else { return };
+        (entry.size, entry.memory, entry.label, entry.again) = (size, drawn.memory, drawn.label, false);
+        entry.failed = false;
+        if drawn.whole {
+            (entry.tries, entry.rests) = (0, None);
+        }
+        (entry.rev, entry.key) = (drawn.rev, Some(drawn.key));
+        let Some(image) = drawn.image else { return };
+        let whole = drawn.whole;
+        // One that was not done in time is drawn again, and shows as it is where there is nothing better.
+        if !whole && entry.label.is_none() && entry.rests() {
+            (entry.key, entry.again) = (None, true);
+            if entry.still.is_some() {
+                return;
+            }
+        }
+        entry.scrollers = Some(drawn.scrollers);
+        let still = Still { image, scale, size: drawn.size };
+        if still.bytes() > room {
+            (entry.rev, entry.key) = (0, None);
+            return;
+        }
+        entry.seen = self.frame;
+        if let Some(old) = entry.still.replace(still) {
+            gone(old.image);
+        }
+        if let Some((place, entry)) = self.place.as_ref().zip(self.entries.get(id)).filter(|_| whole) {
+            self.put(place.kept, id, entry);
+        }
+        self.trim(gone);
+    }
+
+    /// Keeps a page as the user left it, also if they left its board with it. `scale` is that of its
+    /// picture if the page opens again just like that.
+    fn rest(&mut self, live: &Live, scale: Option<f64>, drawn: Drawn, mut gone: impl FnMut(Arc<RenderImage>)) {
+        if self.place.as_ref().is_some_and(|place| place.continues(&live.place)) {
+            self.entries.entry(live.id.clone()).or_default().seen = self.frame;
+            self.keep(&live.id, live.size, scale, drawn, gone);
+            if self.place.as_ref() != Some(&live.place)
+                && let Some(entry) = self.entries.get_mut(&live.id)
+            {
+                // They left the board since, and are back already.
+                (entry.key, entry.again) = (None, true);
+            }
+            return;
+        }
+        let Some((place, entries)) = self.left.iter_mut().find(|(left, _)| left.continues(&live.place)) else { return };
+        let kept = place.kept;
+        let Some((entry, image)) = entries.get_mut(&live.id).zip(drawn.image) else { return };
+        (entry.size, entry.memory, entry.label) = (live.size, drawn.memory, drawn.label);
+        (entry.rev, entry.key, entry.scrollers) = (drawn.rev, Some(drawn.key), Some(drawn.scrollers));
+        if let Some(old) = entry.still.replace(Still { image, scale: None, size: drawn.size }) {
+            gone(old.image);
+        }
+        if let Some(entry) = self.left.iter().find(|(left, _)| left.kept == kept).and_then(|(_, entries)| entries.get(&live.id)) {
+            self.put(kept, &live.id, entry);
+        }
+        self.trim(gone);
+    }
+
+    /// Frees what is over the limit: the boards that the user left first, then what is out of view.
+    fn trim(&mut self, mut gone: impl FnMut(Arc<RenderImage>)) {
+        let bytes = |entries: &Entries| -> usize { entries.values().filter_map(|entry| entry.still.as_ref()).map(Still::bytes).sum() };
+        let mut left: usize = self.left.iter().map(|(_, entries)| bytes(entries)).sum();
+        let mut bytes = bytes(&self.entries);
+        for (_, entries) in &mut self.left {
+            if bytes + left <= CACHE_BYTES {
+                break;
+            }
+            for still in entries.values_mut().filter_map(|entry| entry.still.take()) {
+                left -= still.bytes();
+                gone(still.image);
+            }
+        }
+        while bytes > CACHE_BYTES {
+            let oldest = self.entries.values_mut()
+                .filter(|entry| entry.seen != self.frame && entry.still.is_some())
+                .min_by_key(|entry| entry.seen);
+            let Some(entry) = oldest else { break };
+            let still = entry.still.take().expect("only entries with one");
+            (entry.rev, entry.key) = (0, None);
+            bytes -= still.bytes();
+            gone(still.image);
+        }
+    }
+
+    /// Keeps the tile as it is, with what went wrong, until it changes or the user retries.
+    fn fail(&mut self, id: &str, rev: u64, size: [f64; 2], fault: &Fault) {
+        if *fault == Fault::NoBrowser {
+            self.absent = Some(trouble(fault));
+        } else if let Some(entry) = self.entries.get_mut(id) {
+            if *fault == Fault::Slow && entry.rests() {
+                (entry.key, entry.label, entry.again) = (None, None, true);
+                return;
+            }
+            (entry.rev, entry.size, entry.key, entry.again) = (rev, size, None, false);
+            (entry.label, entry.failed) = (Some(trouble(fault)), true);
+        }
+    }
+
+    /// Why the tile of `object` does not show its page or its video, or still shows what that was.
+    pub(super) fn notice(&self, object: &BoardObject) -> Option<Notice> {
+        if self.pictured.contains_key(&object.id) || self.live.iter().chain(&self.ending).any(|live| live.id == object.id) {
+            return None;
+        }
+        let entry = self.entries.get(&object.id)?;
+        let shown = entry.still.is_some();
+        let says = match &self.absent {
+            Some(absent) if !shown => absent,
+            _ => entry.label.as_ref().filter(|_| entry.failed && entry.rev == object.rev)?,
+        };
+        let about = if says == NEEDS_BROWSER { Some(INSTALL.into()) } else { object.media_path.clone().filter(|_| object.kind == Kind::Video) };
+        Some(Notice::broken(says.clone()).about(about).retry().over(shown))
+    }
+
+    /// How far the page or the video of `object` got, which is on its way.
+    pub(super) fn progress(&self, object: &BoardObject) -> Option<SharedString> {
+        let live = self.live.iter().chain(&self.ending).find(|live| live.id == object.id);
+        match live {
+            Some(live) => live.label.clone(),
+            None => self.entries.get(&object.id).and_then(|entry| entry.label.clone()),
+        }
+    }
+
+    fn hovers(&self, id: &str) -> bool {
+        self.hover.as_ref().is_some_and(|(over, _)| over == id)
+    }
+
+    /// Whether the page of `ticket` is not there yet, so that it cannot take a key.
+    pub(super) fn loading(&self, ticket: u64) -> bool {
+        self.live.iter().any(|live| live.ticket == ticket && live.loading)
+    }
+
+    /// Takes the page of `ticket`, which has gone.
+    fn ended(&mut self, ticket: u64) -> Option<Live> {
+        [&mut self.live, &mut self.ending].into_iter().find_map(|pages| {
+            let at = pages.iter().position(|live| live.ticket == ticket)?;
+            Some(pages.swap_remove(at))
+        })
+    }
+
+    /// Whether a turn of the wheel by `delta`, as the content moves, may scroll something at `point` of
+    /// the page, in its own pixels.
+    fn scrolls(&self, id: &str, point: [f64; 2], delta: [f64; 2]) -> bool {
+        self.entries.get(id).filter(|entry| entry.still.is_some()).is_some_and(|entry| {
+            entry.scrollers.as_ref().is_none_or(|scrollers| scrollers.iter().any(|scroller| scroller.takes(point, delta)))
+        })
+    }
+
+    /// Whether the page of `object` can run in place of its still, which is as the tile is now.
+    fn ready(&self, object: &BoardObject) -> bool {
+        self.entries.get(&object.id).is_some_and(|entry| {
+            entry.still.is_some() && entry.label.is_none() && !entry.again && entry.rev >= object.rev
+        }) && !self.jobs.iter().any(|job| job.id == object.id)
+    }
+
+    /// Tries again what did not work.
+    pub(super) fn retry(&mut self) -> bool {
+        let mut retry = self.absent.take().is_some();
+        for entry in self.entries.values_mut().filter(|entry| entry.label.is_some()) {
+            (entry.rev, entry.label, entry.failed, entry.rests) = (0, None, false, None);
+            retry = true;
+        }
+        retry
+    }
+
+    /// The same for one tile, and for all of them where no page can run here.
+    pub(super) fn retry_tile(&mut self, id: &str) {
+        if self.absent.is_some() {
+            self.retry();
+        } else if let Some(entry) = self.entries.get_mut(id) {
+            (entry.rev, entry.label, entry.failed, entry.rests) = (0, None, false, None);
+        }
+    }
+
+    /// Ends every page and the browser. Resolves once no process or file of theirs is left.
+    pub(super) fn stop(&mut self) -> impl Future<Output = ()> + use<> {
+        self.link = None;
+        self.cancel();
+        let jobs: Vec<_> = self.jobs.iter().map(|job| job.done.clone()).collect();
+        let (engine, store) = (self.engine.stop(), self.store.stop());
+        async move {
+            store.await;
+            engine.await;
+            for job in jobs {
+                let _ = job.recv().await;
+            }
+        }
+    }
+}
+
+/// The color beside a page whose tile, zoomed, has not quite its shape: the page's own at its corner.
+pub(super) fn beside(kind: &Kind, image: &RenderImage) -> u32 {
+    let color = image.as_bytes(0).and_then(|bytes| bytes.first_chunk::<4>()).filter(|_| *kind == Kind::Html);
+    color.map_or(0, |&[b, g, r, _]| u32::from_be_bytes([0, r, g, b]))
+}
+
+pub(super) fn backdrop(kind: &Kind, image: &RenderImage, body: Frame, corner: Pixels) -> Div {
+    let color = beside(kind, image);
+    div().absolute().left(px(body.x as f32)).top(px(body.y as f32)).w(px(body.w as f32)).h(px(body.h as f32))
+        .rounded_b(corner).bg(rgb(color))
+}
+
+pub(super) fn source(scene: &Scene, id: &str, link: Link, size: [f64; 2]) -> Source {
+    Source { link, board: scene.board.clone(), opening: scene.opening.clone(), root: scene.root.clone(), id: id.to_owned(), size }
+}
+
+/// How far `body` is from the middle of the view, and the middle of it as well if they are the same.
+fn away(body: Frame, view: Frame) -> f64 {
+    let [x, y] = [view.x + view.w / 2., view.y + view.h / 2.];
+    let past = |at: f64, start: f64, side: f64| (start - at).max(at - start - side).max(0.);
+    let edge = past(x, body.x, body.w).hypot(past(y, body.y, body.h));
+    edge + (body.x + body.w / 2. - x).hypot(body.y + body.h / 2. - y) / 1000.
+}
+
+/// A picture of nothing with the shape of a tile's body, to click on until its page draws.
+fn blank([w, h]: [f64; 2]) -> Arc<RenderImage> {
+    let color = crate::palette::resolve(crate::palette::TILE);
+    let [r, g, b] = [16, 8, 0].map(|shift| (color >> shift) as u8);
+    let side = |length: f64| ((length / 8.).round() as u32).clamp(1, 512);
+    let pixels = image::RgbaImage::from_pixel(side(w), side(h), image::Rgba([b, g, r, 255]));
+    Arc::new(RenderImage::new([image::Frame::new(pixels)]))
+}
+
+impl Viewer {
+    pub(super) fn sync_web(&mut self, window: &mut Window) {
+        let live = matches!(self.availability, Availability::Live) && self.scene.as_ref().is_some_and(|scene| !scene.closed);
+        let tabs = &self.board_tabs;
+        self.web.sync(self.scene.as_ref(), live, |place| tabs.holds(&place.link, &place.board), |image| drop(window.drop_image(image)));
+        if live {
+            self.follow_pictures();
+        }
+    }
+
+    /// Where the page of the HTML or video tile `object` shows, if there is room for it.
+    fn page_body(&self, object: &BoardObject) -> Option<Frame> {
+        let frame = object.drawable_frame()?;
+        let frame = self.edits.preview().map_or(frame, |moved| moved.shown(object, frame));
+        let frame = self.camera.screen_frame(frame);
+        let zoom = self.camera.zoom();
+        (rendered(&object.kind) && object.problem().is_none() && zoom >= BODY_ZOOM && bodied(frame, zoom))
+            .then(|| graph_body(frame, zoom))
+    }
+
+    /// The page of the tile `id` that runs and is there for the user.
+    fn running(&mut self, id: &str) -> Option<&mut Live> {
+        self.web.live.iter_mut().find(|live| live.id == id && self.browsers.uses_local(live.ticket))
+    }
+
+    /// The HTML or video tile whose page is at `at`.
+    fn page_at(&self, at: [f64; 2]) -> Option<&BoardObject> {
+        let scene = self.scene.as_ref()?;
+        let object = Self::object_at(
+            scene, self.camera, CanvasHit::Select { shapes: false }, self.edits.preview(), at,
+            self.active_group(scene).map(BoardObject::members),
+        )?;
+        self.page_body(object)?.contains(at).then_some(object)
+    }
+
+    /// Tells the pages that run what is new of their tiles, ends those that the user has left for long
+    /// enough, and has those run that they can go to next.
+    pub(super) fn follow_pages(&mut self, viewport: Frame, window: &mut Window, cx: &mut Context<Self>) {
+        for ticket in self.web.live.iter().map(|live| live.ticket).collect::<Vec<_>>() {
+            if !self.follow_page(ticket, viewport, cx) {
+                self.end_page(ticket);
+            }
+        }
+        self.start_pages();
+        let camera = self.glide.map_or(self.camera, |glide| glide.to);
+        let view = (camera.world([0.; 2]), camera.zoom());
+        if self.web.view != view {
+            self.web.view = view;
+            self.web.resting = Some(cx.spawn_in(window, async move |viewer, cx| {
+                cx.background_executor().timer(REST).await;
+                let _ = viewer.update_in(cx, |viewer, window, cx| {
+                    viewer.web.resting = None;
+                    viewer.warm_pages(viewer.viewport(window), window, cx);
+                    cx.notify();
+                });
+            }));
+        } else if self.web.resting.is_none() {
+            self.warm_pages(viewport, window, cx);
+        }
+    }
+
+    /// Whether the page of `ticket` goes on.
+    fn follow_page(&mut self, ticket: u64, viewport: Frame, cx: &mut Context<Self>) -> bool {
+        let Some(at) = self.web.live.iter().position(|live| live.ticket == ticket) else { return false };
+        let live = &self.web.live[at];
+        let here = self.web.place.as_ref().is_some_and(|place| {
+            place.continues(&live.place) && (live.used || place.look == live.place.look)
+        });
+        let object = self.scene.as_ref().filter(|_| here).and_then(|scene| scene.object(&live.id));
+        let Some(object) = object.filter(|object| object.problem().is_none() && self.browsers.uses_local(ticket)) else { return false };
+        let shown = self.page_body(object).is_some_and(|body| body.intersects(viewport));
+        let (rev, size, zoom) = (object.rev, body_size(object), object.content_zoom);
+        let selected = self.selection.single() == Some(live.id.as_str());
+        let holds = self.browsers.holds_keys(ticket);
+        let left = (live.last + if live.used { USED } else { LOOKED }).saturating_duration_since(Instant::now());
+        if if live.video { !(selected && shown) } else { !shown && left.is_zero() } {
+            return false;
+        }
+        if holds && !selected {
+            self.browsers.blur();
+        }
+        let WebTiles { live, place, .. } = &mut self.web;
+        let live = &mut live[at];
+        if let Some(place) = place.as_ref().filter(|place| **place != live.place) {
+            live.place = place.clone();
+        }
+        if rev != live.rev {
+            live.rev = rev;
+            let _ = live.control.try_send(Control::Changed);
+        }
+        if (size, zoom) != (live.size, live.zoom) {
+            (live.size, live.zoom) = (size, zoom);
+            let _ = live.control.try_send(Control::Size(size, zoom));
+        }
+        if shown != live.shown {
+            live.shown = shown;
+            let _ = live.control.try_send(Control::Shown(shown));
+        }
+        if shown {
+            (live.last, live.rest) = (Instant::now(), None);
+        } else if live.rest.is_none() {
+            live.rest = Some(cx.spawn(async move |viewer, cx| {
+                cx.background_executor().timer(left).await;
+                let _ = viewer.update(cx, |viewer, cx| {
+                    if let Some(live) = viewer.web.live.iter_mut().find(|live| live.ticket == ticket) {
+                        live.rest = None;
+                    }
+                    cx.notify();
+                });
+            }));
+        }
+        true
+    }
+
+    /// Has the pages in view run, those nearest to its middle first.
+    fn warm_pages(&mut self, viewport: Frame, window: &mut Window, cx: &mut Context<Self>) {
+        if !SUPPORTED || self.web.absent.is_some() || !matches!(self.availability, Availability::Live) {
+            return;
+        }
+        // Those that show where the view is going to.
+        let camera = self.camera;
+        self.camera = self.glide.map_or(camera, |glide| glide.to);
+        let cold = |object: &&BoardObject| {
+            object.kind == Kind::Html && self.web.ready(object) && !self.web.live.iter().any(|live| live.id == object.id)
+        };
+        let mut near: Vec<_> = self.scene.iter().filter(|scene| !scene.closed).flat_map(|scene| scene.objects.iter().filter(cold))
+            .filter_map(|object| {
+                let body = self.page_body(object).filter(|body| body.intersects(viewport))?;
+                Some((away(body, viewport), object.id.clone()))
+            }).collect();
+        self.camera = camera;
+        near.sort_unstable_by(|one, other| one.0.total_cmp(&other.0));
+        let coming = || self.web.live.iter().filter(|live| live.comes());
+        let wanted = |live: &Live| live.used || self.web.hovers(&live.id);
+        let room = if coming().any(wanted) { 0 } else { COMING.saturating_sub(coming().count()) };
+        for (away, id) in near.into_iter().take(room) {
+            if !self.room_for(Some(away), viewport) || !self.open_page(&id, window, cx) {
+                break;
+            }
+        }
+    }
+
+    /// Ends a page if as many run as may, for one that is `away` from the middle of the view, or for one
+    /// that the user is at. Whether there is room then.
+    fn room_for(&mut self, away: Option<f64>, viewport: Frame) -> bool {
+        let pages = self.web.live.iter().filter(|live| !live.video);
+        if pages.clone().count() < PAGES {
+            return true;
+        }
+        let from_middle = |live: &Live| self.scene.as_ref().and_then(|scene| self.page_body(scene.object(&live.id)?))
+            .map_or(f64::INFINITY, |body| self::away(body, viewport));
+        // First those that are out of view, and those that the user did something in last.
+        let there = |live: &Live| {
+            self.browsers.holds_keys(live.ticket) || self.browsers.is_over(live.ticket) || self.web.hovers(&live.id)
+        };
+        let least = pages.filter(|live| !there(live))
+            .map(|live| ((live.used, live.shown), from_middle(live), live))
+            .min_by(|one, other| one.0.cmp(&other.0).then(other.1.total_cmp(&one.1)).then(one.2.last.cmp(&other.2.last)));
+        let Some((kept, from_middle, live)) = least else { return false };
+        if away.is_some_and(|away| kept > (false, false) && (kept.0 || from_middle <= away)) {
+            return false;
+        }
+        self.end_page(live.ticket);
+        true
+    }
+
+    fn end_page(&mut self, ticket: u64) {
+        self.browsers.end_local(ticket);
+        if let Some(at) = self.web.live.iter().position(|live| live.ticket == ticket) {
+            self.web.ending.push(self.web.live.swap_remove(at));
+        }
+    }
+
+    /// The user goes from the page to something else. A video stops, and so does what they went to and
+    /// never came.
+    pub(super) fn leave_page(&mut self) {
+        let left = |live: &&Live| live.video || live.used && live.loading;
+        for ticket in self.web.live.iter().filter(left).map(|live| live.ticket).collect::<Vec<_>>() {
+            self.end_page(ticket);
+        }
+    }
+
+    /// A press inside an HTML tile goes into its page, and selects the tile. So does one in a selected
+    /// video. Whether it opened one now.
+    pub(super) fn web_press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !SUPPORTED || event.button != MouseButton::Left || event.modifiers.shift || self.space_down || self.drawer
+            || self.tool != Tool::Select
+        {
+            return false;
+        }
+        let at = xy(event.position);
+        let Some(object) = self.page_at(at) else { return false };
+        let selected = self.selection.single() == Some(object.id.as_str());
+        if !selected && object.kind == Kind::Video
+            || selected && self.edit_scene().is_some() && Handle::at(self.camera.screen_frame(object.frame), at).is_some()
+        {
+            return false;
+        }
+        let id = object.id.clone();
+        if let Some(live) = self.running(&id) {
+            live.used = true;
+            return false;
+        }
+        self.enter_page(&id, window, cx)
+    }
+
+    /// Enter in the selected page or video tile.
+    pub(super) fn web_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let viewport = self.viewport(window);
+        let Some(object) = self.scene.as_ref().zip(self.selection.single()).and_then(|(scene, id)| scene.object(id)) else { return false };
+        if !SUPPORTED || !self.page_body(object).is_some_and(|body| body.intersects(viewport)) {
+            return false;
+        }
+        let id = object.id.clone();
+        if let Some(live) = self.running(&id) {
+            live.used = true;
+            let ticket = live.ticket;
+            self.browsers.type_in(ticket);
+            return true;
+        }
+        self.enter_page(&id, window, cx)
+    }
+
+    /// Runs the page of the tile `id` for the user to use, selects the tile and gives it the keyboard.
+    fn enter_page(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.room_for(None, self.viewport(window)) || !self.open_page(id, window, cx) {
+            return false;
+        }
+        self.selection.select(id);
+        let live = self.web.live.last_mut().expect("it was opened");
+        live.used = true;
+        let ticket = live.ticket;
+        self.browsers.type_in(ticket);
+        cx.spawn(async move |viewer, cx| {
+            cx.background_executor().timer(PATIENCE).await;
+            let _ = viewer.update(cx, |viewer, cx| {
+                if let Some(live) = viewer.web.live.iter_mut().find(|live| live.ticket == ticket && live.loading && live.label.is_none()) {
+                    live.label = Some("Loading…".into());
+                    cx.notify();
+                }
+            });
+        }).detach();
+        true
+    }
+
+    /// The page of the tile at `at`, also if that is its title: a double-click there zooms to it.
+    fn page_under(&self, at: [f64; 2]) -> Option<&BoardObject> {
+        let scene = self.scene.as_ref()?;
+        let members = self.active_group(scene).map(BoardObject::members);
+        Self::object_at(scene, self.camera, CanvasHit::Select { shapes: false }, self.edits.preview(), at, members)
+            .filter(|object| object.kind == Kind::Html && self.page_body(object).is_some())
+    }
+
+    /// Has the page at `at` run once the pointer has been over its tile for a moment, if `free` to.
+    pub(super) fn web_hover(&mut self, at: [f64; 2], free: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(object) = (if SUPPORTED && free { self.page_under(at) } else { None }) else {
+            self.web.hover = None;
+            return;
+        };
+        if self.web.hovers(&object.id) {
+            return;
+        }
+        let id = object.id.clone();
+        let hover = cx.spawn_in(window, {
+            let id = id.clone();
+            async move |viewer, cx| {
+                cx.background_executor().timer(HOVER).await;
+                let _ = viewer.update_in(cx, |viewer, window, cx| {
+                    let ready = viewer.page_under(xy(window.mouse_position()))
+                        .is_some_and(|object| object.id == id && viewer.web.ready(object));
+                    let runs = ready && (viewer.running(&id).is_some()
+                        || viewer.room_for(None, viewer.viewport(window)) && viewer.open_page(&id, window, cx));
+                    viewer.web.hover = runs.then_some((id, None));
+                });
+            }
+        });
+        self.web.hover = Some((id, Some(hover)));
+    }
+
+    /// Has a page run that a turn of the wheel may scroll, for the turn to go to it.
+    pub(super) fn web_wheel(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !SUPPORTED || self.tool == Tool::Move || self.space_down || !self.terminals.chooses_scroll(event) {
+            return;
+        }
+        let at = xy(event.position);
+        let delta = Browsers::pan_delta(event.delta, event.modifiers.shift);
+        let Some(object) = self.page_at(at).filter(|object| object.kind == Kind::Html) else { return };
+        let Some(body) = self.page_body(object) else { return };
+        let scale = self.camera.zoom() * object.content_zoom;
+        let id = object.id.clone();
+        if self.web.scrolls(&id, [(at[0] - body.x) / scale, (at[1] - body.y) / scale], delta)
+            && self.running(&id).is_none() && self.room_for(None, self.viewport(window))
+        {
+            self.open_page(&id, window, cx);
+        }
+    }
+
+    /// Has the page of the tile `id` run. Its still shows until it is there, and what the user does until
+    /// then waits for it.
+    fn open_page(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !matches!(self.availability, Availability::Live) {
+            return false;
+        }
+        let video = self.scene.as_ref().and_then(|scene| scene.object(id)).is_some_and(|object| object.kind == Kind::Video);
+        for ticket in self.web.live.iter().filter(|live| live.id == id || video && live.video).map(|live| live.ticket).collect::<Vec<_>>() {
+            self.end_page(ticket);
+        }
+        let Some((scene, link)) = self.scene.as_ref().filter(|scene| !scene.closed).zip(self.web.link.clone()) else { return false };
+        let Some(object) = scene.object(id) else { return false };
+        let Some(place) = self.web.place.clone().filter(|place| place.is(&link, scene)) else { return false };
+        let Some(slot) = self.browsers.local_slot() else { return false };
+        let (id, rev, size, zoom) = (object.id.clone(), object.rev, body_size(object), object.content_zoom);
+        for job in self.web.jobs.iter_mut().filter(|job| job.id == id) {
+            job.cancel = None;
+        }
+        let entry = self.web.entries.entry(id.clone()).or_default();
+        let (image, laid) = match (self.browsers.retire(&id), &entry.still) {
+            (Some(last), _) => (last.image, last.size),
+            (None, Some(still)) => (still.image.clone(), still.size),
+            (None, None) => (self.images.snapshot(&id).cloned().unwrap_or_else(|| blank(size)), size.map(|side| side / zoom)),
+        };
+        let bare = entry.still.is_none();
+        let source = source(scene, &id, link, size);
+        let Opening { ticket, input, sender, output, shown, finish } = self.browsers.occupy(slot, object);
+        self.browsers.show_early(slot, Picture { image, size: laid, painted: channel::bounded(1).0 });
+        let (control, controls) = channel::unbounded();
+        let (acts, asked) = channel::unbounded();
+        let (start, starts) = channel::bounded(1);
+        self.web.absent = None;
+        self.web.live.push(Live {
+            id: id.clone(), ticket, place, rev, size, zoom, control, label: bare.then(|| "Loading…".into()),
+            video, loading: true, drawn: false, start: Some(start), used: false, shown: true, last: Instant::now(), rest: None,
+        });
+        let (engine, display) = (self.web.engine.clone(), window.scale_factor());
+        let (leave, left) = channel::bounded(1);
+        cx.background_executor().spawn(async move {
+            // The viewer reads what became of the page once `output` closes.
+            let wires = Wires { input, sender, output: output.clone(), acts, control: controls };
+            let _ = leave.try_send(web_page::live(&engine, source, display, starts, wires).await);
+            drop(output);
+            drop(finish);
+        }).detach();
+        self.browsers.watch(slot, shown, move |viewer, window| {
+            let Some(live) = viewer.web.ended(ticket) else { return };
+            let here = viewer.web.place.as_ref() == Some(&live.place);
+            match left.try_recv() {
+                Ok(Ok(Left::Page { drawn, as_new })) => {
+                    let scale = as_new.then_some(f64::from(display));
+                    viewer.web.rest(&live, scale, drawn, |image| drop(window.drop_image(image)));
+                }
+                _ if !here => {}
+                Ok(Ok(Left::Changed(memory))) => {
+                    let entry = viewer.web.entries.entry(id.clone()).or_default();
+                    (entry.seen, entry.memory) = (viewer.web.frame, memory);
+                    viewer.edits.notice = Some("Page changed.".into());
+                }
+                Ok(Err(fault)) => viewer.web.fail(&id, live.rev, live.size, &fault),
+                Ok(Ok(Left::Unseen)) | Err(_) => {}
+            }
+        }, window, cx);
+        cx.spawn_in(window, async move |viewer, cx| {
+            while let Ok(act) = asked.recv().await {
+                if viewer.update_in(cx, |viewer, window, cx| viewer.web_act(ticket, act, window, cx)).is_err() {
+                    return;
+                }
+            }
+        }).detach();
+        // The pointer may be on it already, and a page hears of that only when it moves.
+        self.browser_point(ticket, window);
+        self.start_pages();
+        cx.notify();
+        true
+    }
+
+    /// Has the pages start that do not wait for the last one of their tile to be gone.
+    fn start_pages(&mut self) {
+        let WebTiles { live, ending, entries, .. } = &mut self.web;
+        for live in live.iter_mut().filter(|live| !ending.iter().any(|last| last.id == live.id)) {
+            let Some(start) = live.start.take() else { continue };
+            let entry = entries.entry(live.id.clone()).or_default();
+            let still = entry.still.as_ref();
+            let _ = start.try_send(Start {
+                memory: entry.memory,
+                // A page that was used is not what opens again.
+                known: entry.key.filter(|_| still.is_some_and(|still| still.scale.is_some())),
+                shown: still.map(|still| still.image.clone()),
+            });
+        }
+    }
+
+    fn web_act(&mut self, ticket: u64, act: Act, window: &mut Window, cx: &mut Context<Self>) {
+        // What the page asked for before the user left it is dropped, and answered as cancelled.
+        let here = |live: &&mut Live| {
+            live.ticket == ticket && self.browsers.uses_local(ticket)
+                && (matches!(act, Act::Label(_) | Act::Drawn) || self.selection.single() == Some(&live.id))
+                && self.web.link.as_ref().zip(self.scene.as_ref()).is_some_and(|(link, scene)| live.place.is(link, scene))
+        };
+        let Some(live) = self.web.live.iter_mut().find(here) else { return };
+        match act {
+            Act::Leave => {
+                if self.browsers.typing_ticket(self.selection.single()) == Some(ticket) {
+                    self.browsers.blur();
+                    self.leave_page();
+                    cx.notify();
+                }
+            }
+            Act::Label(label) => {
+                live.loading = label.is_some();
+                live.label = label;
+                cx.notify();
+            }
+            Act::Drawn => {
+                live.drawn = true;
+                cx.notify();
+            }
+            Act::Link(url) => cx.open_url(&url),
+            Act::GoTo(target, reply) => {
+                let _ = reply.try_send(match self.page_target(&target) {
+                    Ok((id, frame)) => {
+                        self.release_composer();
+                        self.show_link_target(&id, frame, window);
+                        self.acknowledge_selection(false, cx);
+                        cx.notify();
+                        Ok(json!({"id": id}))
+                    }
+                    Err(refusal) => Err(refusal.into()),
+                });
+            }
+            Act::Open { path, root, line, reference, reply } => {
+                let _ = reply.try_send(match self.edit_scene() {
+                    Some(_) if self.edits.busy() => Err("another edit is still saving".into()),
+                    Some(scene) => {
+                        let epoch = scene.epoch;
+                        if reference.is_some() {
+                            let frame = self.new_tile_frame(CODE, window);
+                            let edit = self.edits.author(epoch, EditAction::CreateCode {
+                                frame, path, range: Some(line..=line), reference, require_location: false,
+                            });
+                            self.send_edit(edit);
+                        } else {
+                            self.open_code_at(&path, line, Some(&root), window, cx);
+                        }
+                        Ok(json!({}))
+                    }
+                    None => Err("this board cannot be edited".into()),
+                });
+            }
+        }
+    }
+
+    fn page_target(&self, target: &Target) -> Result<(String, Frame), &'static str> {
+        let scene = self.scene.as_ref().filter(|scene| !scene.closed).ok_or("host closed this board")?;
+        let object = match target {
+            Target::Id(id) => scene.object(id),
+            Target::Key(key) => scene.objects.iter().find(|object| object.key.as_ref() == Some(key)),
+        }.ok_or("target object on this board not found")?;
+        let frame = object.drawable_frame().filter(|_| !object.archived()).ok_or("target object is hidden")?;
+        Ok((object.id.clone(), frame))
+    }
+
+    /// Swift's New HTML Tile: an empty page in view, selected.
+    pub(super) fn new_html_tile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(scene) = self.edit_scene().filter(|scene| !scene.closed) else { return };
+        if self.edits.busy() {
+            self.edits.notice = Some("Another edit is still saving.".into());
+            return cx.notify();
+        }
+        let frame = self.new_tile_frame([640., 506.], window);
+        let (epoch, rev) = (scene.epoch, scene.revision);
+        let group = self.entered_group.clone();
+        let tile = PasteObject {
+            source: String::new(),
+            kind: "html".into(),
+            frame,
+            props: Map::from_iter([("html".to_owned(), EMPTY.into()), ("title".to_owned(), "HTML".into())]),
+            parent: None,
+            group: group.clone(),
+            selected: true,
+        };
+        self.leave_tile(window, cx);
+        let edit = BatchEdit::Paste { objects: vec![tile], notice: "Added HTML tile.".into(), group };
+        let edit = self.edits.author(epoch, EditAction::Batch { rev, edit });
+        self.send_edit(edit);
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_still_is_drawn_sharp_but_never_too_large() {
+        assert_eq!(tier([640., 480.], 0.3), 0.5);
+        assert_eq!(tier([640., 480.], 1.), 1.);
+        assert_eq!(tier([640., 480.], 5.), 2.);
+        assert_eq!(tier([4096., 480.], 1.), 0.5);
+    }
+
+    fn drawn(side: u32, key: u64) -> Drawn {
+        let image = Arc::new(RenderImage::new([image::Frame::new(image::RgbaImage::new(side, side))]));
+        Drawn { rev: 1, key, image: Some(image), whole: true, size: [1., 1.], label: None, memory: Memory::default(), scrollers: Vec::new() }
+    }
+
+    fn live(ticket: u64, place: Place, size: [f64; 2]) -> Live {
+        Live {
+            id: "obj_page".into(), ticket, place, rev: 1, size, zoom: 1., control: channel::bounded(1).0, label: Some("Loading…".into()),
+            video: false, loading: true, drawn: false, start: None, used: true, shown: true, last: Instant::now(), rest: None,
+        }
+    }
+
+    fn held_in(entries: &Entries) -> usize {
+        entries.values().filter_map(|entry| entry.still.as_ref()).map(Still::bytes).sum()
+    }
+
+    fn held(tiles: &WebTiles) -> usize {
+        held_in(&tiles.entries)
+    }
+
+    /// Five large pages, each entered and left, whose last pictures take 16 MB each.
+    #[test]
+    fn pictures_of_pages_that_were_left_stay_within_the_cache() {
+        let (mut tiles, mut gone) = (WebTiles::default(), 0);
+        for (at, id) in ["a", "b", "c", "d", "e", "f"].into_iter().enumerate() {
+            tiles.begin([0.; 2]);
+            tiles.entries.entry(id.into()).or_default().seen = tiles.frame;
+            tiles.keep(id, [2048.; 2], None, drawn(2048, at as u64), |_| gone += 1);
+            assert!(held(&tiles) <= CACHE_BYTES);
+        }
+        assert_eq!(gone, 2);
+        assert!(tiles.entries["a"].still.is_none() && tiles.entries["f"].still.is_some(), "not the oldest went");
+        assert_eq!((tiles.entries["a"].rev, tiles.entries["a"].key), (0, None), "it would never be drawn again");
+        // One picture in place of another is not counted twice.
+        tiles.keep("f", [2048.; 2], None, drawn(2048, 9), |_| gone += 1);
+        assert_eq!((gone, held(&tiles)), (3, CACHE_BYTES));
+    }
+
+    #[cfg(unix)]
+    fn link() -> Link {
+        Link::Relay(easl_desktop::Relay::command("ssh host").unwrap())
+    }
+
+    /// Goes to `board` in `opening`, and whether its page shows a picture there, and is still to be
+    /// drawn. Where [`SUPPORTED`] is not set, no page ever is.
+    #[cfg(unix)]
+    fn visit(tiles: &mut WebTiles, board: &str, opening: &str) -> (bool, bool) {
+        let scene = json!({"board": board, "root": "/", "revision": 1, "opening": opening, "objects": [{"id": "obj_page",
+            "type": "html", "z": 1, "rev": 1, "frame": {"x": 0, "y": 0, "w": 400, "h": 300}, "props": {"html": "<p>Hi"}}]});
+        let scene = Scene::from_snapshot(serde_json::from_str(&scene.to_string()).unwrap());
+        tiles.link = Some(link());
+        tiles.sync(Some(&scene), true, |_| true, |_| panic!("a picture went"));
+        tiles.begin([0.; 2]);
+        let art = tiles.observe(scene.object("obj_page").unwrap(), 1., true);
+        (matches!(art, Some(Art::Local(Some(_), _))), !tiles.wanted.is_empty())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_board_that_the_user_comes_back_to_shows_its_pages_until_they_are_drawn_again() {
+        let body = graph_body(Frame { x: 0., y: 0., w: 400., h: 300. }, 1.);
+        let size = [body.w, body.h];
+        let mut tiles = WebTiles::default();
+        let draw = |tiles: &mut WebTiles, scale| tiles.keep("obj_page", size, scale, drawn(64, 1), |_| ());
+        assert_eq!(visit(&mut tiles, "a", "one"), (false, true));
+        draw(&mut tiles, Some(1.));
+        assert_eq!(visit(&mut tiles, "a", "one"), (true, false));
+
+        assert_eq!(visit(&mut tiles, "b", "two"), (false, true), "the page of another board");
+        assert_eq!(visit(&mut tiles, "a", "one"), (true, true));
+        draw(&mut tiles, Some(1.));
+        assert_eq!(visit(&mut tiles, "a", "one"), (true, false), "it is drawn over and over");
+        tiles.entries.get_mut("obj_page").unwrap().memory.time = Some((1, 90.));
+        assert_eq!(visit(&mut tiles, "a", "three"), (true, true), "the board was opened again");
+        assert_eq!(tiles.entries["obj_page"].memory, Memory::default(), "another video starts where the last one was");
+
+        // So does one that the user was in, as they left it, and then where they were in it. If they left
+        // the board from it, its last picture can come before they are back or after.
+        draw(&mut tiles, None);
+        assert_eq!(visit(&mut tiles, "a", "three"), (true, false));
+        visit(&mut tiles, "b", "two");
+        assert_eq!(visit(&mut tiles, "a", "three"), (true, true));
+        let enter = |tiles: &mut WebTiles| tiles.live = vec![live(1, tiles.place.clone().unwrap(), size)];
+        let rest = |tiles: &mut WebTiles, time| {
+            let live = tiles.live.pop().unwrap();
+            tiles.rest(&live, None, Drawn { memory: Memory { scroll: 0., time: Some((1, time)) }, ..drawn(64, 1) }, |_| ());
+        };
+        enter(&mut tiles);
+        visit(&mut tiles, "b", "two");
+        rest(&mut tiles, 1.);
+        assert_eq!(visit(&mut tiles, "a", "three"), (true, true));
+        assert_eq!(tiles.entries["obj_page"].memory.time, Some((1, 1.)));
+        enter(&mut tiles);
+        visit(&mut tiles, "b", "two");
+        assert_eq!(visit(&mut tiles, "a", "three"), (true, false), "it is drawn while its last picture is still to come");
+        rest(&mut tiles, 2.);
+        assert_eq!(visit(&mut tiles, "a", "three"), (true, true));
+        assert_eq!(tiles.entries["obj_page"].memory.time, Some((1, 2.)));
+
+        // If it cannot be drawn again, what it was stays, and the tile says why.
+        let says = |tiles: &mut WebTiles| {
+            let scene = tiles.place.clone().map(|place| (place.board, place.opening.unwrap())).unwrap();
+            let shown = visit(tiles, &scene.0, &scene.1);
+            let entry = &tiles.entries["obj_page"];
+            (shown.0, tiles.absent.clone().or_else(|| entry.label.clone()))
+        };
+        tiles.fail("obj_page", 1, size, &Fault::Refused("Video not found".into()));
+        assert_eq!(says(&mut tiles), (true, Some("Video not found".into())));
+        visit(&mut tiles, "b", "two");
+        tiles.absent = Some("Needs Chrome".into());
+        assert_eq!(visit(&mut tiles, "a", "three"), (true, false));
+        assert_eq!(says(&mut tiles), (true, Some("Needs Chrome".into())));
+        assert!(tiles.retry());
+        assert_eq!(visit(&mut tiles, "a", "three"), (true, true));
+
+        // Without its tab a board's pictures go.
+        visit(&mut tiles, "b", "two");
+        let mut gone = 0;
+        tiles.sync(None, true, |place| place.board != "a", |_| gone += 1);
+        assert_eq!((gone, tiles.left.len()), (1, 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_board_opens_with_the_pictures_of_the_last_time_until_its_pages_draw() {
+        let [here, there] = ["a", "b"].map(|board| BoardKey::new(link(), board.into()).viewport_id());
+        let kept = || {
+            let taken = Taken { browser: false, size: [398., 270.], body: [398., 270.], scale: Some(1.) };
+            vec![("obj_page".to_owned(), Kept { image: drawn(64, 1).image.unwrap(), taken })]
+        };
+        let mut tiles = WebTiles { early: Some((here, kept())), ..WebTiles::default() };
+        assert_eq!(visit(&mut tiles, "a", "one"), (true, true));
+        let object = r#"{"id": "obj_page", "type": "html", "z": 1, "rev": 1, "frame": {"x": 0, "y": 0, "w": 400, "h": 300}, "props": {"html": "Hi"}}"#;
+        let object: BoardObject = serde_json::from_str(object).unwrap();
+        let label = |tiles: &mut WebTiles| {
+            let Some(Art::Local(image, label)) = tiles.observe(&object, 1., true) else { panic!("it is left to a Mac") };
+            (image, label)
+        };
+        let (old, says) = label(&mut tiles);
+        assert_eq!(says, None, "every tile of the board says for a moment that it loads");
+        tiles.since = Instant::now().checked_sub(QUIET * 2);
+        assert_eq!(label(&mut tiles).1, Some("Loading…".into()));
+        // A picture that is read late is not in the way of what the page looks like now.
+        tiles.keep("obj_page", body_size(&object), Some(1.), drawn(64, 1), |_| ());
+        tiles.show_again(kept());
+        let (new, says) = label(&mut tiles);
+        assert!(!Arc::ptr_eq(&old.unwrap(), &new.unwrap()) && says.is_none());
+
+        let mut tiles = WebTiles { early: Some((there, kept())), ..WebTiles::default() };
+        assert_eq!(visit(&mut tiles, "a", "one"), (false, true), "the page of another board");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_page_that_is_not_done_in_time_is_drawn_again_some_times_before_it_says_so() {
+        let body = graph_body(Frame { x: 0., y: 0., w: 400., h: 300. }, 1.);
+        let size = [body.w, body.h];
+        let mut tiles = WebTiles::default();
+        visit(&mut tiles, "a", "one");
+        tiles.keep("obj_page", size, Some(1.), drawn(64, 1), |_| ());
+        assert_eq!(visit(&mut tiles, "a", "two"), (true, true), "the board was opened again");
+        tiles.keep("obj_page", size, Some(1.), Drawn { whole: false, ..drawn(64, 2) }, |_| panic!("half a page is in the place of a whole one"));
+        let half = |tiles: &mut WebTiles| tiles.keep("obj_page", size, Some(1.), Drawn { whole: false, ..drawn(64, 1) }, |_| ());
+        let slow = |tiles: &mut WebTiles| tiles.fail("obj_page", 1, size, &Fault::Slow);
+        for (late, shows) in [(&half as &dyn Fn(&mut WebTiles), true), (&slow, false)] {
+            let mut tiles = WebTiles::default();
+            assert_eq!(visit(&mut tiles, "a", "one"), (false, true));
+            for _ in 0..TRIES {
+                late(&mut tiles);
+                assert_eq!(visit(&mut tiles, "a", "one"), (shows, false), "a busy machine gets no rest");
+                assert!(!tiles.entries["obj_page"].failed, "it gives up too soon");
+                tiles.entries.get_mut("obj_page").unwrap().rests = None;
+                assert_eq!(visit(&mut tiles, "a", "one"), (shows, true));
+            }
+            late(&mut tiles);
+            assert_eq!(visit(&mut tiles, "a", "one"), (shows, false), "it is drawn over and over");
+            assert_eq!(tiles.entries["obj_page"].failed, !shows);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pictures_of_boards_that_were_left_make_room_first() {
+        let (mut tiles, mut gone) = (WebTiles::default(), 0);
+        for board in ["a", "b", "c", "d", "e", "f"] {
+            visit(&mut tiles, board, "one");
+            let memory = Memory { scroll: 7., time: None };
+            tiles.keep("obj_page", [2048.; 2], Some(1.), Drawn { memory, ..drawn(2048, 1) }, |_| gone += 1);
+        }
+        assert_eq!(gone, 2);
+        let left = |tiles: &WebTiles| -> Vec<String> {
+            tiles.left.iter().filter(|(_, entries)| held_in(entries) > 0).map(|(place, _)| place.board.clone()).collect()
+        };
+        assert_eq!(left(&tiles), ["c", "d", "e"]);
+
+        // The last picture of a page that the user left with its board counts too.
+        let size = [2048.; 2];
+        let live = live(1, tiles.left[4].0.clone(), size);
+        tiles.rest(&live, None, drawn(2100, 2), |_| gone += 1);
+        assert_eq!((gone, left(&tiles)), (4, vec!["d".into(), "e".into()]));
+        // Where the user was in a page takes no room.
+        assert_eq!((visit(&mut tiles, "a", "one"), tiles.entries["obj_page"].memory.scroll), ((false, true), 7.));
+    }
+
+    #[test]
+    fn a_tile_without_room_is_drawn_smaller_and_makes_what_is_too_sharp_smaller() {
+        let mut tiles = WebTiles::default();
+        tiles.begin([0.; 2]);
+        let entry = |scale: f64| Entry { size: [1024.; 2], scale, seen: 1, ..Entry::default() };
+        for id in ["a", "b", "c"] {
+            tiles.entries.insert(id.into(), entry(2.));
+            tiles.keep(id, [1024.; 2], Some(2.), drawn(2048, 1), |_| panic!("a picture in view went"));
+        }
+        let blank = Wanted { id: "new".into(), size: [1024.; 2], scale: 2., sharper: false, away: 0. };
+        tiles.entries.insert("new".into(), entry(2.));
+        tiles.wanted.push(blank.clone());
+        let next = tiles.choose(|_| false).unwrap();
+        assert_eq!((&*next.id, next.scale), ("new", 1.));
+        tiles.keep("new", next.size, Some(next.scale), drawn(1024, 1), |_| panic!("a picture in view went"));
+        // It stays wanted at its full scale, for which there is still no room.
+        tiles.wanted = vec![Wanted { sharper: true, ..blank.clone() }];
+        assert_eq!(tiles.choose(|_| false), None, "it is drawn over and over");
+
+        // The user zooms out: four pictures are sharper than they show, and there is no room for a fifth.
+        tiles.keep("new", [1024.; 2], None, drawn(2300, 2), |_| ());
+        assert!(tiles.entries["new"].still.as_ref().unwrap().scale == Some(1.) && tiles.entries["new"].rev == 0, "an image that does not fit");
+        for id in ["a", "b", "c"] {
+            tiles.entries.get_mut(id).unwrap().still.as_mut().unwrap().image = drawn(2300, 1).image.unwrap();
+        }
+        for entry in tiles.entries.values_mut() {
+            entry.scale = 0.25;
+        }
+        tiles.entries.insert("last".into(), entry(2.));
+        tiles.wanted = vec![Wanted { id: "last".into(), ..blank }];
+        let next = tiles.choose(|_| false).unwrap();
+        assert!(next.id != "new" && next.id != "last" && next.scale == 0.25, "{next:?}");
+        assert_eq!(tiles.entries[&next.id].key, None, "it would be kept as it is");
+    }
+
+    #[test]
+    fn pages_drawn_at_once_share_the_room_and_wait_for_one_that_is_drawn() {
+        let mut tiles = WebTiles::default();
+        tiles.begin([0.; 2]);
+        for id in ["c", "b", "a"] {
+            tiles.entries.insert(id.into(), Entry { size: [2048.; 2], scale: 1., seen: 1, ..Entry::default() });
+            tiles.wanted.push(Wanted { id: id.into(), size: [2048.; 2], scale: 1., sharper: false, away: 0. });
+        }
+        let job = |id: &str, bytes| Job {
+            id: id.into(), bytes, video: false, ahead: false, rev: 1, look: channel::bounded(1).0, cancel: None, done: channel::bounded(1).1,
+        };
+        assert_eq!(tiles.choose(|_| false).unwrap().id, "c");
+        tiles.jobs.push(job("c", 40 << 20));
+        let next = tiles.choose(|id| id == "c").unwrap();
+        assert_eq!((&*next.id, next.scale), ("b", 1.));
+        tiles.jobs.push(job("b", 17 << 20));
+        let next = tiles.choose(|id| id != "a").unwrap();
+        assert_eq!((&*next.id, next.scale), ("a", 0.5), "all three at full size do not fit");
+        assert_eq!(tiles.choose(|_| true), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_still_looks_at_its_tile_again_once_for_each_change() {
+        use super::super::browser_tiles::tests::with_page;
+        with_page(|cx, handle, _events| {
+            handle.update(cx, |viewer, window, cx| {
+                let ((cancel, _canceled), (_finish, done), (look, looks)) = (channel::bounded(1), channel::bounded(1), channel::bounded(1));
+                viewer.web.begin([0.; 2]);
+                viewer.web.entries.insert("obj_page".into(), Entry { seen: viewer.web.frame, ..Entry::default() });
+                viewer.web.jobs = vec![Job { id: "obj_page".into(), bytes: 0, video: false, ahead: false, rev: 1, look, cancel: Some(cancel), done }];
+                let scene = viewer.scene.as_mut().unwrap();
+                for (rev, asks) in [(1, false), (2, true), (2, false), (3, true)] {
+                    scene.objects.iter_mut().find(|object| object.id == "obj_page").unwrap().rev = rev;
+                    viewer.web.draw(scene, window, cx);
+                    assert_eq!(looks.try_recv().is_ok(), asks, "at revision {rev}");
+                }
+                assert!(viewer.web.jobs[0].cancel.is_some(), "a tile that only moved is never drawn");
+            }).unwrap();
+        });
+    }
+
+    /// What a page asked for reaches the viewer only while its user is still in it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_page_acts_only_on_the_opening_of_the_board_that_it_is_in() {
+        use super::super::browser_tiles::{LOCAL, tests::with_page};
+        with_page(|cx, handle, _events| {
+            handle.update(cx, |viewer, window, cx| {
+                let link = Link::Socket("/nonexistent/easl.sock".into());
+                viewer.web.link = Some(link.clone());
+                let enter = |viewer: &mut Viewer, window: &mut Window| {
+                    for live in viewer.web.live.drain(..) {
+                        viewer.browsers.end_local(live.ticket);
+                    }
+                    viewer.scene.as_mut().unwrap().opening = Some("o1".into());
+                    viewer.selection.select("obj_page");
+                    viewer.sync_web(window);
+                    let opening = viewer.browsers.occupy(LOCAL, viewer.scene.as_ref().unwrap().object("obj_page").unwrap());
+                    viewer.web.live = vec![live(opening.ticket, viewer.web.place.clone().unwrap(), [1.; 2])];
+                    opening
+                };
+                type Change = (&'static str, fn(&mut Viewer));
+                let changes: [Change; 5] = [
+                    ("nothing", |_| {}),
+                    ("the user left it", |viewer| viewer.browsers.end_local(viewer.web.live[0].ticket)),
+                    ("another tile is selected", |viewer| viewer.selection.clear()),
+                    ("the board was opened again", |viewer| viewer.scene.as_mut().unwrap().opening = Some("o2".into())),
+                    ("another host has a board like it", |viewer| viewer.web.link = Some(Link::Socket("/other.sock".into()))),
+                ];
+                for (change, apply) in changes {
+                    let opening = enter(viewer, window);
+                    apply(viewer);
+                    let (reply, answer) = channel::bounded(1);
+                    viewer.web_act(opening.ticket, Act::GoTo(Target::Id("obj_none".into()), reply), window, cx);
+                    assert_eq!(answer.try_recv().is_ok(), change == "nothing", "{change}");
+                    // A page that runs before the user is in it still tells that it is there.
+                    viewer.web_act(opening.ticket, Act::Label(None), window, cx);
+                    assert_eq!(!viewer.web.live[0].loading, ["nothing", "another tile is selected"].contains(&change), "{change}");
+                    viewer.web.link = Some(link.clone());
+                }
+            }).unwrap();
+        });
+    }
+}

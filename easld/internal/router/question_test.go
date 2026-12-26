@@ -55,7 +55,8 @@ func (f *fixture) refused(method string, params map[string]any) string {
 }
 
 func (f *fixture) terminal() string {
-	return f.board.Create(model.Terminal, map[string]any{}, &model.Frame{W: 1000, H: 620}, "", "").ID
+	o, _ := f.board.Create(model.Terminal, map[string]any{}, &model.Frame{W: 1000, H: 620}, "", "")
+	return o.ID
 }
 
 func TestAQuestionIsCreatedOpenAskedByItsCallerAndSizedByItsProps(t *testing.T) {
@@ -82,9 +83,80 @@ func TestAQuestionIsCreatedOpenAskedByItsCallerAndSizedByItsProps(t *testing.T) 
 	if got := sizeOf(framed); got != [2]float64{500, 400} {
 		t.Errorf("framed %v", got)
 	}
-	odd := f.result("object.create", map[string]any{"type": "question", "props": questionProps(map[string]any{"volume": 11.0})})
+	odd := f.result("object.create", map[string]any{"type": "question", "viewer": testViewer, "step": 1.0, "props": questionProps(map[string]any{"volume": 11.0})})
 	if w, _ := odd["warnings"].([]any); len(w) != 1 || !strings.Contains(w[0].(string), `unknown prop "volume" for question`) || !strings.Contains(w[0].(string), "question props: answer, archiveAfter, archived, askConfidence, asker, context, correct, expiresAt, keep, key, options, question, recommended, status, zoom") {
 		t.Errorf("warnings %v", odd["warnings"])
+	}
+}
+
+func TestPostingAQuestionWarnsOnlyForRefusedImagePaths(t *testing.T) {
+	f := newFixture(t)
+	root := f.board.Root()
+	outside := filepath.Join(filepath.Dir(root), "outside.PNG")
+	if err := os.WriteFile(outside, []byte("outside"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "inside.png"), []byte("inside"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "escape.png")); err != nil {
+		t.Fatal(err)
+	}
+	created := f.result("object.create", map[string]any{"type": "question", "props": questionProps(map[string]any{
+		"context": []any{
+			map[string]any{"path": "inside.png"},
+			map[string]any{"path": "missing.png"},
+			map[string]any{"path": "../outside.PNG"},
+			map[string]any{"path": "escape.png"},
+			map[string]any{"path": "../outside.PNG", "lines": map[string]any{"start": 1.0, "end": 2.0}},
+			map[string]any{"path": "../outside.txt"},
+			map[string]any{"url": "https://example.com/outside.png"},
+		},
+	})})
+	warnings, _ := created["warnings"].([]any)
+	if len(warnings) != 2 {
+		t.Fatalf("expected warnings for the outside path and symlink, got %v", warnings)
+	}
+	for i, path := range []string{"../outside.PNG", "escape.png"} {
+		warning := warnings[i].(string)
+		if !strings.Contains(warning, path) || !strings.Contains(warning, "refused") || !strings.Contains(warning, "copy") {
+			t.Errorf("expected remedy for %s, got %q", path, warning)
+		}
+	}
+}
+
+func TestAQuestionWarnsForADanglingImageLinkAndALoopOnly(t *testing.T) {
+	f := newFixture(t)
+	root := f.board.Root()
+	if err := os.WriteFile(filepath.Join(root, "real.png"), []byte("png"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{
+		"link.png":     "real.png",
+		"dangling.png": "../missing-target.png",
+		"loop.png":     "loop.png",
+	} {
+		if err := os.Symlink(target, filepath.Join(root, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	created := f.result("object.create", map[string]any{"type": "question", "props": questionProps(map[string]any{
+		"context": []any{
+			map[string]any{"path": "dangling.png"},
+			map[string]any{"path": "loop.png"},
+			map[string]any{"path": "missing.png"},
+			map[string]any{"path": "link.png"},
+		},
+	})})
+	warnings, _ := created["warnings"].([]any)
+	if len(warnings) != 2 {
+		t.Fatalf("expected warnings for the dangling link and the loop, got %v", warnings)
+	}
+	for i, path := range []string{"dangling.png", "loop.png"} {
+		warning := warnings[i].(string)
+		if !strings.Contains(warning, path) || !strings.Contains(warning, "refused") {
+			t.Errorf("expected a refusal warning for %s, got %q", path, warning)
+		}
 	}
 }
 
@@ -161,9 +233,9 @@ func TestUpdatingAQuestionAnswersItStampedAndShrunk(t *testing.T) {
 			t.Errorf("props %v: %s", bad, got)
 		}
 	}
-	// Other objects are not judged.
+	// A legacy prop on a different type isn't subject to question rules on viewer writes.
 	note := f.result("object.create", note(0, map[string]any{"markdown": "x"}))
-	f.result("object.update", map[string]any{"id": idOf(note), "props": map[string]any{"status": "bogus"}})
+	f.result("object.update", map[string]any{"id": idOf(note), "viewer": testViewer, "step": 1.0, "props": map[string]any{"status": "bogus"}})
 }
 
 func TestQuestionRulesApplyToUpsertAndBatchToo(t *testing.T) {
@@ -217,7 +289,9 @@ func TestFindByTypeAndStatusListsOldestFirst(t *testing.T) {
 	first := f.ask(map[string]any{"question": "first"})
 	second := f.ask(map[string]any{"question": "second"})
 	third := f.ask(map[string]any{"question": "third"})
-	f.result("object.create", note(0, map[string]any{"markdown": "x", "status": "open"}))
+	legacy := note(0, map[string]any{"markdown": "x", "status": "open"})
+	legacy["viewer"], legacy["step"] = testViewer, 1.0
+	f.result("object.create", legacy)
 	f.result("object.update", map[string]any{"id": second["id"], "props": map[string]any{"status": "cancelled"}})
 
 	listed := func(params map[string]any) []string {
@@ -400,16 +474,17 @@ func TestAWorktreeAgentsContextPathsMeanItsOwnCheckout(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := &fixture{t: t, router: New(reg), board: b, conn: &conn{}}
-	agent := b.Create(model.Terminal, map[string]any{"cwd": filepath.Join(worktree, "src")}, &model.Frame{W: 1000, H: 620}, "", "").ID
-	home := b.Create(model.Terminal, map[string]any{"cwd": repo}, &model.Frame{X: 2000, W: 1000, H: 620}, "", "").ID
+	agentTile, _ := b.Create(model.Terminal, map[string]any{"cwd": filepath.Join(worktree, "src")}, &model.Frame{W: 1000, H: 620}, "", "")
+	homeTile, _ := b.Create(model.Terminal, map[string]any{"cwd": repo}, &model.Frame{X: 2000, W: 1000, H: 620}, "", "")
+	agent, home := agentTile.ID, homeTile.ID
 	ask := func(context []any, caller string) map[string]any {
 		return f.result("object.create", map[string]any{"type": "question", "board": b.ID(), "caller": caller, "props": map[string]any{
 			"question": "Review this change?", "options": []any{map[string]any{"id": "a", "label": "Yes"}}, "context": context,
-		}})["object"].(map[string]any)
+		}})
 	}
 	lines := func(start, end float64) map[string]any { return map[string]any{"start": start, "end": end} }
 
-	asked := ask([]any{map[string]any{"path": "src/a.ts", "lines": lines(3, 5)}, map[string]any{"path": "/etc/hosts"}, map[string]any{"url": "https://example.com"}}, agent)
+	asked := ask([]any{map[string]any{"path": "src/a.ts", "lines": lines(3, 5)}, map[string]any{"path": "/etc/hosts"}, map[string]any{"url": "https://example.com"}}, agent)["object"].(map[string]any)
 	want := []any{map[string]any{"path": filepath.Join(worktree, "src", "a.ts"), "lines": lines(3, 5)}, map[string]any{"path": "/etc/hosts"}, map[string]any{"url": "https://example.com"}}
 	if got := propsOf(asked)["context"]; !model.Equal(got, want) {
 		t.Errorf("create: %v, want %v", got, want)
@@ -420,8 +495,21 @@ func TestAWorktreeAgentsContextPathsMeanItsOwnCheckout(t *testing.T) {
 		t.Errorf("update: %v", got)
 	}
 	// From the board's own checkout a relative path stays board-relative.
-	if got := propsOf(ask([]any{map[string]any{"path": "src/a.ts"}}, home))["context"]; !model.Equal(got, []any{map[string]any{"path": "src/a.ts"}}) {
+	if got := propsOf(ask([]any{map[string]any{"path": "src/a.ts"}}, home)["object"].(map[string]any))["context"]; !model.Equal(got, []any{map[string]any{"path": "src/a.ts"}}) {
 		t.Errorf("from the board's checkout: %v", got)
+	}
+
+	image := filepath.Join("src", "chart.png")
+	copyPath := filepath.Join(b.Root(), image)
+	if err := os.WriteFile(copyPath, []byte("in the board root"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	warnings, _ := ask([]any{map[string]any{"path": image}}, agent)["warnings"].([]any)
+	if len(warnings) != 1 || !strings.Contains(warnings[0].(string), "absolute path") {
+		t.Errorf("the relative path points into the worktree, want a warning with the remedy, got %v", warnings)
+	}
+	if warnings := ask([]any{map[string]any{"path": copyPath}}, agent)["warnings"]; warnings != nil {
+		t.Errorf("the absolute path points inside the board root, got warnings %v", warnings)
 	}
 
 	f.result("object.update", map[string]any{"id": asked["id"], "props": map[string]any{"status": "answered", "answer": map[string]any{"option": "a"}}})

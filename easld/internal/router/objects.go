@@ -1,7 +1,10 @@
 package router
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"maps"
 	"math"
 	"path/filepath"
 	"sort"
@@ -15,38 +18,17 @@ import (
 	"github.com/twaldin/easl/easld/internal/measure"
 	"github.com/twaldin/easl/easld/internal/mention"
 	"github.com/twaldin/easl/easld/internal/model"
+	"github.com/twaldin/easl/easld/internal/question"
 	"github.com/twaldin/easl/easld/internal/route"
 	"github.com/twaldin/easl/easld/internal/store"
+	"github.com/twaldin/easl/easld/internal/swiftjson"
 )
 
 // write is object.create/update/upsert as ApiRouter.handle runs them: an upsert resolved to its
 // create or update, paths taken into the caller's checkout, refs resolved, note ranges
-// anchored, a duplicate changes tile reused, `size: "fit"` measured, overlaps reported.
-func (r *Router) write(method string, p map[string]any, from Conn) (any, error) {
-	result, err := r.writeObject(method, p, from)
-	if err == nil {
-		r.reanchorCode(asMap(asMap(result)["object"])["id"])
-	}
-	return result, err
-}
-
-// reanchorCode is the code tile's write-back after it loads its file (CodeTile.reanchor): its
-// range re-found by content and the first line it is anchored by, as bookkeeping.
-func (r *Router) reanchorCode(id any) {
-	s, ok := id.(string)
-	if !ok {
-		return
-	}
-	b, ok := r.reg.Containing(s)
-	if !ok || b.Objects()[s].Type != model.Code {
-		return
-	}
-	if rng, anchor, changed := measure.Reanchor(b.Objects()[s].Props, b.Root()); changed {
-		_ = b.Reanchor(s, rng, anchor)
-	}
-}
-
-func (r *Router) writeObject(method string, p map[string]any, from Conn) (any, error) {
+// anchored, a duplicate changes tile reused, `size: "fit"` measured, overlaps reported, and a
+// code tile's range re-anchored; from the write on, one API write (sent) replying to request rid.
+func (r *Router) write(rid any, method string, p map[string]any, from Conn, work *requestWork) (any, error) {
 	var err error
 	p, err = normalizedExpiry(p, time.Now())
 	if err != nil {
@@ -60,12 +42,64 @@ func (r *Router) writeObject(method string, p map[string]any, from Conn) (any, e
 			return nil, err
 		}
 	}
+	_, viewer := p["viewer"]
+	if !viewer && (upsert || method == "object.create") {
+		if typ, ok := model.ParseObjectType(stringOf(p["type"])); ok {
+			if err := checkAgentProps(typ, params, nil, true); err != nil {
+				return nil, err
+			}
+		}
+	}
+	authored := params
 	params, err = r.inCallersCheckout(method, params, nil)
 	if err != nil {
 		return nil, err
 	}
-	if params, err = r.referenced(method, params, nil); err != nil {
-		return nil, err
+	var code codeWrite
+	var snapshot *measure.CodeSnapshot
+	var handled bool
+	if method == "object.update" || params["type"] == string(model.Code) {
+		b, lookup := r.writeBoard(method, params)
+		if lookup == nil {
+			was := b.Objects()[stringOf(params["id"])]
+			if !viewer && !upsert && method == "object.update" && was.Type != "" {
+				if err := checkAgentProps(was.Type, authored, was.Props, false); err != nil {
+					return nil, err
+				}
+			}
+			code = codeWrite{work: work, from: from}
+			checkout := params
+			params, snapshot, handled, err = r.prepareCodeWrite(&code, b, method, params, was, was, nil, func() error {
+				current, err := r.writeBoard(method, authored)
+				if err != nil || current != b {
+					return board.Conflict("write target changed while resolving code source: retry")
+				}
+				if err := checkCodeWriteObject(b, was); err != nil {
+					return err
+				}
+				if upsert {
+					m, now, err := r.upserted(p, keyPlan{})
+					if err != nil || m != method || now["id"] != authored["id"] || now["board"] != authored["board"] {
+						return board.Conflict("upsert key changed while resolving code source: retry")
+					}
+				}
+				if !strictCodeCreate(method, authored) {
+					now, err := r.inCallersCheckout(method, authored, nil)
+					if err != nil || !model.Equal(now["props"], checkout["props"]) {
+						return board.Conflict("caller checkout changed while resolving code source: retry")
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if !handled {
+		if params, err = r.referenced(method, params, nil); err != nil {
+			return nil, err
+		}
 	}
 	if params, err = r.anchored(method, params, nil); err != nil {
 		return nil, err
@@ -85,7 +119,7 @@ func (r *Router) writeObject(method string, p map[string]any, from Conn) (any, e
 				return nil, err
 			}
 			if reused != nil {
-				size, err := r.fitSize("object.update", reused, nil, nil)
+				size, err := r.fitSize("object.update", reused, nil, nil, nil)
 				if err != nil {
 					return nil, err
 				}
@@ -97,35 +131,44 @@ func (r *Router) writeObject(method string, p map[string]any, from Conn) (any, e
 				if err != nil {
 					return nil, err
 				}
-				res, err := r.dispatch("object.update", fitted, from)
-				if err != nil {
-					return nil, err
-				}
-				result := res.(map[string]any)
-				result["reused"] = true
-				if moved {
-					result["placement"] = "moved"
-				}
-				if size == nil {
-					return result, nil
-				}
-				return withApproximate(r.withOverlaps(result, nil), size), nil
+				return r.sent(rid, "object.update", fitted, from, nil, func(result map[string]any) map[string]any {
+					result["reused"] = true
+					if moved {
+						result["placement"] = "moved"
+					}
+					if size == nil {
+						return result
+					}
+					return withApproximate(r.withOverlaps(reused, result, nil), size)
+				})
 			}
 		}
 	}
-	size, err := r.fitSize(method, params, nil, nil)
+	size, err := r.fitSize(method, params, nil, nil, snapshot)
 	if err != nil {
 		return nil, err
 	}
 	var covered map[string]bool
 	if _, framed := params["frame"]; method == "object.update" && size == nil && framed {
 		if id, ok := params["id"].(string); ok {
-			if b, err := r.boardForObject(id); err == nil {
+			if b, err := r.objectBoard(params, id); err == nil {
 				covered = map[string]bool{}
 				for _, o := range b.Overlaps(id) {
 					covered[o] = true
 				}
 			}
+		}
+	}
+	if !upsert && method == "object.create" {
+		if paths := questionImagePaths(params); len(paths) > 0 {
+			b, err := r.boardOf(params)
+			if err != nil {
+				return nil, err
+			}
+			pinned := copyParams(params)
+			pinned["board"] = b.ID()
+			pinned["opening"] = b.Opening()
+			return questionImagePrep{id: rid, method: method, params: pinned, from: from, root: b.Root(), paths: paths, size: size}, nil
 		}
 	}
 	fitted, err := r.fitted(method, params, size)
@@ -136,21 +179,210 @@ func (r *Router) writeObject(method string, p map[string]any, from Conn) (any, e
 	if err != nil {
 		return nil, err
 	}
-	res, err := r.dispatch(method, fitted, from)
+	writeParams := fitted
+	finish := func(result map[string]any) map[string]any {
+		if moved {
+			result["placement"] = "moved"
+		}
+		if size != nil || covered != nil {
+			result = r.withOverlaps(writeParams, result, covered)
+		}
+		if upsert {
+			result["created"] = method == "object.create"
+		}
+		// On the board the write went to, which an upsert's params name once it resolved them.
+		r.reanchorCode(writeParams, asMap(result["object"])["id"])
+		return withApproximate(result, size)
+	}
+	return r.sent(rid, method, fitted, from, code.sources, finish)
+}
+
+type questionImagePrep struct {
+	id     any
+	method string
+	params map[string]any
+	from   Conn
+	root   string
+	paths  []string
+	size   *fit
+}
+
+func questionImagePaths(params map[string]any) []string {
+	if params["type"] != string(model.Question) {
+		return nil
+	}
+	var paths []string
+	for _, context := range question.Read(asMap(params["props"])).Context {
+		if context.Kind != "path" || context.Lines != nil || !measure.ImageContextPath(context.Value) {
+			continue
+		}
+		paths = append(paths, context.Value)
+	}
+	return paths
+}
+
+func imagePathWarning(path string) string {
+	return fmt.Sprintf("%q: image path refused by host. If the image is outside the board root, copy it into that folder on the host and use the copy's absolute path.", path)
+}
+
+var classifyQuestionImages = refusedImageWarnings
+
+func refusedImageWarnings(root string, paths []string) []string {
+	var warnings []string
+	for _, path := range paths {
+		if measure.BoardImagePathRefused(root, path) {
+			warnings = append(warnings, imagePathWarning(path))
+		}
+	}
+	return warnings
+}
+
+func appendImageWarnings(result map[string]any, warnings []string) map[string]any {
+	if len(warnings) == 0 {
+		return result
+	}
+	list, _ := result["warnings"].([]any)
+	for _, warning := range warnings {
+		list = append(list, warning)
+	}
+	result["warnings"] = list
+	return result
+}
+
+func (r *Router) commitQuestionImages(prep questionImagePrep, warnings []string) (any, uint64, uint64) {
+	r.reg.Mu.Lock()
+	defer r.reg.Mu.Unlock()
+	before := r.queuedSessions()
+	fitted, err := r.fitted(prep.method, prep.params, prep.size)
+	if err != nil {
+		return failureReply(prep.id, err), before, r.queuedSessions()
+	}
+	params, moved, err := r.separateIf(prep.method, prep.params, fitted, false, prep.size)
+	if err != nil {
+		return failureReply(prep.id, err), before, r.queuedSessions()
+	}
+	result, err := r.sent(prep.id, prep.method, params, prep.from, nil, func(result map[string]any) map[string]any {
+		if moved {
+			result["placement"] = "moved"
+		}
+		if prep.size != nil {
+			result = r.withOverlaps(params, result, nil)
+		}
+		r.reanchorCode(params, asMap(result["object"])["id"])
+		return appendImageWarnings(withApproximate(result, prep.size), warnings)
+	})
+	after := r.queuedSessions()
+	if err != nil {
+		return failureReply(prep.id, err), before, after
+	}
+	if nf, bad := nonFinite(result); bad {
+		return errorReply(prep.id, &Failure{api.CodeInvalidParams, nf.Debug()}), before, after
+	}
+	return okReply(prep.id, result), before, after
+}
+
+// sent runs method, an object.create or object.update with params, and finish, what the result
+// is given after it (its code tile re-anchored among it), as one API write on its board
+// (Board.Sending): it changes nothing should it leave an object or the board too long for
+// object.get or board.get to send, or its reply to request rid too long to send.
+func (r *Router) sent(rid any, method string, params map[string]any, from Conn, sources measure.CodeSources, finish func(map[string]any) map[string]any) (any, error) {
+	b, err := r.writeBoard(method, params)
 	if err != nil {
 		return nil, err
 	}
-	result := res.(map[string]any)
-	if moved {
-		result["placement"] = "moved"
+	var result map[string]any
+	err = b.Sending(func() error {
+		if len(sources) != 0 {
+			b.WithCodeSources(sources)
+		}
+		res, err := r.dispatch(nil, method, params, from)
+		if err != nil {
+			return err
+		}
+		result = finish(res.(map[string]any))
+		return nil
+	}, func(exact bool) int {
+		if exact {
+			return lineLen(okReply(rid, result))
+		}
+		rest, n := carried(b, result)
+		return lineLen(okReply(rid, rest)) + n
+	})
+	if err != nil {
+		return nil, err
 	}
-	if size != nil || covered != nil {
-		result = r.withOverlaps(result, covered)
+	return result, nil
+}
+
+// writeBoard is the board an object.create or object.update with params p writes to, found as
+// the write finds it.
+func (r *Router) writeBoard(method string, p map[string]any) (*board.Board, error) {
+	if method != "object.update" {
+		return r.boardOf(p)
 	}
-	if upsert {
-		result["created"] = method == "object.create"
+	id, err := str(p, "id")
+	if err != nil {
+		return nil, err
 	}
-	return withApproximate(result, size), nil
+	return r.objectBoard(p, id)
+}
+
+// carried is a write's result without the object it carries, in place of whose `null` the
+// object, as b wrote it (Board.WrittenLen), adds at most n bytes; result as it is when the
+// object's length isn't known.
+func carried(b *board.Board, result map[string]any) (rest map[string]any, n int) {
+	object, ok := result["object"].(map[string]any)
+	if !ok {
+		return result, 0
+	}
+	id, _ := object["id"].(string)
+	rev, _ := object["rev"].(float64)
+	length := b.WrittenLen(id, int(rev))
+	if length < 0 {
+		return result, 0
+	}
+	rest = maps.Clone(result)
+	rest["object"] = nil
+	return rest, length - len("null")
+}
+
+// lineLen is the line easld sends of reply, its newline included.
+func lineLen(reply any) int {
+	data, err := swiftjson.Encode(reply, false, true)
+	if err != nil {
+		return 0
+	}
+	return len(data) + 1
+}
+
+// replyLine is the length of the reply line to request rid that *result is once a write has run,
+// for its check (Board.Sending).
+func replyLine(rid any, result *map[string]any) func(exact bool) int {
+	return func(bool) int { return lineLen(okReply(rid, *result)) }
+}
+
+// replyFits refuses a reply to request rid carrying result that easld couldn't send from b, as
+// it refuses any write's (Board.Sending, with a write that changes nothing): for an answer whose
+// result is known before anything is done.
+func replyFits(b *board.Board, rid any, result map[string]any) error {
+	return b.Sending(func() error { return nil }, replyLine(rid, &result))
+}
+
+// reanchorCode is the code tile's write-back after it loads its file (CodeTile.reanchor): its
+// range re-found by content and the first line it is anchored by, as bookkeeping. p are the
+// params of the write, which name its board or leave it to the object.
+func (r *Router) reanchorCode(p map[string]any, id any) {
+	s, ok := id.(string)
+	if !ok {
+		return
+	}
+	b, err := r.objectBoard(p, s)
+	if err != nil || b.Objects()[s].Type != model.Code {
+		return
+	}
+	if rng, anchor, changed := b.CodeSource(b.Objects()[s].Props).Reanchor(b.Objects()[s].Props, b.Root()); changed {
+		_ = b.Reanchor(s, rng, anchor)
+	}
 }
 
 // withApproximate adds `approximate: true` to a write's result when its fit rests on the glyph
@@ -178,39 +410,45 @@ func requestedGroup(b *board.Board, p map[string]any) (string, error) {
 	return id, nil
 }
 
+// writeInGroup is object.create's or object.update's write of an object, which must leave it and
+// its board sendable (Board.Sending), and with group, the object's joining it.
 func writeInGroup(b *board.Board, group, caller string, write func() (model.Object, error)) (model.Object, error) {
-	if group == "" {
-		return write()
-	}
 	var o model.Object
-	err := b.Atomically(func() error {
-		var err error
-		o, err = write()
-		if err != nil {
+	err := b.Sending(func() error {
+		if group == "" {
+			var err error
+			o, err = write()
 			return err
 		}
-		g, err := b.Object(group)
-		if err != nil {
-			return err
-		}
-		members := strings_(g.Props["members"])
-		for _, id := range members {
-			if id == o.ID {
-				return nil
+		return b.Atomically(func() error {
+			var err error
+			o, err = write()
+			if err != nil {
+				return err
 			}
-		}
-		values := make([]any, 0, len(members)+1)
-		for _, id := range members {
-			values = append(values, id)
-		}
-		values = append(values, o.ID)
-		_, err = b.Update(group, nil, nil, nil, map[string]any{"members": values}, caller, "")
-		return err
-	})
+			g, err := b.Object(group)
+			if err != nil {
+				return err
+			}
+			members := strings_(g.Props["members"])
+			for _, id := range members {
+				if id == o.ID {
+					return nil
+				}
+			}
+			values := make([]any, 0, len(members)+1)
+			for _, id := range members {
+				values = append(values, id)
+			}
+			values = append(values, o.ID)
+			_, err = b.Update(group, nil, nil, nil, map[string]any{"members": values}, caller, "")
+			return err
+		})
+	}, nil)
 	return o, err
 }
 
-func (r *Router) create(p map[string]any, from Conn) (any, error) {
+func (r *Router) create(p map[string]any, from Conn, reservedID string) (any, error) {
 	b, err := r.boardOf(p)
 	if err != nil {
 		return nil, err
@@ -240,6 +478,25 @@ func (r *Router) create(p map[string]any, from Conn) (any, error) {
 	}
 	if err := checkProps(p); err != nil {
 		return nil, err
+	}
+	requireLocation := boolParam(p, "requireLocation")
+	if requireLocation && typ != model.Code {
+		return nil, invalid("requireLocation requires a code object")
+	}
+	if typ == model.Code {
+		source := b.CodeSource(props)
+		if requireLocation {
+			span, spanErr := strictCodeSpan(props)
+			if spanErr != nil {
+				return nil, spanErr
+			}
+			_, err = source.Location(span.End)
+		} else {
+			err = source.CheckRange(props, b.Root())
+		}
+		if err != nil {
+			return nil, codePreviewFailure(err)
+		}
 	}
 	if typ == model.Video {
 		if problem := measure.VideoProblem(props); problem != "" {
@@ -316,7 +573,7 @@ func (r *Router) create(p map[string]any, from Conn) (any, error) {
 	if err := b.AsViewerEdit(edit, func() error {
 		var err error
 		o, err = writeInGroup(b, group, caller, func() (model.Object, error) {
-			return b.Create(typ, props, frame, parent, caller, expiry...), nil
+			return b.CreateWithID(reservedID, typ, props, frame, parent, caller, expiry...)
 		})
 		return err
 	}); err != nil {
@@ -330,7 +587,7 @@ func (r *Router) update(p map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	b, err := r.boardForObject(id)
+	b, err := r.objectBoard(p, id)
 	if err != nil {
 		return nil, err
 	}
@@ -418,6 +675,13 @@ func (r *Router) update(p map[string]any) (any, error) {
 	if err := b.AsViewerEdit(edit, func() error {
 		var err error
 		o, err = writeInGroup(b, group, caller, func() (model.Object, error) {
+			if current.Type == model.Group {
+				if edit != nil && frame != nil && !hasProps && z == nil && group == "" && len(expiry) == 0 &&
+					frame.W == current.Frame.W && frame.H == current.Frame.H && (frame.X != current.Frame.X || frame.Y != current.Frame.Y) {
+					return b.MoveGroup(current, rev, *frame, caller)
+				}
+				frame = nil
+			}
 			return b.Update(id, rev, frame, z, written, caller, "", expiry...)
 		})
 		return err
@@ -473,6 +737,23 @@ func parseFrame(value any, base *model.Frame) (model.Frame, error) {
 func checkProps(p map[string]any) error {
 	if _, ok := asMap(p["props"])["scale"]; ok {
 		return invalid("props.scale is gone: a tile's content zoom is props.zoom (the frame keeps its size; 1.5 is 150%%), a text shape's font size props.textSize")
+	}
+	return nil
+}
+
+func checkAgentProps(typ model.ObjectType, p, base map[string]any, createOrUpsert bool) error {
+	if err := checkProps(p); err != nil {
+		return err
+	}
+	props, ok := p["props"].(map[string]any)
+	if createOrUpsert {
+		if !ok {
+			return invalid("props must be an object")
+		}
+		base = nil
+	}
+	if problem := typ.PropWriteProblem(props, base); problem != "" {
+		return invalid("%s", problem)
 	}
 	return nil
 }
@@ -540,13 +821,13 @@ func diagramProblem(props map[string]any) (string, bool) {
 }
 
 // withOverlaps adds `overlaps`, the objects the result's object now covers, when it covers any
-// beyond before.
-func (r *Router) withOverlaps(result map[string]any, before map[string]bool) map[string]any {
+// beyond before. p are the params of the write that made the result.
+func (r *Router) withOverlaps(p, result map[string]any, before map[string]bool) map[string]any {
 	id, ok := asMap(result["object"])["id"].(string)
 	if !ok {
 		return result
 	}
-	b, err := r.boardForObject(id)
+	b, err := r.objectBoard(p, id)
 	if err != nil {
 		return result
 	}
@@ -574,12 +855,14 @@ func (r *Router) withOverlaps(result map[string]any, before map[string]bool) map
 
 // --- object.get / find ---
 
+// objectGet reads object `id` on the board heldBoard names: p's `board` alone when given (not
+// another open board holding a copy at the same id), else the open board holding it.
 func (r *Router) objectGet(p map[string]any) (any, error) {
 	id, err := str(p, "id")
 	if err != nil {
 		return nil, err
 	}
-	b, err := r.boardForObject(id)
+	b, err := r.heldBoard(p, id)
 	if err != nil {
 		return nil, err
 	}
@@ -608,23 +891,29 @@ func (r *Router) objectGet(p map[string]any) (any, error) {
 // A browser's page report, a terminal's last command (app closures) and a changes tile's
 // `changes` (git diff, ChangeSet) aren't there.
 func (r *Router) get(p map[string]any) (any, error) {
-	res, err := r.dispatch("object.get", p, nil)
+	res, err := r.dispatch(nil, "object.get", p, nil)
 	if err != nil {
 		return nil, err
 	}
 	result := res.(map[string]any)
 	id, _ := optStr(p, "id")
-	b, ok := r.reg.Containing(id)
-	if !ok {
+	// What is added describes the object read, on the board objectGet read it on.
+	b, err := r.heldBoard(p, id)
+	if err != nil {
 		return result, nil
 	}
 	o := b.Objects()[id]
 	switch o.Type {
 	case model.Note:
 		markdown, _ := o.Props["markdown"].(string)
-		reading := measure.ReadingFor(o.Props, b.Root())
+		reading := measure.ReadingFor(context.Background(), o.Props, b.Root())
 		if reading.Ref != nil {
-			b.RecordRefSha(id, reading.Ref.Ref, reading.Ref.SHA)
+			// Bookkeeping, as an API write (Board.Sending): one easld couldn't send is left unwritten,
+			// and the read goes on.
+			_ = b.Sending(func() error {
+				b.RecordRefSha(id, reading.Ref.Ref, reading.Ref.SHA)
+				return nil
+			}, nil)
 		}
 		result["fences"] = mention.NoteFences(markdown, reading)
 	case model.Code:
@@ -632,7 +921,7 @@ func (r *Router) get(p map[string]any) (any, error) {
 		if !ok {
 			return result, nil
 		}
-		current, err := r.dispatch("object.get", p, nil)
+		current, err := r.dispatch(nil, "object.get", p, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -676,7 +965,7 @@ func (r *Router) find(p map[string]any) (any, error) {
 		if !ok {
 			return nil, board.NotFound("no object on board %s has key \"%s\"", b.ID(), key)
 		}
-		params := map[string]any{"id": o.ID}
+		params := map[string]any{"id": o.ID, "board": b.ID()}
 		if view, present := p["as"]; present {
 			params["as"] = view
 		}
@@ -685,7 +974,7 @@ func (r *Router) find(p map[string]any) (any, error) {
 	if hasPrefix {
 		objects := []any{}
 		for _, o := range b.Reported(b.ObjectsWithKeyPrefix(prefix)) {
-			objects = append(objects, objectJSON(summarized(o)))
+			objects = append(objects, objectJSON(board.Summarized(o)))
 		}
 		return map[string]any{"objects": objects}, nil
 	}
@@ -711,7 +1000,7 @@ func (r *Router) find(p map[string]any) (any, error) {
 	})
 	objects := []any{}
 	for _, o := range b.Reported(found) {
-		objects = append(objects, objectJSON(summarized(o)))
+		objects = append(objects, objectJSON(board.Summarized(o)))
 	}
 	return map[string]any{"objects": objects}, nil
 }
@@ -885,7 +1174,8 @@ func (r *Router) upserted(p map[string]any, plan keyPlan) (string, map[string]an
 		return "", nil, board.Conflict("key \"%s\" is held by %s, a %s, not a %s", key, holder.id, holder.typ, typ)
 	}
 	delete(params, "type")
-	delete(params, "board")
+	// The update goes to the holder on this board, not another open board's object of its ID.
+	params["board"] = b.ID()
 	params["id"] = holder.id
 	return "object.update", params, nil
 }
@@ -977,7 +1267,7 @@ func (r *Router) reusableChanges(p map[string]any) (map[string]any, error) {
 	if existing == nil {
 		return nil, nil
 	}
-	update := map[string]any{"id": existing.ID, "caller": caller}
+	update := map[string]any{"id": existing.ID, "board": b.ID(), "caller": caller}
 	given := map[string]any{}
 	for k, v := range props {
 		switch k {
@@ -1020,6 +1310,10 @@ func reference(text string) (int, bool) {
 }
 
 func (r *Router) inCallersCheckout(method string, p map[string]any, pending map[int]map[string]any) (map[string]any, error) {
+	if strictCodeCreate(method, p) {
+		// The strict source worker resolves the caller's checkout along with the file.
+		return p, nil
+	}
 	props, ok := p["props"].(map[string]any)
 	caller := r.callerOf(p)
 	if !ok || caller == "" {
@@ -1058,8 +1352,8 @@ func (r *Router) inCallersCheckout(method string, p map[string]any, pending map[
 			}
 			params["props"] = b.InCallersCheckout(props, typ, caller, existing)
 		} else {
-			b, ok := r.reg.Containing(id)
-			if !ok {
+			b, err := r.objectBoard(p, id)
+			if err != nil {
 				return p, nil
 			}
 			o := b.Objects()[id]
@@ -1088,8 +1382,7 @@ func (r *Router) referenced(method string, p map[string]any, pending map[int]map
 	if !ok {
 		return p, nil
 	}
-	value, present := props["ref"]
-	if !present {
+	if _, present := props["ref"]; !present {
 		return p, nil
 	}
 	var b *board.Board
@@ -1118,7 +1411,7 @@ func (r *Router) referenced(method string, p map[string]any, pending map[int]map
 			typ, _ = model.ParseObjectType(stringOf(created["type"]))
 			existing = asMap(created["props"])
 		} else {
-			if b, err = r.boardForObject(id); err != nil {
+			if b, err = r.objectBoard(p, id); err != nil {
 				return nil, err
 			}
 			o, err := b.Object(id)
@@ -1131,7 +1424,22 @@ func (r *Router) referenced(method string, p map[string]any, pending map[int]map
 	if typ != model.Code && typ != model.Note && typ != model.HTML && typ != model.Changes {
 		return p, nil
 	}
+	fields, err := writtenRefProps(props, existing, typ, b.Root(), func(ref, known string) (*measure.RefSource, error) {
+		return measure.ResolveRef(ref, known, b.Root())
+	})
+	if err != nil {
+		return nil, err
+	}
+	if fields == nil {
+		return p, nil
+	}
 	params := copyParams(p)
+	params["props"] = fields
+	return params, nil
+}
+
+func writtenRefProps(props, existing map[string]any, typ model.ObjectType, root string, resolve func(ref, known string) (*measure.RefSource, error)) (map[string]any, error) {
+	value := props["ref"]
 	fields := copyParams(props)
 	ref, isString := value.(string)
 	if !isString || ref == "" {
@@ -1139,8 +1447,7 @@ func (r *Router) referenced(method string, p map[string]any, pending map[int]map
 			return nil, invalid("ref must be a branch or other ref name")
 		}
 		fields["refSha"] = nil
-		params["props"] = fields
-		return params, nil
+		return fields, nil
 	}
 	if existing == nil {
 		existing = map[string]any{}
@@ -1148,14 +1455,14 @@ func (r *Router) referenced(method string, p map[string]any, pending map[int]map
 	merged := model.Merge(existing, props).(map[string]any)
 	if typ == model.Code {
 		if pinned, ok := merged["pinnedCommit"].(string); ok && pinned != "" {
-			return p, nil
+			return nil, nil
 		}
 	}
 	known, _ := props["refSha"].(string)
 	if existing["ref"] == ref {
 		known, _ = merged["refSha"].(string)
 	}
-	source, err := measure.ResolveRef(ref, known, b.Root())
+	source, err := resolve(ref, known)
 	if err != nil {
 		var failure *measure.RefFailure
 		if errors.As(err, &failure) {
@@ -1169,11 +1476,10 @@ func (r *Router) referenced(method string, p map[string]any, pending map[int]map
 		if typ != model.Changes {
 			return nil, fail(api.CodeNotFound, "%s", measure.DescribeRefFailure(err, ref))
 		}
-		return nil, fail(api.CodeNotFound, "%s", missingCommit(ref, existingAncestor(b.Root())))
+		return nil, fail(api.CodeNotFound, "%s", missingCommit(ref, existingAncestor(root)))
 	}
 	fields["refSha"] = source.SHA
-	params["props"] = fields
-	return params, nil
+	return fields, nil
 }
 
 func existingAncestor(dir string) string {
@@ -1270,8 +1576,8 @@ func (r *Router) anchored(method string, p map[string]any, pending map[int]map[s
 			}
 			merged = model.Merge(base, props).(map[string]any)
 		} else {
-			found, ok := r.reg.Containing(id)
-			if !ok {
+			found, err := r.objectBoard(p, id)
+			if err != nil {
 				return p, nil
 			}
 			note := found.Objects()[id]
@@ -1282,7 +1588,7 @@ func (r *Router) anchored(method string, p map[string]any, pending map[int]map[s
 			merged = model.Merge(note.Props, props).(map[string]any)
 		}
 	}
-	reading := measure.ReadingFor(merged, b.Root())
+	reading := measure.ReadingFor(context.Background(), merged, b.Root())
 	text := mention.AnchoringRanges(markdown, reading)
 	if text == markdown {
 		return p, nil
@@ -1309,10 +1615,22 @@ type fit struct {
 	approximate bool
 }
 
+// newFit is a measured size as a fit. One past the float range (a width laid out at a small
+// zoom overflows) is no size a board file holds, so it is refused before anything is placed or
+// written.
+func newFit(w, h float64, approximate bool) (*fit, error) {
+	for _, v := range [...]float64{w, h} {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return nil, invalid("a fit of %v by %v is past what a board file holds: give a smaller width", w, h)
+		}
+	}
+	return &fit{board.Size{W: w, H: h}, approximate}, nil
+}
+
 // fitSize is the measured size an object.create/update with `size: "fit"` gets, or a note or
 // image created without a frame height; nil otherwise. guard is the batch plan's inputs; a
 // single write guards only this fit (board identity, and the object's rev when one was read).
-func (r *Router) fitSize(method string, p map[string]any, state *batchState, guard *fitGuard) (*fit, error) {
+func (r *Router) fitSize(method string, p map[string]any, state *batchState, guard *fitGuard, source *measure.CodeSnapshot) (*fit, error) {
 	frame := asMap(p["frame"])
 	_, hasH := frame["h"]
 	fitsNote := method == "object.create" && (p["type"] == string(model.Note) || p["type"] == string(model.Image)) && !hasH
@@ -1354,11 +1672,11 @@ func (r *Router) fitSize(method string, p map[string]any, state *batchState, gua
 		} else if g != nil {
 			g.keep(b)
 		}
-		w, h, approximate, err := r.measuredSize(typ, props, width, b, caller, g)
+		w, h, approximate, err := r.measuredSize(typ, props, width, b, caller, g, source)
 		if err != nil {
 			return nil, err
 		}
-		return &fit{board.Size{W: w, H: h}, approximate}, nil
+		return newFit(w, h, approximate)
 	}
 	id, err := str(p, "id")
 	if err != nil {
@@ -1380,7 +1698,7 @@ func (r *Router) fitSize(method string, p map[string]any, state *batchState, gua
 		w := o.Frame.W
 		baseWidth = &w
 	} else {
-		b, err = r.boardForObject(id)
+		b, err = r.objectBoard(p, id)
 		if err != nil {
 			return nil, err
 		}
@@ -1403,11 +1721,11 @@ func (r *Router) fitSize(method string, p map[string]any, state *batchState, gua
 		g = newFitGuard(b)
 	}
 	g.note(b, id)
-	w, h, approximate, err := r.measuredSize(typ, props, width, b, caller, g)
+	w, h, approximate, err := r.measuredSize(typ, props, width, b, caller, g, source)
 	if err != nil {
 		return nil, err
 	}
-	return &fit{board.Size{W: w, H: h}, approximate}, nil
+	return newFit(w, h, approximate)
 }
 
 // fitted resolves `size: "fit"` into a whole frame: the measured size at the given (or
@@ -1427,7 +1745,7 @@ func (r *Router) fitted(method string, p map[string]any, size *fit) (map[string]
 		if err != nil {
 			return nil, err
 		}
-		b, err := r.boardForObject(id)
+		b, err := r.objectBoard(p, id)
 		if err != nil {
 			return nil, err
 		}
