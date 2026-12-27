@@ -257,16 +257,22 @@ final class AttentionEdgeView: NSView {
             chevrons.append(chevron)
         }
         for (chevron, pointer) in zip(chevrons, pointers) {
-            chevron.objectID = pointer.id
-            chevron.message = pointer.message
-            chevron.style = pointer.style
-            // The pill shows the start of its message: the whole of it, and where the pill leads.
-            let tip = "\(pointer.style.whole(pointer.message))\n\n\(pointer.style == .blocked ? "An agent waiting for you" : "Something to look at") is off screen that way: click to go there."
-            if chevron.toolTip != tip { chevron.toolTip = tip }
-            chevron.onClick = { [weak self] in self?.onReveal?(pointer.id) }
-            chevron.angle = atan2(pointer.target.y - pointer.frame.midY, pointer.target.x - pointer.frame.midX)
-            chevron.frame = pointer.frame
-            chevron.needsDisplay = true
+            let angle = atan2(pointer.target.y - pointer.frame.midY, pointer.target.x - pointer.frame.midX)
+            let metaChanged = chevron.objectID != pointer.id || chevron.message != pointer.message || chevron.style != pointer.style
+            let resized = chevron.frame.size != pointer.frame.size
+            let visualChanged = metaChanged || resized || abs(chevron.angle - angle) > 0.005
+            if metaChanged {
+                chevron.objectID = pointer.id
+                chevron.message = pointer.message
+                chevron.style = pointer.style
+                // The pill shows the start of its message: the whole of it, and where the pill leads.
+                let tip = "\(pointer.style.whole(pointer.message))\n\n\(pointer.style == .blocked ? "An agent waiting for you" : "Something to look at") is off screen that way: click to go there."
+                if chevron.toolTip != tip { chevron.toolTip = tip }
+                chevron.onClick = { [weak self] in self?.onReveal?(pointer.id) }
+            }
+            if visualChanged { chevron.angle = angle }
+            if chevron.frame != pointer.frame { chevron.frame = pointer.frame }
+            if visualChanged { chevron.needsDisplay = true }
         }
     }
 }

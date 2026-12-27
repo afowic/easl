@@ -73,10 +73,19 @@ enum TerminalRender {
         }
     }
 
+    private struct FontCacheKey: Hashable {
+        let fontSizeHundredths: Int
+        let cellWidthHundredths: Int?
+    }
+    private static var fontCache: [FontCacheKey: Fonts] = [:]
+
     /// Fonts at the tile's font size, or at the size whose advance fills `cellWidth` when the grid is known.
     static func fonts(size fontSize: CGFloat, cellWidth: CGFloat?) -> Fonts {
         let start = DevPerf.mark()
         defer { DevPerf.record("terminal.fonts", since: start) }
+        let key = FontCacheKey(fontSizeHundredths: Int((fontSize * 100).rounded()),
+                               cellWidthHundredths: cellWidth.map { Int(($0 * 100).rounded()) })
+        if let cached = fontCache[key] { return cached }
         let base = families.lazy.compactMap { NSFont(name: $0, size: fontSize) ?? NSFontManager.shared.font(withFamily: $0, traits: [], weight: 5, size: fontSize) }.first
             ?? NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
         let advance = base.maximumAdvancement.width > 0 ? base.maximumAdvancement.width : base.advancement(forGlyph: base.glyph(withName: "M")).width
@@ -95,8 +104,11 @@ enum TerminalRender {
         let regular = variant([])
         let cellAdvance = regular.maximumAdvancement.width > 0 ? regular.maximumAdvancement.width : size * 0.6
         let height = (regular.ascender - regular.descender + regular.leading).rounded(.up)
-        return Fonts(regular: regular, bold: variant(.boldFontMask), italic: variant(.italicFontMask), boldItalic: variant([.boldFontMask, .italicFontMask]),
-                     cell: CGSize(width: cellWidth ?? cellAdvance, height: height), ascent: regular.ascender)
+        let result = Fonts(regular: regular, bold: variant(.boldFontMask), italic: variant(.italicFontMask), boldItalic: variant([.boldFontMask, .italicFontMask]),
+                           cell: CGSize(width: cellWidth ?? cellAdvance, height: height), ascent: regular.ascender)
+        if fontCache.count >= 32 { fontCache.removeAll(keepingCapacity: true) }
+        fontCache[key] = result
+        return result
     }
 
     // MARK: Drawing
@@ -145,18 +157,53 @@ enum TerminalRender {
                 var attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: foreground]
                 if run.style.underline { attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue }
                 if run.style.strikethrough { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
-                for character in run.text {
-                    let width = TerminalStyledTail.cellWidth(character)
-                    guard width > 0 else { continue }
-                    let x = style.padding.width + CGFloat(column) * cell.width
-                    if let background {
+                let runStart = column
+                if let background {
+                    var runColumns = 0
+                    for character in run.text { runColumns += TerminalStyledTail.cellWidth(character) }
+                    if runColumns > 0 {
                         background.setFill()
-                        CGRect(x: x, y: y, width: cell.width * CGFloat(width), height: cell.height).fill()
+                        CGRect(x: style.padding.width + CGFloat(runStart) * cell.width, y: y,
+                               width: cell.width * CGFloat(runColumns), height: cell.height).fill()
                     }
-                    if !run.style.invisible, character != " " {
-                        NSAttributedString(string: String(character), attributes: attributes).draw(at: CGPoint(x: x, y: y))
+                }
+                if run.style.invisible {
+                    for character in run.text { column += TerminalStyledTail.cellWidth(character) }
+                    continue
+                }
+                let canBatch = abs(font.maximumAdvancement.width - cell.width) < 0.25
+                if canBatch {
+                    var batch = ""
+                    var batchStart = column
+                    func flushBatch() {
+                        guard !batch.isEmpty else { return }
+                        NSAttributedString(string: batch, attributes: attributes).draw(at: CGPoint(x: style.padding.width + CGFloat(batchStart) * cell.width, y: y))
+                        batch.removeAll(keepingCapacity: true)
                     }
-                    column += width
+                    for character in run.text {
+                        let width = TerminalStyledTail.cellWidth(character)
+                        guard width > 0 else { continue }
+                        if let ascii = character.asciiValue, ascii >= 0x21, ascii <= 0x7E, width == 1 {
+                            if batch.isEmpty { batchStart = column }
+                            batch.append(character)
+                        } else {
+                            flushBatch()
+                            if character != " " {
+                                NSAttributedString(string: String(character), attributes: attributes).draw(at: CGPoint(x: style.padding.width + CGFloat(column) * cell.width, y: y))
+                            }
+                        }
+                        column += width
+                    }
+                    flushBatch()
+                } else {
+                    for character in run.text {
+                        let width = TerminalStyledTail.cellWidth(character)
+                        guard width > 0 else { continue }
+                        if character != " " {
+                            NSAttributedString(string: String(character), attributes: attributes).draw(at: CGPoint(x: style.padding.width + CGFloat(column) * cell.width, y: y))
+                        }
+                        column += width
+                    }
                 }
             }
         }

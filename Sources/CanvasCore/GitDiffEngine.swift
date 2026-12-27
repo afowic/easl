@@ -132,7 +132,7 @@ public actor GitDiffEngine {
     private var repositoryOfDirectory: [String: String] = [:]
     private var cache: [CacheKey: Cached] = [:]
     private var cacheOrder: [CacheKey] = []
-    private let cacheLimit = 64
+    private let cacheLimit = 512
     private var batches: [BatchKey: [Request]] = [:]
 
     public init(watchesRepositories: Bool = true) {

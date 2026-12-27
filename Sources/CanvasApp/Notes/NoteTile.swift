@@ -59,10 +59,11 @@ final class NoteTile: NSView, TileContent {
     private var selectionAnchor: Int?
     var isEditing: Bool { session != nil }
 
-    init(object: CanvasObject, board: Board, files: HostFiles? = nil) {
+    init(object: CanvasObject, board: Board, files: HostFiles? = nil, startLive: Bool = true) {
         self.object = object
         self.board = board
         self.files = files
+        self.live = startLive
         document = NoteMarkdown.parse(object.props["markdown"]?.string ?? "")
         super.init(frame: NSRect(origin: .zero, size: RenderMath.body(of: object)))
         wantsLayer = true
@@ -76,7 +77,7 @@ final class NoteTile: NSView, TileContent {
         display.textContainer?.lineFragmentPadding = ObjectMeasure.noteLineFragmentPadding
         display.autoresizingMask = [.width]
         display.textLayoutManager?.delegate = layoutDelegate
-        configure(displayScroll, document: display)
+        configure(displayScroll, document: display, attach: startLive)
 
         editor.isRichText = false
         editor.allowsUndo = true
@@ -102,7 +103,7 @@ final class NoteTile: NSView, TileContent {
         }
         // Focus is already moving elsewhere; don't pull it to the prompt target mid-change.
         editor.onResign = { [weak self] in self?.endEditing(.implicit, returningFocus: false) }
-        configure(editorScroll, document: editor)
+        configure(editorScroll, document: editor, attach: false)
         editorScroll.isHidden = true
 
         banner.font = .systemFont(ofSize: 11, weight: .medium)
@@ -114,7 +115,7 @@ final class NoteTile: NSView, TileContent {
         banner.isHidden = true
 
         fences = NoteMarkdown.anchoredFences(in: document)
-        renderDisplay()
+        if startLive { renderDisplay() }
     }
 
     required init?(coder: NSCoder) { fatalError("unused") }
@@ -134,7 +135,7 @@ final class NoteTile: NSView, TileContent {
         }
     }
 
-    private func configure(_ scroll: NSScrollView, document: NSTextView) {
+    private func configure(_ scroll: NSScrollView, document: NSTextView, attach: Bool) {
         document.isVerticallyResizable = true
         document.isHorizontallyResizable = false
         document.textContainer?.widthTracksTextView = true
@@ -147,7 +148,7 @@ final class NoteTile: NSView, TileContent {
         scroll.frame = bounds
         scroll.autoresizingMask = [.width, .height]
         document.frame = NSRect(origin: .zero, size: scroll.contentSize)
-        addSubview(scroll)
+        if attach { addSubview(scroll) }
     }
 
     override func resizeSubviews(withOldSize oldSize: NSSize) {
@@ -695,6 +696,10 @@ final class NoteTile: NSView, TileContent {
         editor.undoManager?.removeAllActions()
         editor.setSelectedRange(NSRange(location: point.map { caretOffset(at: $0, in: text) } ?? (text as NSString).length, length: 0))
         displayScroll.isHidden = true
+        if editorScroll.superview !== self {
+            editorScroll.frame = bounds
+            addSubview(editorScroll, positioned: .below, relativeTo: banner.superview === self ? banner : nil)
+        }
         editorScroll.isHidden = false
         window?.makeFirstResponder(editor)
         editor.scrollRangeToVisible(editor.selectedRange())
@@ -791,6 +796,7 @@ final class NoteTile: NSView, TileContent {
         hideBanner()
         let hadFocus = window?.firstResponder === editor
         editorScroll.isHidden = true
+        editorScroll.removeFromSuperview()
         displayScroll.isHidden = false
         if let current = board.objects[object.id] { object = current }
         applyMarkdown()
@@ -927,7 +933,8 @@ final class NoteTile: NSView, TileContent {
     }
 
     private func attachScrollViews() {
-        for scroll in [displayScroll, editorScroll] where scroll.superview !== self {
+        let views: [NSScrollView] = isEditing ? [displayScroll, editorScroll] : [displayScroll]
+        for scroll in views where scroll.superview !== self {
             scroll.frame = bounds
             addSubview(scroll, positioned: .below, relativeTo: nil)
         }

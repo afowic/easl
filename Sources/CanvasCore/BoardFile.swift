@@ -25,15 +25,22 @@ enum BoardFile {
         do {
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
-            let header = try decoder.decode(Header.self, from: data)
-            if let format = header.format, format > Board.format {
+            var snapshot = try decoder.decode(BoardSnapshot.self, from: data)
+            if let format = snapshot.format, format > Board.format {
                 throw Unreadable(filename: url.path, reason: "requires a newer easl (board format \(format), supported through \(Board.format))")
             }
-            var snapshot = try decoder.decode(BoardSnapshot.self, from: data)
             snapshot.objects = snapshot.objects.map(QuestionSpec.normalized)
             return snapshot
+        } catch let unreadable as Unreadable {
+            throw refusal(url, reason: unreadable.reason, data: data, backup: backupUnreadable)
         } catch {
-            let reason = (error as? Unreadable)?.reason ?? "unreadable board data: \(String(describing: error))"
+            let headerDecoder = JSONDecoder()
+            if let header = try? headerDecoder.decode(Header.self, from: data),
+               let format = header.format, format > Board.format {
+                let reason = "requires a newer easl (board format \(format), supported through \(Board.format))"
+                throw refusal(url, reason: reason, data: data, backup: backupUnreadable)
+            }
+            let reason = "unreadable board data: \(String(describing: error))"
             throw refusal(url, reason: reason, data: data, backup: backupUnreadable)
         }
     }

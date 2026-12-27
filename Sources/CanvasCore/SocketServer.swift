@@ -239,6 +239,7 @@ public final class SocketServer: @unchecked Sendable {
     private var boundFile: (device: dev_t, inode: ino_t)?
     /// Reused for every read; only touched on `queue`.
     private var readBuffer = [UInt8](repeating: 0, count: 64 * 1024)
+    private let decoder = JSONDecoder()
     private let handler: Handler
     /// Deliver lines that aren't JSON to the handler as `.string(line)` instead of rejecting them.
     private let acceptsTextLines: Bool
@@ -330,15 +331,16 @@ public final class SocketServer: @unchecked Sendable {
             return
         }
         connection.buffer.append(contentsOf: readBuffer[0..<count])
-        var search = connection.buffer.index(connection.buffer.startIndex, offsetBy: previous)
+        var lineStart = connection.buffer.startIndex
+        var search = connection.buffer.index(lineStart, offsetBy: previous)
         while let newline = connection.buffer[search...].firstIndex(of: 0x0A) {
-            let line = connection.buffer[connection.buffer.startIndex..<newline]
-            connection.buffer.removeSubrange(connection.buffer.startIndex...newline)
-            search = connection.buffer.startIndex
+            let line = connection.buffer[lineStart..<newline]
+            lineStart = connection.buffer.index(after: newline)
+            search = lineStart
             guard !line.isEmpty else { continue }
             let request: JSONValue
             do {
-                request = try JSONDecoder().decode(JSONValue.self, from: line)
+                request = try decoder.decode(JSONValue.self, from: line)
             } catch {
                 guard acceptsTextLines, let text = String(data: line, encoding: .utf8) else {
                     connection.send(.object(["ok": .bool(false), "error": .object(["code": .string("invalid_params"), "message": .string("malformed JSON line")])]))
@@ -348,6 +350,9 @@ public final class SocketServer: @unchecked Sendable {
             }
             if let method = request["method"]?.string { Metrics.shared.record("api.in.\(method)", bytes: line.count + 1) }
             connection.requests.yield((request, Metrics.now()))
+        }
+        if lineStart > connection.buffer.startIndex {
+            connection.buffer.removeSubrange(connection.buffer.startIndex..<lineStart)
         }
     }
 }

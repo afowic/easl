@@ -9,15 +9,15 @@ enum TileFactory {
         ![.arrow, .shape, .group].contains(type)
     }
 
-    static func make(_ object: CanvasObject, board: Board, remote: RemoteSource? = nil) -> any TileContent {
+    static func make(_ object: CanvasObject, board: Board, remote: RemoteSource? = nil, startLive: Bool = true) -> any TileContent {
         if let remote {
             switch object.type {
             case .terminal: return TerminalTile(object: object, board: board, attach: remote.attachCommand(for: object),
                                                 references: HostReferences(files: remote.files, host: remote.host))
-            case .note: return NoteTile(object: object, board: board, files: remote.files)
+            case .note: return NoteTile(object: object, board: board, files: remote.files, startLive: startLive)
             case .question: return QuestionTile(object: object, board: board)
             case .html: return HtmlTile(object: object, board: board, files: remote.files)
-            case .image: return ImageTile(object: object, board: board, files: remote.files)
+            case .image: return ImageTile(object: object, board: board, files: remote.files, startLive: startLive)
             case .video: return VideoTile(object: object, board: board, files: remote.files)
             case .code: return CodeTile(object: object, board: board, git: remote.git, languages: remote.languages)
             case .changes: return ChangesTile(object: object, board: board, git: remote.git)
@@ -29,11 +29,11 @@ enum TileFactory {
         return switch object.type {
         case .terminal: TerminalTile(object: object, board: board)
         case .code: CodeTile(object: object, board: board)
-        case .note: NoteTile(object: object, board: board)
+        case .note: NoteTile(object: object, board: board, startLive: startLive)
         case .browser: BrowserTile(object: object, board: board)
         case .html: HtmlTile(object: object, board: board)
         case .changes: ChangesTile(object: object, board: board)
-        case .image: ImageTile(object: object, board: board)
+        case .image: ImageTile(object: object, board: board, startLive: startLive)
         case .video: VideoTile(object: object, board: board)
         case .diagram: DiagramTile(object: object, board: board)
         case .question: QuestionTile(object: object, board: board)

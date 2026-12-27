@@ -10,12 +10,14 @@ import CanvasCore
 final class CanvasGrid: NSView {
     private let dots = CALayer()
     private var tile: CGImage?
+    private var dotColor: CGColor = CGColor(gray: 0.5, alpha: 0.35)
     private var origin = CGPoint.zero
     private var scale: CGFloat = 1
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
+        effectiveAppearance.performAsCurrentDrawingAppearance { dotColor = CanvasDocumentView.dotColor.cgColor }
         dots.anchorPoint = .zero
         dots.actions = ["position": NSNull(), "bounds": NSNull(), "transform": NSNull(), "backgroundColor": NSNull()]
         layer?.addSublayer(dots)
@@ -29,7 +31,10 @@ final class CanvasGrid: NSView {
 
     /// Appearance changes: the fill and dot colors are dynamic.
     override func updateLayer() {
-        layer?.backgroundColor = NSColor.underPageBackgroundColor.cgColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = NSColor.underPageBackgroundColor.cgColor
+            dotColor = CanvasDocumentView.dotColor.cgColor
+        }
         tile = nil
         apply()
     }
@@ -47,11 +52,9 @@ final class CanvasGrid: NSView {
         let (spacing, fade) = RenderMath.gridLevel(scale: Double(scale))
         let period = CGFloat(spacing) * scale
         let pixels = CanvasDocumentView.gridPixels(period * backing)
-        var color = CGColor(gray: 0.5, alpha: 0.35)
-        effectiveAppearance.performAsCurrentDrawingAppearance { color = CanvasDocumentView.dotColor.cgColor }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if let next = CanvasDocumentView.gridTile(pixels: pixels, dot: 2 * backing, color: color, fade: CGFloat(fade)), next !== tile {
+        if let next = CanvasDocumentView.gridTile(pixels: pixels, dot: 2 * backing, color: dotColor, fade: CGFloat(fade)), next !== tile {
             tile = next
             dots.backgroundColor = NSColor(patternImage: NSImage(cgImage: next, size: NSSize(width: CGFloat(pixels) / backing, height: CGFloat(pixels) / backing))).cgColor
         }

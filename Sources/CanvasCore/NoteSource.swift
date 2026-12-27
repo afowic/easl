@@ -94,6 +94,16 @@ public enum NoteSource {
     /// (`BoardAreas`), else the fence is `refused`.
     @concurrent
     public static func excerpt(for fence: NoteFence, root: URL, captured: [String]?, body: [String] = [], within areas: BoardAreas? = nil) async -> NoteExcerpt {
+        var cache: [FileCacheKey: [String]] = [:]
+        return await excerpt(for: fence, root: root, captured: captured, body: body, within: areas, fileCache: &cache)
+    }
+
+    private struct FileCacheKey: Hashable {
+        let path: String
+        let commit: String?
+    }
+
+    private static func excerpt(for fence: NoteFence, root: URL, captured: [String]?, body: [String], within areas: BoardAreas?, fileCache: inout [FileCacheKey: [String]]) async -> NoteExcerpt {
         if let areas, !areas.permits(root: root) { return refused(fence.path ?? "") }
         var path = fence.path
         if path == nil, let symbol = fence.symbol {
@@ -101,6 +111,10 @@ public enum NoteSource {
         }
         guard let path else {
             return NoteExcerpt(path: "", range: nil, lines: captured ?? [], status: .stale("symbol \(fence.symbol ?? "") not found in the workspace"))
+        }
+        let cacheKey = FileCacheKey(path: path, commit: fence.commit)
+        if let cachedLines = fileCache[cacheKey] {
+            return interpret(lines: cachedLines, for: fence, path: path, captured: captured, body: body)
         }
         let text: String
         func failed(_ reason: String, missing: Bool) -> NoteExcerpt {
@@ -126,11 +140,16 @@ public enum NoteSource {
             let place = fence.commit.map { "\(path) at \($0)" } ?? path
             return failed("cannot read \(place)", missing: false)
         }
-        return interpret(text, for: fence, path: path, captured: captured, body: body)
+        let source = lines(of: text)
+        fileCache[cacheKey] = source
+        return interpret(lines: source, for: fence, path: path, captured: captured, body: body)
     }
 
     public static func interpret(_ text: String, for fence: NoteFence, path: String, captured: [String]? = nil, body: [String] = []) -> NoteExcerpt {
-        let source = lines(of: text)
+        interpret(lines: lines(of: text), for: fence, path: path, captured: captured, body: body)
+    }
+
+    private static func interpret(lines source: [String], for fence: NoteFence, path: String, captured: [String]? = nil, body: [String] = []) -> NoteExcerpt {
         let resolution = NoteAnchor.resolve(fence, in: source, captured: captured, body: body)
         let shown = resolution.range.map { Array(source[($0.start - 1)..<$0.end]) }
         if fence.mode == .propose {
@@ -154,8 +173,9 @@ public enum NoteSource {
     /// each with the text it `captured` (by key); fewer when the task is cancelled on the way.
     public static func excerpts(for fences: [NoteMarkdown.AnchoredFence], root: URL, captured: [String: [String]] = [:], within areas: BoardAreas? = nil) async -> [String: NoteExcerpt] {
         var results: [String: NoteExcerpt] = [:]
+        var fileCache: [FileCacheKey: [String]] = [:]
         for fence in fences {
-            results[fence.key] = await excerpt(for: fence.fence, root: root, captured: captured[fence.key], body: fence.body, within: areas)
+            results[fence.key] = await excerpt(for: fence.fence, root: root, captured: captured[fence.key], body: fence.body, within: areas, fileCache: &fileCache)
             if Task.isCancelled { break }
         }
         return results
