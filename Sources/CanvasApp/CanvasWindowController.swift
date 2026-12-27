@@ -324,7 +324,7 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         let drawingSelection = canvas.onSelectionChange
         canvas.onSelectionChange = { [weak self] in
             drawingSelection?()
-            self?.scheduleTiles()
+            self?.refreshTileSelection()
         }
         navigator.onGo = { [weak self] target in
             switch target {
@@ -495,6 +495,12 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         DispatchQueue.main.async { [weak self] in self?.refreshTiles() }
     }
 
+    private func refreshTileSelection() {
+        if tilesStale { return }
+        tiles.show(current: canvas.focusedTile ?? (canvas.selection.count == 1 ? canvas.selection.first : nil))
+        updateTargetList()
+    }
+
     private func refreshMoveMode() {
         let active = drawing?.tool == .move && !canvas.chromeHidden
         moveOverlay.isHidden = !active
@@ -513,22 +519,22 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
             TileFactory.hasTile($0.type) && !$0.isHidden && members?.contains($0.id) != false
         }
         let needs = Dictionary(canvas.needsYouItems.map { ($0.id, $0.reason) }, uniquingKeysWith: min)
+        let orderedGroups = canvas.groups.values.filter { !$0.isHidden }.sorted {
+            if $0.region.minY != $1.region.minY { return $0.region.minY < $1.region.minY }
+            if $0.region.minX != $1.region.minX { return $0.region.minX < $1.region.minX }
+            return $0.objectID < $1.objectID
+        }
         var items: [TileBar.Item] = []
         if group == nil {
-            let orderedGroups = canvas.groups.values.filter { !$0.isHidden }.sorted {
-                $0.region.minY != $1.region.minY ? $0.region.minY < $1.region.minY : $0.region.minX < $1.region.minX
-            }
-            var assigned = Set<ObjectID>()
+            var remaining = Dictionary(uniqueKeysWithValues: eligible.map { ($0.id, $0) })
             for g in orderedGroups {
-                let gMembers = Set(g.members)
-                let slice = TileOrder.rows(eligible.filter { !assigned.contains($0.id) && gMembers.contains($0.id) })
+                let slice = TileOrder.rows(g.members.compactMap { remaining.removeValue(forKey: $0) })
                 guard !slice.isEmpty else { continue }
                 for (idx, obj) in slice.enumerated() {
-                    assigned.insert(obj.id)
                     items.append(TileBar.Item(id: obj.id, color: Self.tickColor(obj, needs: needs[obj.id]), groupBreak: idx == 0 && !items.isEmpty))
                 }
             }
-            let ungrouped = TileOrder.rows(eligible.filter { !assigned.contains($0.id) })
+            let ungrouped = TileOrder.rows(Array(remaining.values))
             for (idx, obj) in ungrouped.enumerated() {
                 items.append(TileBar.Item(id: obj.id, color: Self.tickColor(obj, needs: needs[obj.id]), groupBreak: idx == 0 && !items.isEmpty))
             }
@@ -547,10 +553,10 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
 
         minimap.isHidden = canvas.chromeHidden || board.objects.isEmpty
         if !minimap.isHidden {
-            let mapGroups = canvas.groups.values.filter { !$0.isHidden }.map { CanvasMinimap.MapGroup(frame: $0.region) }
-            let mapTiles = canvas.tiles.values.compactMap { tile -> CanvasMinimap.MapTile? in
-                guard !tile.isHidden, let obj = board.objects[tile.objectID] else { return nil }
-                return CanvasMinimap.MapTile(frame: tile.frame, color: Self.tickColor(obj, needs: needs[obj.id]))
+            let mapGroups = orderedGroups.map { CanvasMinimap.MapGroup(frame: $0.region) }
+            let mapTiles = canvas.tiles.keys.sorted().compactMap { id -> CanvasMinimap.MapTile? in
+                guard let tile = canvas.tiles[id], !tile.isHidden, let obj = board.objects[id] else { return nil }
+                return CanvasMinimap.MapTile(frame: tile.frame, color: Self.tickColor(obj, needs: needs[id]))
             }
             minimap.update(groups: mapGroups, tiles: mapTiles, visible: canvas.documentVisibleRect)
         }

@@ -4,11 +4,11 @@ import CanvasCore
 /// Collapsible 2D spatial minimap in the bottom-right corner. Board objects paint only when
 /// `update(groups:tiles:)` runs; pan/zoom moves `viewportLayer` purely in Core Animation.
 @MainActor
-final class CanvasMinimap: NSVisualEffectView {
-    struct MapGroup {
+final class CanvasMinimap: NSView {
+    struct MapGroup: Equatable {
         var frame: NSRect
     }
-    struct MapTile {
+    struct MapTile: Equatable {
         var frame: NSRect
         var color: NSColor?
     }
@@ -28,10 +28,13 @@ final class CanvasMinimap: NSVisualEffectView {
     private var collapsed = UserDefaults.standard.bool(forKey: collapsedDefaultsKey)
     private var worldBounds = NSRect.zero
     private var lastVisible = NSRect.zero
+    private var lastViewportRect = CGRect.null
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        ComposerBar.styleBar(self)
+        wantsLayer = true
+        layer?.cornerRadius = 10
+        layer?.borderWidth = 1
         layer?.masksToBounds = true
 
         content.wantsLayer = true
@@ -83,6 +86,7 @@ final class CanvasMinimap: NSVisualEffectView {
 
     private func applyColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.92).cgColor
             layer?.borderColor = NSColor.separatorColor.cgColor
             viewportLayer.borderColor = NSColor.controlAccentColor.cgColor
             viewportLayer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor
@@ -108,17 +112,19 @@ final class CanvasMinimap: NSVisualEffectView {
     }
 
     func update(groups: [MapGroup], tiles: [MapTile], visible: NSRect) {
-        var union = NSRect.null
-        for g in groups where !g.frame.isEmpty { union = union.union(g.frame) }
-        for t in tiles where !t.frame.isEmpty { union = union.union(t.frame) }
-        if !union.isNull {
-            union = union.insetBy(dx: -120, dy: -120)
+        if groups != content.groups || tiles != content.tiles {
+            var union = NSRect.null
+            for g in groups where !g.frame.isEmpty { union = union.union(g.frame) }
+            for t in tiles where !t.frame.isEmpty { union = union.union(t.frame) }
+            if !union.isNull {
+                union = union.insetBy(dx: -120, dy: -120)
+            }
+            worldBounds = union.isNull ? .zero : union
+            content.groups = groups
+            content.tiles = tiles
+            content.worldBounds = worldBounds
+            content.needsDisplay = true
         }
-        worldBounds = union.isNull ? .zero : union
-        content.groups = groups
-        content.tiles = tiles
-        content.worldBounds = worldBounds
-        content.needsDisplay = true
         lastVisible = visible
         placeViewport()
     }
@@ -141,6 +147,8 @@ final class CanvasMinimap: NSVisualEffectView {
 
     private func placeViewport() {
         guard let t = mapTransform(), !lastVisible.isEmpty else {
+            guard !viewportLayer.isHidden || !lastViewportRect.isNull else { return }
+            lastViewportRect = .null
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             viewportLayer.isHidden = true
@@ -151,10 +159,19 @@ final class CanvasMinimap: NSVisualEffectView {
         let y = t.offset.y + (lastVisible.minY - worldBounds.minY) * t.scale
         let w = max(6, lastVisible.width * t.scale)
         let h = max(6, lastVisible.height * t.scale)
+        let newRect = CGRect(x: x, y: y, width: w, height: h)
+        if !viewportLayer.isHidden && !lastViewportRect.isNull
+            && abs(newRect.minX - lastViewportRect.minX) < 0.5
+            && abs(newRect.minY - lastViewportRect.minY) < 0.5
+            && abs(newRect.width - lastViewportRect.width) < 0.5
+            && abs(newRect.height - lastViewportRect.height) < 0.5 {
+            return
+        }
+        lastViewportRect = newRect
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         viewportLayer.isHidden = false
-        viewportLayer.frame = CGRect(x: x, y: y, width: w, height: h)
+        viewportLayer.frame = newRect
         CATransaction.commit()
     }
 

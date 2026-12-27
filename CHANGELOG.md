@@ -2,6 +2,11 @@
 
 Each version's section is its GitHub release's notes.
 
+## 0.5.3
+
+- Restored `NoteMath` direct vector drawing over cached typesets, fixing the 22% offscreen bitmap-cache overhead in `0.5.2`.
+- Removed redundant nested `NSVisualEffectView` backdrops from `ComposerBar`, `TileBar`, and `CanvasMinimap`, added $O(1)$ tile-bar selection updates and $O(G+T)$ tile grouping, and skipped redundant minimap redraws/viewport transactions during pinch-zoom and tile stepping.
+
 ## 0.5.2
 
 - Optimized pinch/pan/zoom rendering, board loading, and core I/O across canvas tiles, scene overlays, board storage, file indexing, socket transport, git diffs, and note math/source parsing.

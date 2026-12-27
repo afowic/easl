@@ -16,9 +16,6 @@ final class BottomDeck: NSVisualEffectView {
         ComposerBar.styleBar(self)
         layer?.masksToBounds = true
 
-        composer.dockedInDeck = true
-        tileBar.dockedInDeck = true
-
         separator.wantsLayer = true
         separator.layer?.backgroundColor = NSColor.separatorColor.cgColor
         separator.translatesAutoresizingMaskIntoConstraints = false

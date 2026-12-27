@@ -8,7 +8,7 @@ import CanvasCore
 /// half the window's height. A blocked target's question shows above the text. The bar edits
 /// the draft; `ComposerController` keeps it in step with the tray and sends it.
 @MainActor
-final class ComposerBar: NSVisualEffectView, NSTextViewDelegate {
+final class ComposerBar: NSView, NSTextViewDelegate {
     let text = ComposerTextView(usingTextLayoutManager: false)
     private let scroll = OverlayScrollView()
     private let placeholder = NSTextField(labelWithString: "")
@@ -19,18 +19,6 @@ final class ComposerBar: NSVisualEffectView, NSTextViewDelegate {
     private let sendButton = NSButton(title: "Send ⌘↩", target: nil, action: nil)
     /// The "To" line, above everything else in the bar.
     let targets = TargetPicker()
-    var dockedInDeck = false {
-        didSet {
-            guard dockedInDeck != oldValue else { return }
-            if dockedInDeck {
-                layer?.borderWidth = 0
-                layer?.cornerRadius = 0
-                state = .inactive
-            } else {
-                Self.styleBar(self)
-            }
-        }
-    }
     /// The draft as last shown or synced, to tell what an edit changed.
     private(set) var shown = ComposerDraft()
     private var answering: String?
@@ -67,7 +55,7 @@ final class ComposerBar: NSVisualEffectView, NSTextViewDelegate {
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        Self.styleBar(self)
+        wantsLayer = true
         text.isRichText = true
         text.importsGraphics = false
         text.allowsUndo = true
