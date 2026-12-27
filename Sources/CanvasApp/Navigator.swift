@@ -567,7 +567,7 @@ private final class NavigatorCell: NSTableCellView {
         let color: NSColor? = row.needs.map { needs in
             switch needs {
             case .blocked: AttentionStyle.blocked.color
-            case .question: NSColor.controlAccentColor
+            case .question: NSColor.systemPurple
             case .marked: AttentionStyle.marker.color
             case .done: TileFrameView.badgeColor(LifecycleState.done.rawValue)
             }

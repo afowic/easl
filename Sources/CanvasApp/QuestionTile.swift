@@ -1086,12 +1086,12 @@ final class AsksChip: NSButton {
         wantsLayer = true
         layer?.cornerRadius = 10
         layer?.borderWidth = 1
-        layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.5).cgColor
-        layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.12).cgColor
+        layer?.borderColor = NSColor.systemPurple.withAlphaComponent(0.5).cgColor
+        layer?.backgroundColor = NSColor.systemPurple.withAlphaComponent(0.12).cgColor
         refusesFirstResponder = true
         image = NSImage(systemSymbolName: "questionmark.bubble", accessibilityDescription: nil)
         imagePosition = .imageLeading
-        contentTintColor = .controlAccentColor
+        contentTintColor = .systemPurple
         target = self
         action = #selector(go)
         isHidden = true
@@ -1112,7 +1112,7 @@ final class AsksChip: NSButton {
         guard !waiting.isEmpty else { return }
         let text = waiting.count == 1 ? "1 open ask" : "\(waiting.count) open asks"
         attributedTitle = NSAttributedString(string: " " + text, attributes: [
-            .font: ChromeText.font(NSFont.systemFont(ofSize: 12, weight: .medium)), .foregroundColor: NSColor.controlAccentColor,
+            .font: ChromeText.font(NSFont.systemFont(ofSize: 12, weight: .medium)), .foregroundColor: NSColor.systemPurple,
         ])
         toolTip = waiting.prefix(5).map { "• " + QuestionSpec($0.props).question }.joined(separator: "\n") + "\nClick to go to the next one (⌘J visits them with the rest)"
         invalidateIntrinsicContentSize()

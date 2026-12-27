@@ -61,12 +61,15 @@ final class ShapeLayer: NSView {
             for item in resizable { invalidate(handleArea(item.frame)) }
             window?.invalidateCursorRects(for: self)
             onToolChange?()
+            for observer in toolObservers { observer() }
         }
     }
     /// Palette name for new objects; nil is the default ink.
     var color: String? { didSet { onToolChange?() } }
     var fill: ShapeSpec.Fill = .none { didSet { onToolChange?() } }
     var onToolChange: (() -> Void)?
+    private var toolObservers: [() -> Void] = []
+    func observeToolChange(_ handler: @escaping () -> Void) { toolObservers.append(handler) }
     /// The floating tool strip at the top of the window (viewport jumps keep clear of it).
     private(set) weak var toolbar: NSView?
 

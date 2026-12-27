@@ -11,6 +11,22 @@ final class TileBar: NSVisualEffectView {
         let id: ObjectID
         /// Nil for a tile with nothing to say.
         let color: NSColor?
+        /// True on the first tile of a new group/section divider.
+        var groupBreak: Bool = false
+    }
+
+    var dockedInDeck = false {
+        didSet {
+            guard dockedInDeck != oldValue else { return }
+            if dockedInDeck {
+                layer?.borderWidth = 0
+                layer?.cornerRadius = 0
+                state = .inactive
+                isHidden = false
+            } else {
+                ComposerBar.styleBar(self)
+            }
+        }
     }
 
     /// `joining`: a further step of one scroll across the tiles.
@@ -135,7 +151,7 @@ final class TileBar: NSVisualEffectView {
         self.items = items
         self.current = current
         if current != nil { last = id }
-        ticks.show(items.map(\.color), current: current)
+        ticks.show(items.map(\.color), breaks: items.map(\.groupBreak), current: current)
         showCount()
     }
 
@@ -248,7 +264,7 @@ final class TileBar: NSVisualEffectView {
 
     private static let scrollStep: CGFloat = 30
 
-    private static let zoomLevels = [25, 50, 75, 100, 125, 150]
+    private static let zoomLevels = [25, 50, 75, 100, 125, 150, 200, 300, 400]
 
     /// To the nearest zoom level above or below the current zoom; stays put past the last one.
     func stepZoom(_ up: Bool) {
@@ -271,13 +287,18 @@ final class TileBar: NSVisualEffectView {
 /// they draw closer together.
 private final class TickStrip: NSView {
     private static let pitch: CGFloat = 10
+    private static let dividerGap: CGFloat = 8
 
     var onHover: ((Int?) -> Void)?
     var onClick: ((Int) -> Void)?
     var onStep: ((Bool) -> Void)?
     private var colors: [NSColor?] = []
+    private var breaks: [Bool] = []
     private var current: Int?
     private var hovered: Int?
+    private var cachedWidth: CGFloat = -1
+    private var centers: [CGFloat] = []
+    private var dividerXs: [CGFloat] = []
 
     init() {
         super.init(frame: .zero)
@@ -286,32 +307,66 @@ private final class TickStrip: NSView {
 
     required init?(coder: NSCoder) { fatalError("unused") }
 
+    private var breakCount: Int { breaks.enumerated().reduce(0) { $0 + ($1.offset > 0 && $1.element ? 1 : 0) } }
+
     override var intrinsicContentSize: NSSize {
-        NSSize(width: CGFloat(colors.count) * Self.pitch, height: 24)
+        NSSize(width: CGFloat(colors.count) * Self.pitch + CGFloat(breakCount) * Self.dividerGap, height: 24)
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    func show(_ colors: [NSColor?], current: Int?) {
-        let resized = colors.count != self.colors.count
+    func show(_ colors: [NSColor?], breaks: [Bool], current: Int?) {
+        let resized = colors.count != self.colors.count || breaks != self.breaks
         self.colors = colors
+        self.breaks = breaks
         self.current = current
+        cachedWidth = -1
         if resized {
             invalidateIntrinsicContentSize()
-            // The tick under a still pointer is another tile's now.
             hover(nil)
         }
         needsDisplay = true
     }
 
-    private var step: CGFloat { bounds.width / CGFloat(max(1, colors.count)) }
+    private func layoutPositions() {
+        guard cachedWidth != bounds.width else { return }
+        cachedWidth = bounds.width
+        centers.removeAll(keepingCapacity: true)
+        dividerXs.removeAll(keepingCapacity: true)
+        guard !colors.isEmpty else { return }
+        let bCount = breakCount
+        let idealTotal = CGFloat(colors.count) * Self.pitch + CGFloat(bCount) * Self.dividerGap
+        let scale = idealTotal > 0 ? min(1, bounds.width / idealTotal) : 1
+        let step = (bounds.width - CGFloat(bCount) * Self.dividerGap * scale) / CGFloat(colors.count)
+        let gap = Self.dividerGap * scale
+        var cursor: CGFloat = 0
+        for i in colors.indices {
+            if i > 0, i < breaks.count, breaks[i] {
+                dividerXs.append(cursor + gap / 2)
+                cursor += gap
+            }
+            centers.append(cursor + step / 2)
+            cursor += step
+        }
+    }
 
-    func center(_ index: Int) -> CGFloat { (CGFloat(index) + 0.5) * step }
+    func center(_ index: Int) -> CGFloat {
+        layoutPositions()
+        guard centers.indices.contains(index) else { return 0 }
+        return centers[index]
+    }
 
     private func index(_ event: NSEvent) -> Int? {
         let point = convert(event.locationInWindow, from: nil)
-        guard bounds.contains(point), !colors.isEmpty else { return nil }
-        return min(colors.count - 1, Int(point.x / step))
+        layoutPositions()
+        guard bounds.contains(point), !centers.isEmpty else { return nil }
+        var best = 0
+        var bestDist = abs(point.x - centers[0])
+        for i in 1..<centers.count {
+            let d = abs(point.x - centers[i])
+            if d < bestDist { bestDist = d; best = i }
+        }
+        return best
     }
 
     private func hover(_ index: Int?) {
@@ -322,17 +377,23 @@ private final class TickStrip: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let width = min(3, max(1, step * 0.4))
+        layoutPositions()
+        let approxStep = bounds.width / CGFloat(max(1, colors.count))
+        let width = min(3, max(1, approxStep * 0.4))
+        NSColor.separatorColor.setFill()
+        for dx in dividerXs {
+            NSRect(x: dx.rounded() - 0.5, y: (bounds.height - 14) / 2, width: 1, height: 14).fill()
+        }
         for (index, color) in colors.enumerated() {
+            let cx = centers.indices.contains(index) ? centers[index] : (CGFloat(index) + 0.5) * approxStep
             let raised = index == current || index == hovered
             let height: CGFloat = raised ? 18 : 10
             (raised ? NSColor.labelColor : color ?? .secondaryLabelColor).setFill()
-            let tick = NSRect(x: center(index) - width / 2, y: (bounds.height - height) / 2, width: width, height: height)
+            let tick = NSRect(x: cx - width / 2, y: (bounds.height - height) / 2, width: width, height: height)
             NSBezierPath(roundedRect: tick, xRadius: width / 2, yRadius: width / 2).fill()
-            // The raised tick keeps its status as a dot below it.
             if raised, let color {
                 color.setFill()
-                NSBezierPath(ovalIn: NSRect(x: center(index) - 1.5, y: 0, width: 3, height: 3)).fill()
+                NSBezierPath(ovalIn: NSRect(x: cx - 1.5, y: 0, width: 3, height: 3)).fill()
             }
         }
     }

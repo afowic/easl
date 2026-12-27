@@ -172,7 +172,7 @@ final class TargetList: NSVisualEffectView, NSTableViewDataSource, NSTableViewDe
         name.stringValue = row.name
         folder.stringValue = row.folder
         status.stringValue = row.status
-        status.textColor = row.blocked ? .systemRed : .secondaryLabelColor
+        status.textColor = row.blocked ? .systemOrange : .secondaryLabelColor
         needsLayout = true
         guard drawing?.id != row.id else { return }
         drawing?.task.cancel()

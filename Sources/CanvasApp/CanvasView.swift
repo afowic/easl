@@ -889,11 +889,26 @@ final class CanvasView: NSScrollView {
         placeHandles()
     }
 
-    /// Selected tiles' resize handles, where their corners are on screen now.
+    /// Selected tiles' resize handles (all 4 corners), where their corners are on screen now.
     private func placeHandles() {
         let visible = documentVisibleRect
         handles.corners = chromeHidden ? [] : selection.sorted().compactMap { tiles[$0] }.filter { $0.frame.intersects(visible) }
-            .map { handles.convert(NSPoint(x: $0.frame.maxX, y: $0.frame.maxY), from: document) }
+            .flatMap { tile in
+                let f = tile.frame
+                return [
+                    NSPoint(x: f.minX, y: f.minY),
+                    NSPoint(x: f.maxX, y: f.minY),
+                    NSPoint(x: f.minX, y: f.maxY),
+                    NSPoint(x: f.maxX, y: f.maxY),
+                ].map { handles.convert($0, from: document) }
+            }
+    }
+
+    /// Pans the viewport (keeping current zoom) so `docPoint` sits centered in the view.
+    func centerViewport(at docPoint: NSPoint) {
+        let size = contentView.frame.size
+        let z = max(magnification, 0.05)
+        scroll(to: NSPoint(x: docPoint.x - size.width / 2 / z, y: docPoint.y - size.height / 2 / z))
     }
 
     /// The tile the user last clicked (its body or title bar): Code ▸ commands fall back to it

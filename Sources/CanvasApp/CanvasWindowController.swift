@@ -18,8 +18,13 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
     private var getStarted: GetStartedPanel?
     /// The open-asks count beside the drawing toolbar (`AsksChip`).
     private let asks = AsksChip()
-    /// Steps through the board's tiles, above the composer.
+    /// Steps through the board's tiles, docked inside `bottomDeck`.
     private let tiles = TileBar()
+    private lazy var bottomDeck = BottomDeck(composer: tray, tileBar: tiles)
+    private let minimap = CanvasMinimap()
+    private let breadcrumb = GroupBreadcrumb()
+    private let moveOverlay = MoveModeOverlay()
+    private let movePill = MoveModePill()
     private let tilePreview = TilePreview()
     let targetList = TargetList()
     /// The target whose place a terminal picked in the open `targetList` takes; nil to add or remove.
@@ -191,24 +196,37 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
 
         let container = NSView()
         canvas.translatesAutoresizingMaskIntoConstraints = false
-        tray.translatesAutoresizingMaskIntoConstraints = false
+        bottomDeck.translatesAutoresizingMaskIntoConstraints = false
+        minimap.translatesAutoresizingMaskIntoConstraints = false
+        breadcrumb.translatesAutoresizingMaskIntoConstraints = false
+        moveOverlay.translatesAutoresizingMaskIntoConstraints = false
+        movePill.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(canvas)
-        container.addSubview(tray)
+        container.addSubview(moveOverlay)
+        container.addSubview(bottomDeck)
+        container.addSubview(minimap)
+        container.addSubview(breadcrumb)
         NSLayoutConstraint.activate([
             canvas.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             canvas.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             canvas.topAnchor.constraint(equalTo: container.topAnchor),
             canvas.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-            tray.centerXAnchor.constraint(equalTo: container.centerXAnchor),
-            tray.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -12),
-            // A prompt box's width up to the window's; its height is its own (one line, a few
-            // while it has the keyboard: `ComposerBar.intrinsicContentSize`).
-            tray.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -40),
+            moveOverlay.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            moveOverlay.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            moveOverlay.topAnchor.constraint(equalTo: container.topAnchor),
+            moveOverlay.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            bottomDeck.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            bottomDeck.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -12),
+            bottomDeck.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -40),
             {
-                let width = tray.widthAnchor.constraint(equalToConstant: 760)
+                let width = bottomDeck.widthAnchor.constraint(equalToConstant: 760)
                 width.priority = NSLayoutConstraint.Priority(480)
                 return width
             }(),
+            minimap.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
+            minimap.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -16),
+            breadcrumb.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+            breadcrumb.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
         ])
         window.contentView = container
         emptyHint.translatesAutoresizingMaskIntoConstraints = false
@@ -222,20 +240,24 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         if let toolbar = drawing?.toolbar {
             asks.translatesAutoresizingMaskIntoConstraints = false
             container.addSubview(asks)
+            container.addSubview(movePill)
             NSLayoutConstraint.activate([
                 asks.leadingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: 12),
                 asks.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
+                movePill.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+                movePill.topAnchor.constraint(equalTo: toolbar.bottomAnchor, constant: 8),
             ])
         }
+        movePill.onExit = { [weak self] in self?.drawing?.tool = .select }
+        drawing?.observeToolChange { [weak self] in self?.refreshMoveMode() }
+        minimap.onJump = { [weak self] docCenter in self?.canvas.centerViewport(at: docCenter) }
+        breadcrumb.onExit = { [weak self] in self?.canvas.exitGroup() }
         asks.onGo = { [weak self] in self?.canvas.goToNextAsk() }
-        canvas.chromeInsets = { [weak self, weak container, weak tray, weak drawing] in
+        canvas.chromeInsets = { [weak self, weak container, weak bottomDeck, weak drawing] in
             guard let container else { return NSEdgeInsets() }
-            // The toolbar and tray sit at fixed offsets, so only a window never laid out needs a
-            // pass here; attention pills ask on every pan step, sometimes from inside layout.
-            if tray?.frame.isEmpty ?? false { container.layoutSubtreeIfNeeded() }
+            if bottomDeck?.frame.isEmpty ?? false { container.layoutSubtreeIfNeeded() }
             let top = drawing?.toolbar.map { $0.isHidden ? 0 : container.bounds.maxY - $0.frame.minY } ?? 0
-            let bottom = tray.map { tray in tray.isHidden ? 0 : self.map { $0.tiles.isHidden ? tray.frame.maxY : $0.tiles.frame.maxY } ?? tray.frame.maxY } ?? 0
-            // Get Started's fixed width at its fixed leading offset, laid out or not.
+            let bottom = bottomDeck.map { $0.isHidden ? 0 : $0.frame.maxY } ?? 0
             let left = self?.getStarted?.isOpen == true ? GetStartedPanel.leading + GetStartedPanel.width : 0
             return NSEdgeInsets(top: top, left: left, bottom: bottom, right: 0)
         }
@@ -252,13 +274,14 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         canvas.onChromeHiddenChange = { [weak self] in
             guard let self else { return }
             self.drawing?.toolbar?.isHidden = self.canvas.chromeHidden
-            self.tray.isHidden = self.canvas.chromeHidden
+            self.bottomDeck.isHidden = self.canvas.chromeHidden
             if self.canvas.chromeHidden { self.targetList.close() }
             self.refreshAsks()
             self.refreshTiles()
+            self.refreshMoveMode()
         }
-        // Above the toolbar and tray, so the navigator is never covered.
-        for view in [tiles, nothingHere, targetList, navigator] {
+        // Above the toolbar and deck, so the navigator is never covered.
+        for view in [nothingHere, targetList, navigator] {
             view.translatesAutoresizingMaskIntoConstraints = false
             container.addSubview(view)
         }
@@ -266,20 +289,16 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         navigatorWidth.priority = .defaultHigh
         let listSize = [targetList.widthAnchor.constraint(equalToConstant: TargetList.size.width),
                         targetList.heightAnchor.constraint(equalToConstant: TargetList.size.height)]
-        // Below the window's own size constraints: a small window shrinks the list, not the reverse.
         for constraint in listSize { constraint.priority = NSLayoutConstraint.Priority(480) }
         NSLayoutConstraint.activate(listSize + [
-            targetList.centerXAnchor.constraint(equalTo: tray.centerXAnchor),
-            targetList.bottomAnchor.constraint(equalTo: tray.topAnchor, constant: -8),
+            targetList.centerXAnchor.constraint(equalTo: bottomDeck.centerXAnchor),
+            targetList.bottomAnchor.constraint(equalTo: bottomDeck.topAnchor, constant: -8),
             targetList.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -24),
             targetList.topAnchor.constraint(greaterThanOrEqualTo: container.topAnchor, constant: 12),
         ])
         NSLayoutConstraint.activate([
             nothingHere.centerXAnchor.constraint(equalTo: container.centerXAnchor),
-            tiles.centerXAnchor.constraint(equalTo: container.centerXAnchor),
-            tiles.bottomAnchor.constraint(equalTo: tray.topAnchor, constant: -8),
-            tiles.widthAnchor.constraint(lessThanOrEqualTo: tray.widthAnchor),
-            nothingHere.bottomAnchor.constraint(equalTo: tiles.topAnchor, constant: -10),
+            nothingHere.bottomAnchor.constraint(equalTo: bottomDeck.topAnchor, constant: -10),
             navigator.centerXAnchor.constraint(equalTo: container.centerXAnchor),
             navigator.topAnchor.constraint(equalTo: container.topAnchor, constant: 60),
             navigatorWidth,
@@ -300,6 +319,7 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
             // Where the board fits depends on the window's size.
             if self.canvas.contentView.frame.size != self.fitSize { self.scheduleTiles() }
             self.showTilesZoom()
+            self.minimap.updateViewport(self.canvas.documentVisibleRect)
         }
         let drawingSelection = canvas.onSelectionChange
         canvas.onSelectionChange = { [weak self] in
@@ -475,22 +495,65 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         DispatchQueue.main.async { [weak self] in self?.refreshTiles() }
     }
 
+    private func refreshMoveMode() {
+        let active = drawing?.tool == .move && !canvas.chromeHidden
+        moveOverlay.isHidden = !active
+        movePill.isHidden = !active
+    }
+
     private func refreshTiles() {
         tilesStale = false
         let group = canvas.enteredGroup
+        let groupName = group.map { board.objects[$0]?.props["title"]?.string.flatMap { $0.isEmpty ? nil : $0 } ?? "Group" }
+        // Persistent breadcrumb stays visible even when Hide Board Chrome is active.
+        breadcrumb.show(board: remote?.title(of: board) ?? board.root.lastPathComponent, group: groupName)
+
         let members = group.map { StepOrder.members(of: $0, in: board.objects) }
-        let shown = TileOrder.rows(board.objects.values.filter {
+        let eligible = board.objects.values.filter {
             TileFactory.hasTile($0.type) && !$0.isHidden && members?.contains($0.id) != false
-        })
+        }
         let needs = Dictionary(canvas.needsYouItems.map { ($0.id, $0.reason) }, uniquingKeysWith: min)
-        tiles.isHidden = canvas.chromeHidden || (shown.isEmpty && group == nil)
-        tiles.show(group: group.map { board.objects[$0]?.props["title"]?.string.flatMap { $0.isEmpty ? nil : $0 } ?? "Group" })
-        tiles.show(shown.map { TileBar.Item(id: $0.id, color: Self.tickColor($0, needs: needs[$0.id])) },
-                   current: canvas.focusedTile ?? (canvas.selection.count == 1 ? canvas.selection.first : nil))
+        var items: [TileBar.Item] = []
+        if group == nil {
+            let orderedGroups = canvas.groups.values.filter { !$0.isHidden }.sorted {
+                $0.region.minY != $1.region.minY ? $0.region.minY < $1.region.minY : $0.region.minX < $1.region.minX
+            }
+            var assigned = Set<ObjectID>()
+            for g in orderedGroups {
+                let gMembers = Set(g.members)
+                let slice = TileOrder.rows(eligible.filter { !assigned.contains($0.id) && gMembers.contains($0.id) })
+                guard !slice.isEmpty else { continue }
+                for (idx, obj) in slice.enumerated() {
+                    assigned.insert(obj.id)
+                    items.append(TileBar.Item(id: obj.id, color: Self.tickColor(obj, needs: needs[obj.id]), groupBreak: idx == 0 && !items.isEmpty))
+                }
+            }
+            let ungrouped = TileOrder.rows(eligible.filter { !assigned.contains($0.id) })
+            for (idx, obj) in ungrouped.enumerated() {
+                items.append(TileBar.Item(id: obj.id, color: Self.tickColor(obj, needs: needs[obj.id]), groupBreak: idx == 0 && !items.isEmpty))
+            }
+        } else {
+            let shown = TileOrder.rows(eligible)
+            items = shown.map { TileBar.Item(id: $0.id, color: Self.tickColor($0, needs: needs[$0.id])) }
+        }
+        tiles.isHidden = canvas.chromeHidden || (items.isEmpty && group == nil)
+        bottomDeck.syncSeparator()
+        tiles.show(group: groupName)
+        tiles.show(items, current: canvas.focusedTile ?? (canvas.selection.count == 1 ? canvas.selection.first : nil))
         fitSize = canvas.contentView.frame.size
         tilesFit = canvas.tilesFit
         showTilesZoom()
         updateTargetList()
+
+        minimap.isHidden = canvas.chromeHidden || board.objects.isEmpty
+        if !minimap.isHidden {
+            let mapGroups = canvas.groups.values.filter { !$0.isHidden }.map { CanvasMinimap.MapGroup(frame: $0.region) }
+            let mapTiles = canvas.tiles.values.compactMap { tile -> CanvasMinimap.MapTile? in
+                guard !tile.isHidden, let obj = board.objects[tile.objectID] else { return nil }
+                return CanvasMinimap.MapTile(frame: tile.frame, color: Self.tickColor(obj, needs: needs[obj.id]))
+            }
+            minimap.update(groups: mapGroups, tiles: mapTiles, visible: canvas.documentVisibleRect)
+        }
     }
 
     private func showTilesZoom() {
@@ -506,12 +569,13 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         canvas.zoom(to: scale)
     }
 
-    /// A color per kind of stop ⌘J makes (`NeedsYouItem.Reason`), and one for a working agent. An
-    /// agent waiting for the user is red however it asks; other tiles have none.
+    /// Unified semantic status colors matching tile dots, tabs, attention bubbles, and navigator:
+    /// blocked = orange, open ask = purple, marked = pink, done = green, working = blue.
     private static func tickColor(_ tile: CanvasObject, needs: NeedsYouItem.Reason?) -> NSColor? {
         switch needs {
-        case .blocked, .question: .systemRed
-        case .marked: .systemYellow
+        case .blocked: .systemOrange
+        case .question: .systemPurple
+        case .marked: .systemPink
         case .done: .systemGreen
         case nil: tile.props["lifecycle"]?["state"]?.string == LifecycleState.working.rawValue ? .systemBlue : nil
         }
@@ -528,7 +592,7 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         case nil: object.type == .terminal ? object.props["lifecycle"]?["state"]?.string?.capitalized : nil
         }
         tilePreview.show(tile, detail: state.map { "\(kind) · \($0)" } ?? (tile.title == kind ? "" : kind),
-                         x: container.convert(NSPoint(x: x, y: 0), from: nil).x, bottom: tiles.frame.maxY + 8)
+                         x: container.convert(NSPoint(x: x, y: 0), from: nil).x, bottom: bottomDeck.frame.maxY + 8)
     }
 
     /// The composer's terminals (`ComposerController.send`): `agent.prompt` from the user, set by
@@ -540,7 +604,7 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
 
     /// ⌘I (Edit ▸ Write Prompt): the composer takes the keyboard, from anywhere on the board.
     @objc func focusComposer(_ sender: Any?) {
-        if tray.isHidden { toggleCanvasChrome(nil) }
+        if bottomDeck.isHidden { toggleCanvasChrome(nil) }
         tray.focus()
     }
 
@@ -580,11 +644,10 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         refreshGetStarted(target: target)
     }
 
-    /// An agent terminal's lifecycle color, red when blocked as its tick is; nil for a plain shell.
+    /// An agent terminal's lifecycle color, matching `TileFrameView.badgeColor`; nil for a plain shell.
     private static func agentColor(_ terminal: CanvasObject) -> NSColor? {
         guard PromptTarget.runsAgent(terminal) else { return nil }
-        let state = terminal.props["lifecycle"]?["state"]?.string
-        return state == LifecycleState.blocked.rawValue ? .systemRed : TileFrameView.badgeColor(state)
+        return TileFrameView.badgeColor(terminal.props["lifecycle"]?["state"]?.string)
     }
 
     /// The terminal with the keyboard when the tray last named it (`KeyboardFocus.trayTarget`).
