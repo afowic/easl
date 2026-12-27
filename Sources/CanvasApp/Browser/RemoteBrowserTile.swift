@@ -18,7 +18,7 @@ final class RemoteBrowserTile: NSView, TileContent, @preconcurrency NSTextInputC
     private var object: CanvasObject
     private let remote: RemoteSource
     private let chrome = BrowserChrome()
-    private let picture = NSImageView()
+    private let picture = PictureView(frame: .zero)
     private let status = NSTextField(wrappingLabelWithString: "")
     private let owned = OwnedLink()
 
@@ -119,9 +119,7 @@ final class RemoteBrowserTile: NSView, TileContent, @preconcurrency NSTextInputC
             (self.enclosingScrollView as? CanvasView)?.leaveTile()
         }
         chrome.setAddress(object.props["url"]?.string ?? "")
-        picture.imageScaling = .scaleProportionallyUpOrDown
-        picture.imageAlignment = .alignCenter
-        picture.imageFrameStyle = .none
+        picture.stretches = false
         status.drawsBackground = true
         status.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.92)
         status.alignment = .center
@@ -243,8 +241,13 @@ final class RemoteBrowserTile: NSView, TileContent, @preconcurrency NSTextInputC
         guard live != wantsLive else { return }
         wantsLive = live
         if live {
+            if chrome.superview !== self { addSubview(chrome, positioned: .below, relativeTo: status) }
+            updateTracking()
             startLink()
         } else {
+            chrome.removeFromSuperview()
+            tracking.map(removeTrackingArea)
+            tracking = nil
             endLink()
             setLinkStatus("Not streaming")
         }

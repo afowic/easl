@@ -92,6 +92,7 @@ final class TileBar: NSVisualEffectView {
             stack.bottomAnchor.constraint(equalTo: bottomAnchor),
             height, countWidth, zoomWidth,
         ])
+        zoomWidth.constant = Self.width("400%")
     }
 
     required init?(coder: NSCoder) { fatalError("unused") }
@@ -166,6 +167,7 @@ final class TileBar: NSVisualEffectView {
 
     func chromeTextChanged() {
         height.constant = ComposerBar.unfocusedHeight
+        zoomWidth.constant = Self.width("400%")
         showGroup()
         showCount()
         showZoom()
@@ -179,7 +181,6 @@ final class TileBar: NSVisualEffectView {
     }
 
     private func showZoom() {
-        zoomWidth.constant = Self.width("100%")
         zoom.attributedTitle = NSAttributedString(string: "\(percent)%", attributes: [
             .font: Self.font, .foregroundColor: NSColor.secondaryLabelColor,
         ])

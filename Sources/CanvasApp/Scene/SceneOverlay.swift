@@ -46,6 +46,8 @@ final class SceneOverlay: NSView {
 
     override init(frame: NSRect) {
         super.init(frame: frame)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
         foreground.frame = bounds
         foreground.autoresizingMask = [.width, .height]
         foreground.isHidden = true
@@ -147,11 +149,26 @@ private final class RingStrip: NSView {
 }
 
 private final class SceneForeground: NSView {
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
+    }
+
+    required init?(coder: NSCoder) { fatalError("unused") }
+
     var rings: [SceneOverlay.Ring] = [] {
         didSet {
-            guard !rings.lazy.filter({ !$0.terminal }).elementsEqual(oldValue.lazy.filter({ !$0.terminal })) else { return }
-            invalidate(nil, nil)
-            needsDisplay = true
+            let oldNonTerminal = oldValue.filter { !$0.terminal }
+            let newNonTerminal = rings.filter { !$0.terminal }
+            guard oldNonTerminal != newNonTerminal else { return }
+            isHidden = rings.allSatisfy(\.terminal) && outline == nil && marquee == nil && flash == nil
+            for ring in oldNonTerminal where !newNonTerminal.contains(ring) {
+                setNeedsDisplay(ring.rect.insetBy(dx: -8, dy: -8))
+            }
+            for ring in newNonTerminal where !oldNonTerminal.contains(ring) {
+                setNeedsDisplay(ring.rect.insetBy(dx: -8, dy: -8))
+            }
         }
     }
     var outline: NSRect? { didSet { invalidate(oldValue, outline) } }

@@ -1366,7 +1366,7 @@ final class TerminalTile: NSView, TileContent {
         let shown = convert(NSPoint.zero, to: nil)
         let origin = convert(PixelGrid.nearest(shown, pixelsPerPoint: window.backingScaleFactor), from: nil)
         if terminal.frame.origin != origin { terminal.setFrameOrigin(origin) }
-        underline.frame = terminal.frame
+        if underline.frame != terminal.frame { underline.frame = terminal.frame }
     }
 
     override func viewDidChangeBackingProperties() {

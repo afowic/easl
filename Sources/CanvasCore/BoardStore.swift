@@ -20,6 +20,7 @@ public final class BoardStore {
         var completedVersion = -1
         var failedVersion: Int?
         var isWriting = false
+        var needsDebounce = false
         var checked = 0
         var waiters: [(version: Int, continuation: CheckedContinuation<Void, Error>)] = []
 
@@ -145,8 +146,14 @@ public final class BoardStore {
             if let saving = saves[board.id] {
                 saving.version += 1
                 Metrics.shared.record("save.coalesced")
-                if !saving.isWriting { write(saving) }
-                return
+                if saving.isWriting {
+                    saving.needsDebounce = true
+                    return
+                }
+                if !saving.waiters.isEmpty {
+                    write(saving)
+                    return
+                }
             }
             let work = DispatchWorkItem { [weak self, weak board] in
                 guard let self, let board else { return }
@@ -233,9 +240,24 @@ public final class BoardStore {
                 for waiter in failed { waiter.continuation.resume(throwing: error) }
             }
             if !board.isClosed, saving.version != version {
+                if saving.waiters.isEmpty && saving.needsDebounce && debounce > 0 {
+                    saving.isWriting = false
+                    saving.needsDebounce = false
+                    saving.completedVersion = version
+                    pendingSaves[board.id]?.cancel()
+                    let work = DispatchWorkItem { [weak self, weak board] in
+                        guard let self, let board else { return }
+                        self.enqueue(board)
+                    }
+                    pendingSaves[board.id] = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + debounce, execute: work)
+                    return
+                }
+                saving.needsDebounce = false
                 write(saving)
                 return
             }
+            saving.needsDebounce = false
             saving.isWriting = false
             saving.completedVersion = version
             let completion: Result<Void, Error> = board.isClosed

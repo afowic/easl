@@ -40,22 +40,30 @@ final class CanvasDocumentView: NSView {
     /// An even pixel count, so the tile's center and edge midpoints fall on pixel boundaries.
     static func gridPixels(_ exact: CGFloat) -> Int { max(2, 2 * Int((exact / 2).rounded())) }
 
-    private static var gridTileCache: (key: String, image: CGImage)?
+    private struct GridTileKey: Hashable {
+        let pixels: Int
+        let dotTenths: Int
+        let fadeStep: Int
+        let colorBits: [Int]
+    }
+    private static var gridTileCache: [GridTileKey: CGImage] = [:]
 
     /// One grid period: the coarse dot in the center, the finer level's three midpoint dots (at
     /// opacity `fade`) on the edges and corners, split across them so tiling reassembles them.
     /// Symmetric, so flipped and unflipped contexts draw the same lattice.
     static func gridTile(pixels: Int, dot: CGFloat, color: CGColor, fade: CGFloat) -> CGImage? {
-        let fade = (fade * 32).rounded() / 32
-        let key = "\(pixels) \(dot) \(fade) \(color.components ?? [])"
-        if let cached = gridTileCache, cached.key == key { return cached.image }
+        let fadeStep = Int((fade * 32).rounded())
+        let quantizedFade = CGFloat(fadeStep) / 32
+        let key = GridTileKey(pixels: pixels, dotTenths: Int((dot * 10).rounded()), fadeStep: fadeStep,
+                              colorBits: (color.components ?? []).map { Int(($0 * 1000).rounded()) })
+        if let cached = gridTileCache[key] { return cached }
         guard let bitmap = CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8, bytesPerRow: 0,
                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
         let size = CGFloat(pixels), half = size / 2
         func mark(_ x: CGFloat, _ y: CGFloat) { bitmap.fill(CGRect(x: x - dot / 2, y: y - dot / 2, width: dot, height: dot)) }
         bitmap.setFillColor(color)
         mark(half, half)
-        if fade > 0, let faded = color.copy(alpha: color.alpha * fade) {
+        if quantizedFade > 0, let faded = color.copy(alpha: color.alpha * quantizedFade) {
             bitmap.setFillColor(faded)
             for (x, y) in [(0, half), (half, 0), (0, 0)] as [(CGFloat, CGFloat)] {
                 for dx in [0, size] where x == 0 || dx == 0 {
@@ -64,7 +72,8 @@ final class CanvasDocumentView: NSView {
             }
         }
         guard let image = bitmap.makeImage() else { return nil }
-        gridTileCache = (key, image)
+        if gridTileCache.count >= 64 { gridTileCache.removeAll(keepingCapacity: true) }
+        gridTileCache[key] = image
         return image
     }
 
@@ -176,6 +185,9 @@ final class CanvasView: NSScrollView {
 
     private var livenessScheduled = false
     private var geometryDirty = false
+    private var initializing = false
+    private var pillsDirty = true
+    private var lastPillsRect = NSRect.null
     private var magnifying = false
     private var move: MoveGesture?
     private var marquee: MarqueeGesture?
@@ -312,9 +324,14 @@ final class CanvasView: NSScrollView {
             self.rekeyed[host] = (self.selection.contains(provisional), (frame?.content as? NoteTile)?.takeDraft(), browser, terminalFocus,
                                  (frame?.content as? TerminalTile)?.terminal.inputRefusal ?? .init())
         }
+        initializing = true
         for object in board.snapshot.objects { add(object) }
         // Markers the user hadn't seen when the board was last open.
         for marker in board.attention.values { showMarker(marker.object, message: marker.message) }
+        initializing = false
+        for id in tiles.keys where board.objects[id]?.type == .terminal { syncAuthors(of: id) }
+        pillsDirty = true
+        layoutPills()
         restack()
         refreshGroups()
     }
@@ -549,7 +566,11 @@ final class CanvasView: NSScrollView {
         if object.type == .group { return addGroup(object) }
         guard tiles[object.id] == nil, TileFactory.hasTile(object.type), !object.isHidden else { return }
         let id = object.id
-        let content = preserved?.content ?? TileFactory.make(object, board: board, remote: remote)
+        let rect = Self.docRect(object.frame)
+        let zoom = CGFloat(object.zoom)
+        let startAsCard = preserved == nil && object.type != .terminal && !magnifying
+            && !shouldBeLive(frame: rect, zoom: zoom, type: object.type, id: id, scale: magnification, holder: focusedTile)
+        let content = preserved?.content ?? TileFactory.make(object, board: board, remote: remote, startLive: !startAsCard)
         if chromeHidden { (content as? CodeTile)?.setPresenting(true) }
         if let terminal = content as? TerminalTile {
             if let remote {
@@ -635,10 +656,10 @@ final class CanvasView: NSScrollView {
         // The tile made for a page's popup takes the web view WebKit opens it in.
         (content as? BrowserTile)?.browserTile = { [weak self] opened in self?.tiles[opened]?.content as? BrowserTile }
         (content as? BrowserTile)?.hasAttention = { [weak self] tile in self?.selection == [tile] || self?.focusedTile == tile }
-        let tile = preserved ?? TileFrameView(object: object, content: content, frame: Self.docRect(object.frame))
+        let tile = preserved ?? TileFrameView(object: object, content: content, frame: rect, startLive: !startAsCard)
         if preserved != nil {
             tile.rekey(object)
-            tile.place(Self.docRect(object.frame), zoom: CGFloat(object.zoom))
+            tile.place(rect, zoom: zoom)
         }
         tile.onFrameCommit = { [weak self] rect in
             _ = try? self?.board.update(id, frame: Self.canvasFrame(rect))
@@ -662,13 +683,16 @@ final class CanvasView: NSScrollView {
         }
         tile.setHostBoardClosed(remote?.mirror.availability == .closed)
         tile.zoomedOut = RenderMath.isZoomedOut(magnification: magnification, zoom: tile.zoom)
-        if preserved == nil, !(content is TerminalTile), !magnifying, !shouldBeLive(tile, scale: magnification, holder: focusedTile) { tile.startAsCard() }
         tile.updateProximity(to: documentVisibleRect.insetBy(dx: -Self.cardMargin, dy: -Self.cardMargin), admitColdCards: !magnifying)
         if tile.superview == nil { document.addSubview(tile, positioned: .below, relativeTo: shapeLayer ?? overlay) }
         tiles[id] = tile
-        if object.type == .terminal { lifecycleChanged(object) }
-        if object.type == .terminal { syncAuthors(of: id) } else { tile.setAuthor(authorName(of: object)) }
-        scheduleLiveness()
+        if !initializing {
+            if object.type == .terminal { lifecycleChanged(object) }
+            if object.type == .terminal { syncAuthors(of: id) } else { tile.setAuthor(authorName(of: object)) }
+            scheduleLiveness()
+        } else if object.type == .terminal {
+            lifecycleChanged(object)
+        }
     }
 
     private func addGroup(_ object: CanvasObject) {
@@ -2509,6 +2533,7 @@ final class CanvasView: NSScrollView {
         guard let flight else { return }
         flight.link.invalidate()
         self.flight = nil
+        for tile in tiles.values where tile.isLive { tile.content.alignToPixels() }
         scheduleLiveness()
     }
 
@@ -2559,13 +2584,17 @@ final class CanvasView: NSScrollView {
             attention.addSubview(marker)
             markers[id] = marker
         }
-        layoutPills()
-        scheduleLiveness()
+        pillsDirty = true
+        if !initializing {
+            layoutPills()
+            scheduleLiveness()
+        }
     }
 
     private func hideMarker(_ id: ObjectID) {
         guard let marker = markers.removeValue(forKey: id) else { return }
         marker.removeFromSuperview()
+        pillsDirty = true
         layoutPills()
         scheduleLiveness()
     }
@@ -2579,8 +2608,10 @@ final class CanvasView: NSScrollView {
     /// what jumps aim at). An object in view shows its bubble; one out of view gets an edge pill
     /// instead (a blocked terminal's says why it is blocked, even when it is also marked).
     private func layoutPills() {
-        guard !markers.isEmpty || !blocked.isEmpty || !edges.subviews.isEmpty else { return }
+        pillsDirty = false
         let visible = documentVisibleRect
+        lastPillsRect = visible
+        guard !markers.isEmpty || !blocked.isEmpty || !edges.subviews.isEmpty else { return }
         let zoom = magnification
         var shownMarkers: [PillLayout.Marker] = []
         var pointers: [ObjectID: AttentionEdgeView.Pointer] = [:]
@@ -2695,12 +2726,14 @@ final class CanvasView: NSScrollView {
                 attention.addSubview(view)
                 blocked[id] = view
             }
-            layoutPills()
+            pillsDirty = true
+            if !initializing { layoutPills() }
         } else if let view = blocked.removeValue(forKey: terminal.id) {
             view.removeFromSuperview()
-            layoutPills()
+            pillsDirty = true
+            if !initializing { layoutPills() }
         }
-        scheduleLiveness()
+        if !initializing { scheduleLiveness() }
     }
 
     private func didSee(_ id: ObjectID) {
@@ -2742,8 +2775,10 @@ final class CanvasView: NSScrollView {
         layoutPills()
         if !selection.isEmpty { placeHandles() }
         // The scroll origin stays where the pan or zoom put it, fractions and all; live terminals
-        // move their surfaces onto device pixels instead (`TerminalTile.alignToPixels`).
-        for tile in tiles.values where tile.isLive { tile.content.alignToPixels() }
+        // move their surfaces onto device pixels once settled (`TerminalTile.alignToPixels`).
+        if !magnifying, flight == nil {
+            for tile in tiles.values where tile.isLive { tile.content.alignToPixels() }
+        }
         board.activity.viewportChanged(viewport, actor: viewportMover, rev: board.revision)
         viewportMovedAt = CACurrentMediaTime()
         scheduleViewportSave()
@@ -2794,6 +2829,7 @@ final class CanvasView: NSScrollView {
 
     @objc private func magnifyEnded() {
         magnifying = false
+        for tile in tiles.values where tile.isLive { tile.content.alignToPixels() }
         scheduleLiveness()
     }
 
@@ -2816,6 +2852,7 @@ final class CanvasView: NSScrollView {
     /// While the board moves, a pass flips at most this many tiles between live and card, nearest
     /// the middle of the view first, and leaves the rest to the next frame's pass.
     static let flipsPerMovingPass = 1
+    static let flipsPerSettledPass = 3
     /// How long after the last pan or zoom step the board still counts as moving.
     static let movingInterval: CFTimeInterval = 0.1
 
@@ -2869,14 +2906,15 @@ final class CanvasView: NSScrollView {
                 }
                 tile.zoomedOut = tile.objectID != holder && RenderMath.isZoomedOut(magnification: scale, zoom: tile.zoom)
             }
-            if flips.count > Self.flipsPerMovingPass, moving {
+            let flipBudget = moving ? Self.flipsPerMovingPass : Self.flipsPerSettledPass
+            if flips.count > flipBudget {
                 // Tiles coming into view first, those in the middle before those at the edges.
                 let visible = documentVisibleRect
                 let key = { (flip: (tile: TileFrameView, live: Bool)) -> (Int, CGFloat) in
                     (flip.live ? 0 : 1, hypot(flip.tile.frame.midX - visible.midX, flip.tile.frame.midY - visible.midY))
                 }
                 flips.sort { key($0) < key($1) }
-                flips.removeLast(flips.count - Self.flipsPerMovingPass)
+                flips.removeLast(flips.count - flipBudget)
                 deferred = true
             }
             for flip in flips { flip.tile.setLive(flip.live) }
@@ -2901,7 +2939,7 @@ final class CanvasView: NSScrollView {
             tile.updateProximity(to: nearViewport, admitColdCards: !magnifying && !deferCard)
             if deferCard && !magnifying { deferred = true }
         }
-        layoutPills()
+        if pillsDirty || documentVisibleRect != lastPillsRect { layoutPills() }
         updateSeen()
         updateContentInView()
         return deferred
@@ -2915,6 +2953,15 @@ final class CanvasView: NSScrollView {
         let margin = tile.isLive ? Self.cardMargin : Self.liveMargin
         let readable = scale * tile.zoom >= tile.content.liveZoom * (tile.isLive ? Self.cardHysteresis : 1)
         return readable && tile.frame.intersects(documentVisibleRect.insetBy(dx: -margin, dy: -margin))
+    }
+
+    private func shouldBeLive(frame: NSRect, zoom: CGFloat, type: ObjectType, id: ObjectID, scale: CGFloat, holder: ObjectID?) -> Bool {
+        if holder == id { return true }
+        let liveZoom: CGFloat = switch type {
+        case .terminal: 0.15
+        default: Self.liveThreshold
+        }
+        return scale * zoom >= liveZoom && frame.intersects(documentVisibleRect.insetBy(dx: -Self.liveMargin, dy: -Self.liveMargin))
     }
 
     // MARK: Hit testing for mentions

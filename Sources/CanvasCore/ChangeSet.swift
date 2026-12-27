@@ -290,7 +290,8 @@ public struct ChangeHunk: Equatable, Sendable {
         guard tracked else { return .unstaged }
         let ranges = mappings.map(\.modified)
         if unstaged.contains(where: { change in ranges.contains { touches($0, change.modified) } }) {
-            return staged.contains { touches(indexSpan(of: ranges, unstaged: unstaged), $0.modified) } ? .partial : .unstaged
+            let span = indexSpan(of: ranges, unstaged: unstaged)
+            return staged.contains { touches(span, $0.modified) } ? .partial : .unstaged
         }
         guard let head else { return .staged }
         return head.contains(where: { change in ranges.contains { touches($0, change.modified) } }) ? .staged : .committed

@@ -1,6 +1,10 @@
 import AppKit
 import CanvasCore
 
+extension Notification.Name {
+    static let tileFrameChanged = Notification.Name("easl.tileFrameChanged")
+}
+
 /// Shared chrome around every tile: title bar (drag moves the selection), lifecycle badge, content
 /// zoom control, close button, resize grip, and the zoomed-out card (tinted by agent lifecycle).
 /// Selection rings are drawn by the canvas overlay.
@@ -64,20 +68,28 @@ final class TileFrameView: NSView {
     private let roleDescription: String
     /// Whether the tile's content zooms (`ObjectZoom.applies`): not an image's.
     private let zoomable: Bool
+    private let isBrowser: Bool
+    private var interactiveChrome: Bool { isLive && !zoomedOut }
 
-    init(object: CanvasObject, content: any TileContent, frame: NSRect) {
+    init(object: CanvasObject, content: any TileContent, frame: NSRect, startLive: Bool = true) {
         objectID = object.id
         self.content = content
         zoom = CGFloat(object.zoom)
         zoomable = ObjectZoom.applies(to: object.type)
+        isBrowser = object.type == .browser
         roleDescription = object.type == .html ? "HTML" : object.type.rawValue
+        isLive = startLive
+        contentLive = startLive
+        cardWanted = !startLive
         super.init(frame: frame)
         closeButton.tile = self
         card.tile = self
         wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
         layer?.cornerRadius = 8
         layer?.masksToBounds = true
         titleBar.wantsLayer = true
+        titleBar.layerContentsRedrawPolicy = .onSetNeedsDisplay
         // The group's label says the title (with state, range, caption); the label itself would
         // say it again, and is empty while the window isn't visible (`syncTitle`).
         titleLabel.setAccessibilityElement(false)
@@ -114,6 +126,12 @@ final class TileFrameView: NSView {
         machineControl.refusesFirstResponder = true
         if !machineControl.isHidden { titleBar.addSubview(machineControl) }
         addSubview(titleBar)
+        if !startLive {
+            content.isHidden = true
+            if !(content is NoteTile || content is ImageTile) {
+                content.setLive(false)
+            }
+        }
         zoomView.addSubview(content)
         addSubview(zoomView)
         card.isHidden = true
@@ -123,10 +141,11 @@ final class TileFrameView: NSView {
         cardTitle.setAccessibilityElement(false)
         addSubview(card)
         cardTint.isHidden = true
-        addSubview(cardTint)
         update(object)
         layoutParts()
-        updateZoomControl()
+        if !startLive { showCardTitle(true) }
+        updateChromeVisibility()
+        updateTint()
     }
 
     required init?(coder: NSCoder) { fatalError("unused") }
@@ -202,14 +221,22 @@ final class TileFrameView: NSView {
     override func resizeSubviews(withOldSize oldSize: NSSize) {}
 
     override func setFrameSize(_ newSize: NSSize) {
+        let changed = frame.size != newSize
         super.setFrameSize(newSize)
         layoutParts()
+        if changed && superview != nil {
+            NotificationCenter.default.post(name: .tileFrameChanged, object: self)
+        }
     }
 
     /// A drag moves the tile by its origin alone.
     override func setFrameOrigin(_ newOrigin: NSPoint) {
+        let changed = frame.origin != newOrigin
         super.setFrameOrigin(newOrigin)
         content.alignToPixels()
+        if changed && superview != nil {
+            NotificationCenter.default.post(name: .tileFrameChanged, object: self)
+        }
     }
 
     /// Moves the tile and zooms its content in one step, so the content never lays out at a size
@@ -326,7 +353,7 @@ final class TileFrameView: NSView {
         statusLabel.textColor = lifecycleError != nil || commandStatus.failed ? .systemRed : .secondaryLabelColor
         statusLabel.toolTip = lifecycleError ?? commandStatus.detail
         statusLabel.setAccessibilityLabel(lifecycleError.map { "Agent error: \($0)" } ?? status)
-        statusLabel.show(status != nil, in: titleBar)
+        statusLabel.show(interactiveChrome && status != nil, in: titleBar)
         layoutTitle()
     }
 
@@ -396,8 +423,25 @@ final class TileFrameView: NSView {
         statusLabel.frame = NSRect(x: width - 32 - trailing - status, y: line.y, width: status, height: line.height)
         let frames = Self.titleFrames(width: width - (status > 0 ? status + 8 : 0) - trailing, title: titleLabel.stringValue, author: author, scale: ChromeText.scale)
         titleLabel.frame = frames.title
-        authorLabel.show(frames.author != nil, in: titleBar)
+        authorLabel.show(interactiveChrome && frames.author != nil, in: titleBar)
         if let rect = frames.author { authorLabel.frame = rect }
+    }
+
+    private func updateChromeVisibility() {
+        let shown = interactiveChrome
+        closeButton.show(shown, in: titleBar)
+        if isBrowser { machineControl.show(shown, in: titleBar) }
+        if !shown {
+            hovered = false
+            if let hoverArea {
+                removeTrackingArea(hoverArea)
+                self.hoverArea = nil
+            }
+        } else if hoverArea == nil {
+            updateTrackingAreas()
+        }
+        updateZoomControl()
+        updateStatus()
     }
 
     // MARK: Content zoom
@@ -412,10 +456,10 @@ final class TileFrameView: NSView {
     /// hovered or selected: an untouched tile's title bar stays as it was.
     private func updateZoomControl() {
         let zoom = Double(self.zoom)
-        let expanded = zoomable && (hovered || isSelected)
+        let expanded = interactiveChrome && zoomable && (hovered || isSelected)
         zoomControl.show(zoom: zoom, expanded: expanded, canZoomOut: ObjectZoom.step(from: zoom, bigger: false) != nil,
                          canZoomIn: ObjectZoom.step(from: zoom, bigger: true) != nil)
-        zoomControl.show(zoomable && (expanded || abs(zoom - 1) >= 0.001), in: titleBar)
+        zoomControl.show(interactiveChrome && zoomable && (expanded || abs(zoom - 1) >= 0.001), in: titleBar)
         layoutTitle()
     }
 
@@ -424,6 +468,8 @@ final class TileFrameView: NSView {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let hoverArea { removeTrackingArea(hoverArea) }
+        hoverArea = nil
+        guard interactiveChrome else { return }
         let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
         addTrackingArea(area)
         hoverArea = area
@@ -536,6 +582,7 @@ final class TileFrameView: NSView {
         } else {
             requestCard()
         }
+        updateChromeVisibility()
         updateTint()
     }
 
@@ -607,7 +654,7 @@ final class TileFrameView: NSView {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.revealLimit) { reveal() }
     }
 
-    private func showCardTitle(_ shown: Bool) { cardTitle.show(shown, in: self, below: cardTint) }
+    private func showCardTitle(_ shown: Bool) { cardTitle.show(shown, in: self, below: cardTint.superview === self ? cardTint : nil) }
 
     func startAsCard() {
         guard isLive else { return }
@@ -616,6 +663,7 @@ final class TileFrameView: NSView {
         showCardTitle(true)
         showContent(false)
         cardWanted = true
+        updateChromeVisibility()
         updateTint()
     }
 
@@ -731,7 +779,11 @@ final class TileFrameView: NSView {
     /// Below the readable zoom: the tile is one handle (click selects, drag moves) and shows its
     /// agent's lifecycle wash, whether it shows a card or lives zoomed out.
     var zoomedOut = false {
-        didSet { if zoomedOut != oldValue { updateTint() } }
+        didSet {
+            guard zoomedOut != oldValue else { return }
+            updateChromeVisibility()
+            updateTint()
+        }
     }
 
     private var cardRequest = 0
@@ -797,7 +849,7 @@ final class TileFrameView: NSView {
     private func updateTint() {
         let color = Self.badgeColor(lifecycleState)
         cardTint.color = color
-        cardTint.isHidden = (isLive && !zoomedOut) || color == .clear
+        cardTint.show(!((isLive && !zoomedOut) || color == .clear), in: self)
     }
 
     @objc private func closeClicked() {
@@ -994,9 +1046,26 @@ private final class TileCloseButton: NSButton {
     override func accessibilityTitle() -> String? { accessibilityLabel() }
 }
 
-/// Lifecycle wash over a zoomed-out card, drawn (not a layer color) so snapshots include it.
+/// Lifecycle wash over a zoomed-out card, backed by layer properties on screen and drawn for
+/// `cacheDisplay` snapshots.
 private final class CardTint: NSView {
     var color: NSColor = .clear { didSet { if color != oldValue { needsDisplay = true } } }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
+        layer?.actions = ["backgroundColor": NSNull(), "borderColor": NSNull(), "borderWidth": NSNull()]
+    }
+
+    required init?(coder: NSCoder) { fatalError("unused") }
+
+    override var wantsUpdateLayer: Bool { true }
+    override func updateLayer() {
+        layer?.backgroundColor = color.withAlphaComponent(0.3).cgColor
+        layer?.borderColor = color.cgColor
+        layer?.borderWidth = 16
+    }
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 

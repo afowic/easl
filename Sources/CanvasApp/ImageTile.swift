@@ -72,17 +72,19 @@ final class ImageTile: NSView, TileContent {
     /// Reload after a period without a watcher, including a detached window.
     private var stale = false
 
-    init(object: CanvasObject, board: Board, files: HostFiles? = nil) {
+    init(object: CanvasObject, board: Board, files: HostFiles? = nil, startLive: Bool = true) {
         self.object = object
         if let files {
             source = .host(files, root: board.root.path)
         } else {
             source = .local(root: board.root)
         }
+        self.live = startLive
         super.init(frame: NSRect(origin: .zero, size: RenderMath.body(of: object)))
         wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
         layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
-        if case .local = source { reload() }
+        if startLive, case .local = source { reload() }
     }
 
     required init?(coder: NSCoder) { fatalError("unused") }

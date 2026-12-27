@@ -184,7 +184,7 @@ final class ShapeLayer: NSView {
             if provisional[object.id] != nil { provisional[object.id] = .snapshot }
         }
         // Tiles move live while dragged but commit their frame only on drop; follow them live.
-        NotificationCenter.default.addObserver(self, selector: #selector(viewFrameChanged(_:)), name: NSView.frameDidChangeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(viewFrameChanged(_:)), name: .tileFrameChanged, object: nil)
         // A code tile's rows scroll under arrows bound to its lines.
         NotificationCenter.default.addObserver(self, selector: #selector(anchorsMoved(_:)), name: CodeTile.rowsMoved, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(anchorsMoved(_:)), name: DiagramTile.laidOut, object: nil)
@@ -695,10 +695,6 @@ final class ShapeLayer: NSView {
 
     func invalidate(_ item: DrawnItem) {
         syncView(item.object.id)
-        invalidate(item.bounds)
-        if dragPreview.ids.contains(item.object.id) {
-            invalidate(item.bounds.offsetBy(dx: dragPreview.offset.width, dy: dragPreview.offset.height))
-        }
         if canvas.selection.contains(item.object.id) { invalidate(handleArea(item.frame)) }
     }
 
