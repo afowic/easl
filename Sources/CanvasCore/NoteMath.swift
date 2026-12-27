@@ -113,12 +113,6 @@ enum NoteMath {
         let display: Bool
     }
 
-    private struct RasterKey: Hashable {
-        let formula: Formula
-        let dark: Bool
-        let scaleTenths: Int
-    }
-
     /// A formula laid out: its label, and its bounds on the text's baseline.
     @MainActor
     private final class Typeset {
@@ -139,55 +133,23 @@ enum NoteMath {
         return cache
     }()
 
-    @MainActor private static let rasters: NSCache<CacheKey<RasterKey>, CGImage> = {
-        let cache = NSCache<CacheKey<RasterKey>, CGImage>()
-        cache.countLimit = 2000
-        return cache
-    }()
-
-    /// A formula as a text attachment, or nil when SwiftMath can't typeset it. The picture caches
-    /// rasterized bitmaps per `(formula, appearance, scale)` so redraws and pinches stay fast.
+    /// A formula as a text attachment, or nil when SwiftMath can't typeset it. The picture draws
+    /// in `NSColor.labelColor` at draw time, so it follows light and dark.
     @MainActor
     static func attachment(latex: String, fontSize: CGFloat, display: Bool) -> NSTextAttachment? {
-        let formula = Formula(latex: latex, fontSize: fontSize, display: display)
-        let key = CacheKey(formula)
+        let key = CacheKey(Formula(latex: latex, fontSize: fontSize, display: display))
         guard let typeset = typesets.object(forKey: key) ?? typeset(latex: latex, fontSize: fontSize, display: display) else { return nil }
         typesets.setObject(typeset, forKey: key)
         let label = typeset.label
-        let bounds = typeset.bounds
-        let image = NSImage(size: bounds.size, flipped: false) { dst in
-            guard let cg = NSGraphicsContext.current?.cgContext else { return false }
-            let dark = NSAppearance.currentDrawing().bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            let scale = min(4.0, max(1.0, hypot(cg.ctm.a, cg.ctm.b)))
-            let scaleTenths = Int((scale * 10).rounded())
-            let rasterKey = CacheKey(RasterKey(formula: formula, dark: dark, scaleTenths: scaleTenths))
-            if let cached = rasters.object(forKey: rasterKey) {
-                cg.draw(cached, in: dst)
-                return true
-            }
-            let rScale = CGFloat(scaleTenths) / 10
-            let pw = max(1, Int((bounds.size.width * rScale).rounded(.up)))
-            let ph = max(1, Int((bounds.size.height * rScale).rounded(.up)))
-            guard let offscreen = CGContext(data: nil, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: 0,
-                                            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
-                label.textColor = NSColor.labelColor
-                label.draw(label.bounds)
-                return true
-            }
-            offscreen.scaleBy(x: rScale, y: rScale)
-            let prev = NSGraphicsContext.current
-            NSGraphicsContext.current = NSGraphicsContext(cgContext: offscreen, flipped: false)
+        let image = NSImage(size: typeset.bounds.size, flipped: false) { _ in
+            guard NSGraphicsContext.current?.cgContext != nil else { return false }
             label.textColor = NSColor.labelColor
             label.draw(label.bounds)
-            NSGraphicsContext.current = prev
-            guard let rendered = offscreen.makeImage() else { return false }
-            rasters.setObject(rendered, forKey: rasterKey)
-            cg.draw(rendered, in: dst)
             return true
         }
         let attachment = NSTextAttachment()
         attachment.image = image
-        attachment.bounds = bounds
+        attachment.bounds = typeset.bounds
         return attachment
     }
 

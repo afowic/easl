@@ -6,27 +6,13 @@ import CanvasCore
 /// its tile, a click flies there. In an entered group it lists only that group's tiles, after the
 /// group's name, which leaves the group. A tick's color is what its tile's title dot or marker says.
 @MainActor
-final class TileBar: NSVisualEffectView {
+final class TileBar: NSView {
     struct Item: Equatable {
         let id: ObjectID
         /// Nil for a tile with nothing to say.
         let color: NSColor?
         /// True on the first tile of a new group/section divider.
         var groupBreak: Bool = false
-    }
-
-    var dockedInDeck = false {
-        didSet {
-            guard dockedInDeck != oldValue else { return }
-            if dockedInDeck {
-                layer?.borderWidth = 0
-                layer?.cornerRadius = 0
-                state = .inactive
-                isHidden = false
-            } else {
-                ComposerBar.styleBar(self)
-            }
-        }
     }
 
     /// `joining`: a further step of one scroll across the tiles.
@@ -56,8 +42,7 @@ final class TileBar: NSVisualEffectView {
 
     init() {
         super.init(frame: .zero)
-        // The look of the composer it sits on; its width is its contents', up to the composer's.
-        ComposerBar.styleBar(self)
+        wantsLayer = true
 
         let previous = button("chevron.left", "Previous tile", #selector(goPrevious))
         let next = button("chevron.right", "Next tile", #selector(goNext))
@@ -152,6 +137,15 @@ final class TileBar: NSVisualEffectView {
         self.current = current
         if current != nil { last = id }
         ticks.show(items.map(\.color), breaks: items.map(\.groupBreak), current: current)
+        showCount()
+    }
+
+    func show(current id: ObjectID?) {
+        let current = id.flatMap { id in items.firstIndex { $0.id == id } }
+        guard current != self.current else { return }
+        self.current = current
+        if current != nil { last = id }
+        ticks.show(current: current)
         showCount()
     }
 
@@ -320,11 +314,17 @@ private final class TickStrip: NSView {
         self.colors = colors
         self.breaks = breaks
         self.current = current
-        cachedWidth = -1
         if resized {
+            cachedWidth = -1
             invalidateIntrinsicContentSize()
             hover(nil)
         }
+        needsDisplay = true
+    }
+
+    func show(current: Int?) {
+        guard current != self.current else { return }
+        self.current = current
         needsDisplay = true
     }
 
