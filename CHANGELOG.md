@@ -2,6 +2,13 @@
 
 Each version's section is its GitHub release's notes.
 
+## 0.5.2
+
+- Optimized pinch/pan/zoom rendering, board loading, and core I/O across canvas tiles, scene overlays, board storage, file indexing, socket transport, git diffs, and note math/source parsing.
+- Added unified status colors across window chrome, target lists, asks/questions, and navigator views.
+- Added overlay zoom pill with 4-corner tile resize handles and grouped `TileBar` dividers with zoom up to 400%.
+- Added unified frosted bottom deck with mention count badge and `Send ⌘↩` button, collapsible 2D spatial minimap, persistent top-left group breadcrumb (surviving Hide Board Chrome), viewport-pinned 1× code popover, and move-mode viewport ring with clickable exit pill.
+
 ## 0.5.1
 
 - Stepping through the tile bar, zooming and panning drop fewer frames on boards with many tiles. Moves follow the display's refresh rate, and tiles zoom as pictures instead of redrawing at each step.
