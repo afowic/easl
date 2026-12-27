@@ -15,8 +15,22 @@ final class ComposerBar: NSVisualEffectView, NSTextViewDelegate {
     private let question = NSTextField(labelWithString: "")
     private let deliveryStatus = NSTextField(labelWithString: "")
     private let dismissDelivery = NSButton(title: "Dismiss", target: nil, action: nil)
+    private let mentionBadge = NSTextField(labelWithString: "")
+    private let sendButton = NSButton(title: "Send ⌘↩", target: nil, action: nil)
     /// The "To" line, above everything else in the bar.
     let targets = TargetPicker()
+    var dockedInDeck = false {
+        didSet {
+            guard dockedInDeck != oldValue else { return }
+            if dockedInDeck {
+                layer?.borderWidth = 0
+                layer?.cornerRadius = 0
+                state = .inactive
+            } else {
+                Self.styleBar(self)
+            }
+        }
+    }
     /// The draft as last shown or synced, to tell what an edit changed.
     private(set) var shown = ComposerDraft()
     private var answering: String?
@@ -102,7 +116,27 @@ final class ComposerBar: NSVisualEffectView, NSTextViewDelegate {
         dismissDelivery.setAccessibilityLabel("Dismiss previous delivery warning")
         dismissDelivery.toolTip = "Hide this warning in this window without resending or discarding the held prompt."
         dismissDelivery.isHidden = true
-        for view in [question, deliveryStatus, dismissDelivery, placeholder, scroll, targets] as [NSView] { addSubview(view) }
+        mentionBadge.font = ChromeText.font(.systemFont(ofSize: 10.5, weight: .semibold))
+        mentionBadge.textColor = .systemPurple
+        mentionBadge.alignment = .center
+        mentionBadge.wantsLayer = true
+        mentionBadge.layer?.cornerRadius = 8
+        mentionBadge.layer?.backgroundColor = NSColor.systemPurple.withAlphaComponent(0.14).cgColor
+        mentionBadge.isHidden = true
+        sendButton.isBordered = false
+        sendButton.refusesFirstResponder = true
+        sendButton.wantsLayer = true
+        sendButton.layer?.cornerRadius = 6
+        sendButton.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+        sendButton.attributedTitle = NSAttributedString(string: "Send ⌘↩", attributes: [
+            .font: ChromeText.font(.systemFont(ofSize: 11, weight: .semibold)),
+            .foregroundColor: NSColor.white,
+        ])
+        sendButton.target = self
+        sendButton.action = #selector(sendClicked)
+        sendButton.toolTip = "Send prompt (⌘↩)"
+        sendButton.isHidden = true
+        for view in [question, deliveryStatus, dismissDelivery, placeholder, scroll, targets, mentionBadge, sendButton] as [NSView] { addSubview(view) }
         setContentCompressionResistancePriority(NSLayoutConstraint.Priority(490), for: .horizontal)
         showTargets([], of: 0)
         NotificationCenter.default.addObserver(self, selector: #selector(refresh), name: AppShortcuts.didChange, object: nil)
@@ -257,6 +291,17 @@ final class ComposerBar: NSVisualEffectView, NSTextViewDelegate {
     @objc private func refresh() {
         let empty = text.string.isEmpty
         placeholder.isHidden = !empty
+        let tokenCount = shown.tokens.count
+        if tokenCount > 0 {
+            mentionBadge.stringValue = tokenCount == 1 ? "1 mention" : "\(tokenCount) mentions"
+            mentionBadge.isHidden = false
+        } else {
+            mentionBadge.isHidden = true
+        }
+        let hasContent = !empty || tokenCount > 0
+        sendButton.isHidden = !(hasContent || hasKeyboard)
+        sendButton.isEnabled = hasContent
+        sendButton.alphaValue = hasContent ? 1 : 0.45
         let mention = AppShortcuts.current.binding(for: "mentionCurrent").map { ", or \($0.display)," } ?? ""
         let write = AppShortcuts.current.binding(for: "focusComposer").map { " · \($0.display) writes a prompt" } ?? ""
         placeholder.stringValue = if let answering {
@@ -294,7 +339,12 @@ final class ComposerBar: NSVisualEffectView, NSTextViewDelegate {
     override func layout() {
         super.layout()
         let insets = Self.insets
-        targets.frame = NSRect(x: 0, y: 0, width: bounds.width, height: TargetPicker.height)
+        let badgeWidth: CGFloat = mentionBadge.isHidden ? 0 : ceil(mentionBadge.intrinsicContentSize.width) + 14
+        targets.frame = NSRect(x: 0, y: 0, width: max(0, bounds.width - (badgeWidth > 0 ? badgeWidth + insets.right : 0)), height: TargetPicker.height)
+        if badgeWidth > 0 {
+            let bh: CGFloat = 18
+            mentionBadge.frame = NSRect(x: bounds.width - insets.right - badgeWidth, y: (TargetPicker.height - bh) / 2, width: badgeWidth, height: bh)
+        }
         var top = targets.frame.maxY
         if !question.isHidden {
             question.frame = NSRect(x: insets.left, y: top + 6, width: bounds.width - insets.left - insets.right, height: Self.questionHeight - 2)
@@ -307,7 +357,8 @@ final class ComposerBar: NSVisualEffectView, NSTextViewDelegate {
             top += Self.questionHeight
         }
         let rowHeight = bounds.height - top
-        let textWidth = max(0, bounds.width - insets.left - insets.right)
+        let sendWidth: CGFloat = sendButton.isHidden ? 0 : ceil(sendButton.intrinsicContentSize.width) + 14
+        let textWidth = max(0, bounds.width - insets.left - insets.right - (sendWidth > 0 ? sendWidth + 8 : 0))
         let widthChanged = text.frame.width != textWidth
         text.maxSize = NSSize(width: textWidth, height: .greatestFiniteMagnitude)
         text.setFrameSize(NSSize(width: textWidth, height: text.frame.height))
@@ -315,6 +366,11 @@ final class ComposerBar: NSVisualEffectView, NSTextViewDelegate {
         let last = lastLine
         let textHeight = hasKeyboard ? rowHeight - insets.vertical * 2 : max(lineHeight, last.height)
         scroll.frame = NSRect(x: insets.left, y: top + ((rowHeight - textHeight) / 2).rounded(), width: textWidth, height: textHeight)
+        if sendWidth > 0 {
+            let sh: CGFloat = 22
+            let sy = hasKeyboard ? bounds.height - insets.vertical - sh : top + ((rowHeight - sh) / 2).rounded()
+            sendButton.frame = NSRect(x: bounds.width - insets.right - sendWidth, y: sy, width: sendWidth, height: sh)
+        }
         text.minSize = NSSize(width: textWidth, height: textHeight)
         text.setFrameSize(NSSize(width: textWidth, height: max(textHeight, self.textHeight)))
         if widthChanged { invalidateIntrinsicContentSize() }
@@ -361,6 +417,11 @@ final class ComposerBar: NSVisualEffectView, NSTextViewDelegate {
 
     @objc private func dismissDeliveryClicked(_ sender: NSButton) {
         onDismissDeliveryStatus?()
+    }
+
+    @objc private func sendClicked() {
+        guard !text.string.isEmpty || !shown.tokens.isEmpty else { return }
+        onSend?()
     }
 }
 

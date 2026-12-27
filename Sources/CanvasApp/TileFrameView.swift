@@ -53,7 +53,11 @@ final class TileFrameView: NSView {
     var onMoveEnded: ((NSEvent) -> Void)?
     var onMenu: ((NSEvent) -> NSMenu?)?
 
-    private var resizeStart: (mouse: NSPoint, frame: NSRect, proportional: Bool)?
+    private enum ResizeCorner {
+        case topLeft, topRight, bottomLeft, bottomRight
+    }
+
+    private var resizeStart: (mouse: NSPoint, frame: NSRect, proportional: Bool, corner: ResizeCorner)?
     /// The object's `props.zoom` (`ObjectZoom`): how big the content draws inside the body. The
     /// frame is the tile's size and never follows it.
     private(set) var zoom: CGFloat = 1
@@ -410,14 +414,19 @@ final class TileFrameView: NSView {
     }
 
     private func layoutTitle() {
-        // The content zoom control sits before the close button; a terminal's command status
-        // (never on a tile with an author mark) before that.
+        // The content zoom control floats as an overlay when expanded so hovering never shifts the
+        // title or author label. Only a non-100% resting badge reserves trailing width.
         let width = bounds.width
-        let zoomWidth = zoomControl.isHidden ? 0 : zoomControl.fittedWidth
+        let zoomShown = !zoomControl.isHidden
+        let zoomWidth = zoomShown ? zoomControl.fittedWidth : 0
         zoomControl.frame = TileTitleBar.zoomControlFrame(width: width, controlWidth: zoomWidth) ?? .zero
-        let machineWidth = machineControl.isHidden ? 0 : min(machineControl.fittedWidth, max(0, width - 42 - zoomWidth))
-        machineControl.frame = TileTitleBar.machineControlFrame(width: width, zoomControlWidth: zoomWidth, controlWidth: machineWidth) ?? .zero
-        let trailing = (zoomWidth > 0 ? zoomWidth + 4 : 0) + (machineWidth > 0 ? machineWidth + 4 : 0)
+        if zoomShown, zoomControl.superview === titleBar {
+            titleBar.addSubview(zoomControl, positioned: .above, relativeTo: nil)
+        }
+        let reservedZoomWidth = (zoomShown && abs(zoom - 1) >= 0.001) ? TileZoomControl.percentWidth(scale: ChromeText.scale) : 0
+        let machineWidth = machineControl.isHidden ? 0 : min(machineControl.fittedWidth, max(0, width - 42 - reservedZoomWidth))
+        machineControl.frame = TileTitleBar.machineControlFrame(width: width, zoomControlWidth: reservedZoomWidth, controlWidth: machineWidth) ?? .zero
+        let trailing = (reservedZoomWidth > 0 ? reservedZoomWidth + 4 : 0) + (machineWidth > 0 ? machineWidth + 4 : 0)
         let status = statusLabel.isHidden ? 0 : min(statusLabel.fittingSize.width, max(0, width / 3))
         let line = Self.line(15, scale: ChromeText.scale)
         statusLabel.frame = NSRect(x: width - 32 - trailing - status, y: line.y, width: status, height: line.height)
@@ -858,21 +867,50 @@ final class TileFrameView: NSView {
 
     // MARK: Move / resize
 
-    /// The bottom-right corner: drag resizes, ⌥-drag resizes keeping the tile's proportions;
-    /// neither changes the content's zoom. 16 points in (at least the handle's half on screen),
-    /// and past the corner as far as the handle the canvas draws for a selected tile
-    /// (`TileHandles`) reaches, selected or not, inside a group or not: a drag starting just
-    /// outside the corner still resizes.
-    private var resizeGrip: NSRect {
+    /// Four-corner resize grips: dragging any corner anchors the opposite corner; ⌥-drag keeps
+    /// proportions; neither changes content zoom. Top corners stay compact so the close button and
+    /// title-bar drag keep priority.
+    private func resizeGrip(for corner: ResizeCorner) -> NSRect {
         let perScreenPoint = convert(NSSize(width: 1, height: 1), from: nil).width
         let reach = TileHandles.reach * perScreenPoint
         let inside = min(max(16, reach), bounds.width / 2, bounds.height / 2)
-        return NSRect(x: bounds.width - inside, y: bounds.height - inside, width: inside + reach, height: inside + reach)
+        let topInside = min(max(10, reach), bounds.width / 4, Self.titleHeight / 2)
+        return switch corner {
+        case .bottomRight:
+            NSRect(x: bounds.width - inside, y: bounds.height - inside, width: inside + reach, height: inside + reach)
+        case .bottomLeft:
+            NSRect(x: -reach, y: bounds.height - inside, width: inside + reach, height: inside + reach)
+        case .topLeft:
+            NSRect(x: -reach, y: -reach, width: topInside + reach, height: topInside + reach)
+        case .topRight:
+            NSRect(x: bounds.width - topInside, y: -reach, width: topInside + reach, height: topInside + reach)
+        }
+    }
+
+    private func resizeCorner(at local: NSPoint) -> ResizeCorner? {
+        for corner in [ResizeCorner.bottomRight, .bottomLeft, .topLeft, .topRight] {
+            if corner == .topRight, interactiveChrome, closeButton.frame.contains(local) { continue }
+            if resizeGrip(for: corner).contains(local) { return corner }
+        }
+        return nil
+    }
+
+    private static func resizeCursor(for corner: ResizeCorner) -> NSCursor {
+        if #available(macOS 15.0, *) {
+            return switch corner {
+            case .topLeft, .bottomRight: .frameResize(position: .topLeft, directions: .all)
+            case .topRight, .bottomLeft: .frameResize(position: .topRight, directions: .all)
+            }
+        }
+        return .crosshair
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         let local = convert(point, from: superview)
-        if resizeGrip.contains(local) { return self }
+        if interactiveChrome, closeButton.superview === titleBar, closeButton.frame.contains(local) {
+            return closeButton
+        }
+        if resizeCorner(at: local) != nil { return self }
         // A zoomed-out card is one handle: click selects, drag moves, double-click focuses.
         if !isLive || zoomedOut, bounds.contains(local) { return self }
         if TileTitleBar.part(at: local, width: bounds.width, zoomControlWidth: zoomControl.isHidden ? 0 : zoomControl.frame.width,
@@ -881,8 +919,8 @@ final class TileFrameView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        if resizeGrip.contains(convert(event.locationInWindow, from: nil)) {
-            resizeStart = (event.locationInWindow, frame, event.modifierFlags.contains(.option))
+        if let corner = resizeCorner(at: convert(event.locationInWindow, from: nil)) {
+            resizeStart = (event.locationInWindow, frame, event.modifierFlags.contains(.option), corner)
         } else {
             moving = true
             onMoveBegan?(event)
@@ -895,15 +933,25 @@ final class TileFrameView: NSView {
         let perPoint = superview.convert(NSSize(width: 1, height: 1), from: nil).width
         let dx = (event.locationInWindow.x - start.mouse.x) * perPoint
         let dy = (start.mouse.y - event.locationInWindow.y) * perPoint
+        let isLeft = start.corner == .topLeft || start.corner == .bottomLeft
+        let isTop = start.corner == .topLeft || start.corner == .topRight
+        let sx = isLeft ? -dx : dx
+        let sy = isTop ? -dy : dy
         let w = start.frame.width, h = start.frame.height
         let minimum = NSSize(width: 160, height: 80 + Self.titleHeight)
+        let finalW: CGFloat
+        let finalH: CGFloat
         if start.proportional {
-            // The drag projected on the diagonal: the tile keeps its proportions.
-            let ratio = max(((w + dx) * w + (h + dy) * h) / max(w * w + h * h, 1), minimum.width / max(w, 1), minimum.height / max(h, 1))
-            setFrameSize(NSSize(width: w * ratio, height: h * ratio))
+            let ratio = max(((w + sx) * w + (h + sy) * h) / max(w * w + h * h, 1), minimum.width / max(w, 1), minimum.height / max(h, 1))
+            finalW = w * ratio
+            finalH = h * ratio
         } else {
-            setFrameSize(NSSize(width: max(minimum.width, w + dx), height: max(minimum.height, h + dy)))
+            finalW = max(minimum.width, w + sx)
+            finalH = max(minimum.height, h + sy)
         }
+        let newX = isLeft ? start.frame.maxX - finalW : start.frame.minX
+        let newY = isTop ? start.frame.maxY - finalH : start.frame.minY
+        frame = NSRect(x: newX, y: newY, width: finalW, height: finalH)
         onResizing?()
     }
 
@@ -920,7 +968,9 @@ final class TileFrameView: NSView {
     override func menu(for event: NSEvent) -> NSMenu? { onMenu?(event) }
 
     override func resetCursorRects() {
-        addCursorRect(resizeGrip, cursor: .crosshair)
+        for corner in [ResizeCorner.bottomRight, .bottomLeft, .topLeft, .topRight] {
+            addCursorRect(resizeGrip(for: corner), cursor: Self.resizeCursor(for: corner))
+        }
         addCursorRect(titleBar.frame, cursor: .openHand)
     }
 }
@@ -973,6 +1023,8 @@ private final class TileZoomControl: NSView {
 
     override init(frame: NSRect) {
         super.init(frame: frame)
+        wantsLayer = true
+        layer?.cornerRadius = 5
         for (button, symbol, label, tip) in [(minus, "minus", "Zoom content out", "Zoom Content Out (⌃⌘-)"), (plus, "plus", "Zoom content in", "Zoom Content In (⌃⌘=)")] {
             button.isBordered = false
             button.refusesFirstResponder = true
@@ -1010,8 +1062,28 @@ private final class TileZoomControl: NSView {
         needsLayout = true
     }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyPillStyle()
+    }
+
+    private func applyPillStyle() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            if expanded {
+                layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+                layer?.borderWidth = 1
+                layer?.borderColor = NSColor.separatorColor.cgColor
+            } else {
+                layer?.backgroundColor = nil
+                layer?.borderWidth = 0
+                layer?.borderColor = nil
+            }
+        }
+    }
+
     func show(zoom: Double, expanded: Bool, canZoomOut: Bool, canZoomIn: Bool) {
         self.expanded = expanded
+        applyPillStyle()
         let text = ObjectZoom.percent(zoom)
         percent.attributedTitle = NSAttributedString(string: text, attributes: [.font: ChromeText.font(TileFrameView.zoomLabelFont), .foregroundColor: NSColor.secondaryLabelColor])
         percent.setAccessibilityLabel("Content zoom \(text), reset to 100%")
