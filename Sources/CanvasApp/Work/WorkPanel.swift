@@ -2,55 +2,21 @@ import AppKit
 import AVFoundation
 import CanvasCore
 
-/// Docked, resizable Work & Running Jobs side panel (Tim's `work_panel.rs` + `work_feed.rs` v1 protocol).
-/// Single opaque/translucent surface layer (no nested `NSVisualEffectView` backdrop passes).
+/// Docked, resizable Work & Running Jobs side panel driven strictly by `WorkPanelState`.
+/// Uses an opaque `NSColor.windowBackgroundColor` surface and explicit full-width constraints
+/// so cards never shrink, right-align, drift apart, or bleed canvas dots through.
 @MainActor
 final class WorkPanel: NSView {
-    enum Side: String {
-        case right
-        case left
-    }
-
-    struct BoardSnapshot {
-        let boardKey: String
-        let boardTitle: String
-        let isCurrent: Bool
-        let needsYou: [NeedsRow]
-        let agents: [AgentRow]
-    }
-
-    struct NeedsRow {
-        let key: String
-        let boardKey: String
-        let boardTitle: String
-        let isCurrentBoard: Bool
-        let objectID: ObjectID
-        let title: String
-        let message: String
-        let reason: NeedsYouItem.Reason
-        let options: [QuestionSpec.Option]
-        let askConfidence: Bool
-        let isQuestion: Bool
-        let isBlockedTerminal: Bool
-    }
-
-    struct AgentRow {
-        let key: String
-        let boardKey: String
-        let boardTitle: String
-        let isCurrentBoard: Bool
-        let objectID: ObjectID
-        let title: String
-        let state: LifecycleState
-        let detail: String
-        let since: Date?
-    }
-
-    // Callbacks
+    // Effect callbacks
     var onClose: (() -> Void)?
+    var onStartFeeds: ((_ generation: UInt64) -> Void)?
+    var onStopFeeds: (() -> Void)?
     var onRefresh: (() -> Void)?
-    var onLayoutChange: ((_ side: Side, _ width: CGFloat) -> Void)?
+    var onReturnFocusToCanvas: (() -> Void)?
+    var onLayoutChange: ((_ side: WorkPanelState.Side, _ width: CGFloat) -> Void)?
     var onJumpToTile: ((_ boardKey: String, _ objectID: ObjectID) -> Void)?
+    var onOpenURL: ((_ url: String) -> Void)?
+    var onCopyText: ((_ text: String) -> Void)?
     var onAnswerQuestion: ((_ boardKey: String, _ objectID: ObjectID, _ option: String?, _ note: String?) -> Void)?
     var onDismissQuestion: ((_ boardKey: String, _ objectID: ObjectID) -> Void)?
     var onSendReply: ((_ boardKey: String, _ terminalID: ObjectID, _ text: String) -> Void)?
@@ -62,21 +28,13 @@ final class WorkPanel: NSView {
     private static let defaultsSideKey = "workPanel.side"
     private static let defaultsWidthKey = "workPanel.width"
     private static let defaultsFoldedKey = "workPanel.foldedSections"
-    private static let defaultWidth: CGFloat = 320
-    static let minWidth: CGFloat = 280
-    static let maxWidth: CGFloat = 640
+    private static let defaultsOpenKey = "workPanel.open"
 
-    private(set) var side: Side
-    private(set) var panelWidth: CGFloat
-    private var foldedSections: Set<String>
-    private var expandedRows: Set<String> = []
-    private var pickedAskOptions: [String: String] = [:]
-    private var askNoteDrafts: [String: String] = [:]
-    private var pendingActions: Set<String> = []
-    private var actionErrors: [String: String] = [:]
+    private(set) var state: WorkPanelState
 
-    private var boardSnapshots: [BoardSnapshot] = []
-    private var feedSnapshot = WorkFeedSnapshot()
+    var side: WorkPanelState.Side { state.side }
+    var panelWidth: CGFloat { CGFloat(state.width) }
+    var isOpen: Bool { state.isOpen }
 
     // Thumbnail LRU cache (max 64)
     private var thumbCache: [String: NSImage] = [:]
@@ -87,6 +45,7 @@ final class WorkPanel: NSView {
     private let header = NSView()
     private let headerDivider = NSView()
     private let titleLabel = NSTextField(labelWithString: "Work")
+    private let hintBadgeBox = NSView()
     private let hintBadge = NSTextField(labelWithString: "H")
     private let flipButton = NSButton()
     private let refreshButton = NSButton()
@@ -94,33 +53,238 @@ final class WorkPanel: NSView {
     private let borderLine = NSView()
     private let resizeHandle = ResizeEdgeView()
     private let scroll = NSScrollView()
+    private let docView = FlippedDocumentView()
     private let contentStack = NSStackView()
+    private var edgeConstraints: [NSLayoutConstraint] = []
 
-    override init(frame frameRect: NSRect) {
-        let defaults = UserDefaults.standard
-        side = defaults.string(forKey: Self.defaultsSideKey).flatMap(Side.init(rawValue:)) ?? .right
-        let savedWidth = CGFloat(defaults.double(forKey: Self.defaultsWidthKey))
-        panelWidth = savedWidth >= Self.minWidth ? min(savedWidth, Self.maxWidth) : Self.defaultWidth
-        foldedSections = Set(defaults.stringArray(forKey: Self.defaultsFoldedKey) ?? [])
+    // Tracked for deterministic layout assertions in tests
+    private var sectionCards: [String: NSView] = [:]
+    private var rowViews: [String: NSView] = [:]
+
+    init(frame frameRect: NSRect = .zero, persistPreferences: Bool = true) {
+        self.persistPreferences = persistPreferences
+        if persistPreferences {
+            let defaults = UserDefaults.standard
+            let savedSide = defaults.string(forKey: Self.defaultsSideKey).flatMap(WorkPanelState.Side.init(rawValue:)) ?? .right
+            let savedWidth = defaults.double(forKey: Self.defaultsWidthKey)
+            let width = savedWidth >= WorkPanelState.minWidth ? savedWidth : WorkPanelState.defaultWidth
+            let folded = Set(defaults.stringArray(forKey: Self.defaultsFoldedKey) ?? [])
+            self.state = WorkPanelState(isOpen: false, side: savedSide, width: width, foldedSections: folded)
+        } else {
+            self.state = WorkPanelState(isOpen: false, side: .right, width: WorkPanelState.defaultWidth, foldedSections: [])
+        }
         super.init(frame: frameRect)
         wantsLayer = true
         buildUI()
         applyColors()
     }
 
+    private let persistPreferences: Bool
+
     required init?(coder: NSCoder) { fatalError("unused") }
+
+    override var acceptsFirstResponder: Bool { true }
+
+    static func savedOpenPreference() -> Bool {
+        UserDefaults.standard.bool(forKey: defaultsOpenKey)
+    }
+
+    // MARK: - Event Dispatch
+
+    @discardableResult
+    func dispatch(_ event: WorkPanelEvent, now: Date = Date()) -> [WorkPanelEffect] {
+        let prevSide = state.side
+        let prevWidth = state.width
+        let effects = state.handle(event, now: now)
+        if state.side != prevSide || state.width != prevWidth {
+            placeSideEdgeConstraints()
+            onLayoutChange?(state.side, CGFloat(state.width))
+        }
+        rebuild()
+        for effect in effects {
+            execute(effect)
+        }
+        return effects
+    }
+
+    private func execute(_ effect: WorkPanelEffect) {
+        switch effect {
+        case .startFeedRunner(let generation):
+            onStartFeeds?(generation)
+        case .stopFeedRunner:
+            onStopFeeds?()
+        case .refreshFeeds:
+            onRefresh?()
+        case .returnFocusToCanvas:
+            onReturnFocusToCanvas?()
+            onClose?()
+        case .focusPanelView:
+            window?.makeFirstResponder(self)
+        case .jumpToTile(let boardKey, let objectID):
+            onJumpToTile?(boardKey, objectID)
+        case .openURL(let url):
+            if let u = URL(string: url) {
+                if let onOpenURL { onOpenURL(url) } else { NSWorkspace.shared.open(u) }
+            }
+        case .copyText(let text):
+            if let onCopyText {
+                onCopyText(text)
+            } else {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+            }
+        case .answerQuestion(let boardKey, let objectID, let option, let note):
+            onAnswerQuestion?(boardKey, objectID, option, note)
+        case .dismissQuestion(let boardKey, let objectID):
+            onDismissQuestion?(boardKey, objectID)
+        case .sendReply(let boardKey, let terminalID, let text):
+            onSendReply?(boardKey, terminalID, text)
+        case .runAction(let ticket, let rowKey, let feed, let command):
+            Task { [weak self] in
+                guard let self else { return }
+                let res = await self.onRunAction?(feed, command) ?? .failure(WorkFeedError("Work runner unavailable"))
+                self.dispatch(.actionCompleted(ticket: ticket, rowKey: rowKey, result: res))
+            }
+        case .persistPreferences(let open, let side, let width, let foldedSections):
+            guard persistPreferences else { return }
+            let d = UserDefaults.standard
+            d.set(open, forKey: Self.defaultsOpenKey)
+            d.set(side.rawValue, forKey: Self.defaultsSideKey)
+            d.set(width, forKey: Self.defaultsWidthKey)
+            d.set(foldedSections, forKey: Self.defaultsFoldedKey)
+        }
+    }
+
+    // MARK: - Public API
+
+    func setOpen(_ open: Bool) {
+        dispatch(open ? .open : .close)
+    }
+
+    func updateBoards(_ boards: [WorkBoardInput]) {
+        dispatch(.boardsUpdated(boards))
+    }
+
+    func receiveFeed(generation: UInt64, snapshot: WorkFeedSnapshot) {
+        dispatch(.feedUpdated(generation: generation, snapshot: snapshot))
+    }
+
+    func badgeSummary() -> (count: Int, tone: NSColor?) {
+        let summary = state.badgeSummary()
+        let tone: NSColor? = switch summary.highestState {
+        case .needsYou: .systemOrange
+        case .failed: .systemRed
+        case .working: .systemBlue
+        case .done, .ready: .systemGreen
+        case .waiting, .idle, .none: nil
+        }
+        return (summary.count, tone)
+    }
+
+    // MARK: - Inspection Helpers (Tests)
+
+    func sectionCardFrames() -> [(id: String, frame: NSRect)] {
+        sectionCards.compactMap { id, view in
+            guard view.superview != nil else { return nil }
+            let rect = view.convert(view.bounds, to: scroll.contentView)
+            return (id, rect)
+        }.sorted { $0.frame.minY < $1.frame.minY }
+    }
+
+    func rowFrames() -> [(key: String, sectionID: String, frame: NSRect)] {
+        var out: [(key: String, sectionID: String, frame: NSRect)] = []
+        for line in state.lines {
+            if case .row(let row) = line, let view = rowViews[row.key], view.superview != nil {
+                let rect = view.convert(view.bounds, to: scroll.contentView)
+                out.append((row.key, row.sectionID, rect))
+            }
+        }
+        return out
+    }
+
+    func headerBadgeFrames() -> (title: NSRect, box: NSRect, label: NSRect) {
+        (
+            titleLabel.convert(titleLabel.bounds, to: header),
+            hintBadgeBox.convert(hintBadgeBox.bounds, to: header),
+            hintBadge.convert(hintBadge.bounds, to: header)
+        )
+    }
+
+    func isOpaqueSurface() -> Bool {
+        guard let bg = layer?.backgroundColor else { return false }
+        return bg.alpha >= 0.99 && scroll.drawsBackground && scroll.backgroundColor.alphaComponent >= 0.99
+    }
+
+    // MARK: - Keyboard Navigation
+
+    override func keyDown(with event: NSEvent) {
+        if let editor = window?.firstResponder as? NSText, editor.isDescendant(of: self) {
+            super.keyDown(with: event)
+            return
+        }
+        let mods = event.modifierFlags.intersection([.command, .control, .option])
+        guard mods.isEmpty else {
+            super.keyDown(with: event)
+            return
+        }
+        let shift = event.modifierFlags.contains(.shift)
+        switch event.keyCode {
+        case 125: dispatch(.moveHighlight(delta: 1))   // ↓
+        case 126: dispatch(.moveHighlight(delta: -1))  // ↑
+        case 123: dispatch(.fold(true))                // ←
+        case 124: dispatch(.fold(false))               // →
+        case 36, 76: dispatch(.activate)               // Return / Enter
+        case 48: dispatch(.stepButton(backward: shift)) // Tab / ⇧Tab
+        case 53: dispatch(.escape)                     // Esc
+        default:
+            guard let chars = event.charactersIgnoringModifiers?.lowercased(), !chars.isEmpty else {
+                super.keyDown(with: event)
+                return
+            }
+            if case .answering = state.focus, let ch = chars.first, let num = Int(String(ch)), (1...9).contains(num) {
+                dispatch(.pickOption(num))
+                return
+            }
+            switch chars {
+            case "j": dispatch(.moveHighlight(delta: 1))
+            case "k": dispatch(.moveHighlight(delta: -1))
+            case "a": dispatch(.startAnswer)
+            case "h": dispatch(.toggle)
+            default: super.keyDown(with: event)
+            }
+        }
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        dispatch(.focusPanel)
+        return true
+    }
+
+    override func resignFirstResponder() -> Bool {
+        if case .panel = state.focus {
+            dispatch(.blurPanel)
+        }
+        return true
+    }
+
+    // MARK: - UI Setup
 
     private func buildUI() {
         header.translatesAutoresizingMaskIntoConstraints = false
+        header.wantsLayer = true
         titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        hintBadgeBox.wantsLayer = true
+        hintBadgeBox.layer?.cornerRadius = 4.5
+        hintBadgeBox.layer?.borderWidth = 1
+        hintBadgeBox.translatesAutoresizingMaskIntoConstraints = false
 
         hintBadge.font = .monospacedSystemFont(ofSize: 10, weight: .semibold)
         hintBadge.textColor = .secondaryLabelColor
         hintBadge.alignment = .center
-        hintBadge.wantsLayer = true
-        hintBadge.layer?.cornerRadius = 4
         hintBadge.translatesAutoresizingMaskIntoConstraints = false
+        hintBadgeBox.addSubview(hintBadge)
 
         configureIconButton(flipButton, symbol: "arrow.left.arrow.right", tooltip: "Move panel left/right", action: #selector(flipSideClicked))
         configureIconButton(refreshButton, symbol: "arrow.clockwise", tooltip: "Refresh feeds", action: #selector(refreshClicked))
@@ -130,7 +294,7 @@ final class WorkPanel: NSView {
         headerDivider.translatesAutoresizingMaskIntoConstraints = false
 
         header.addSubview(titleLabel)
-        header.addSubview(hintBadge)
+        header.addSubview(hintBadgeBox)
         header.addSubview(flipButton)
         header.addSubview(refreshButton)
         header.addSubview(closeButton)
@@ -142,26 +306,29 @@ final class WorkPanel: NSView {
         resizeHandle.translatesAutoresizingMaskIntoConstraints = false
         resizeHandle.onDragDelta = { [weak self] dx in
             guard let self else { return }
-            let delta = self.side == .right ? -dx : dx
-            self.setWidth(self.panelWidth + delta)
+            let delta = self.state.side == .right ? -dx : dx
+            self.dispatch(.setWidth(self.state.width + Double(delta)))
         }
         resizeHandle.onDoubleClick = { [weak self] in
-            self?.setWidth(Self.defaultWidth)
+            self?.dispatch(.setWidth(WorkPanelState.defaultWidth))
         }
 
-        scroll.drawsBackground = false
+        scroll.drawsBackground = true
+        scroll.backgroundColor = .windowBackgroundColor
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.scrollerStyle = .overlay
         scroll.translatesAutoresizingMaskIntoConstraints = false
 
-        let docView = FlippedStackContainer()
+        docView.wantsLayer = true
         docView.translatesAutoresizingMaskIntoConstraints = false
         contentStack.orientation = .vertical
         contentStack.alignment = .width
+        contentStack.distribution = .fill
         contentStack.spacing = 8
-        contentStack.edgeInsets = NSEdgeInsets(top: 8, left: 8, bottom: 16, right: 8)
+        contentStack.edgeInsets = NSEdgeInsets(top: 8, left: 8, bottom: 12, right: 8)
         contentStack.translatesAutoresizingMaskIntoConstraints = false
+        contentStack.setHuggingPriority(.required, for: .vertical)
         docView.addSubview(contentStack)
         scroll.documentView = docView
 
@@ -178,10 +345,12 @@ final class WorkPanel: NSView {
 
             titleLabel.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 12),
             titleLabel.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-            hintBadge.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 6),
-            hintBadge.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-            hintBadge.widthAnchor.constraint(equalToConstant: 18),
-            hintBadge.heightAnchor.constraint(equalToConstant: 16),
+            hintBadgeBox.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 8),
+            hintBadgeBox.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+            hintBadgeBox.widthAnchor.constraint(greaterThanOrEqualToConstant: 20),
+            hintBadgeBox.heightAnchor.constraint(equalToConstant: 18),
+            hintBadge.centerXAnchor.constraint(equalTo: hintBadgeBox.centerXAnchor),
+            hintBadge.centerYAnchor.constraint(equalTo: hintBadgeBox.centerYAnchor),
 
             closeButton.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -8),
             closeButton.centerYAnchor.constraint(equalTo: header.centerYAnchor),
@@ -200,11 +369,14 @@ final class WorkPanel: NSView {
             scroll.topAnchor.constraint(equalTo: header.bottomAnchor),
             scroll.bottomAnchor.constraint(equalTo: bottomAnchor),
 
+            docView.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+            docView.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+            docView.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+
             contentStack.leadingAnchor.constraint(equalTo: docView.leadingAnchor),
             contentStack.trailingAnchor.constraint(equalTo: docView.trailingAnchor),
             contentStack.topAnchor.constraint(equalTo: docView.topAnchor),
             contentStack.bottomAnchor.constraint(equalTo: docView.bottomAnchor),
-            docView.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
 
             borderLine.topAnchor.constraint(equalTo: topAnchor),
             borderLine.bottomAnchor.constraint(equalTo: bottomAnchor),
@@ -217,11 +389,9 @@ final class WorkPanel: NSView {
         placeSideEdgeConstraints()
     }
 
-    private var edgeConstraints: [NSLayoutConstraint] = []
-
     private func placeSideEdgeConstraints() {
         NSLayoutConstraint.deactivate(edgeConstraints)
-        if side == .right {
+        if state.side == .right {
             edgeConstraints = [
                 borderLine.leadingAnchor.constraint(equalTo: leadingAnchor),
                 resizeHandle.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -257,192 +427,132 @@ final class WorkPanel: NSView {
     }
 
     private func applyColors() {
+        scroll.backgroundColor = .windowBackgroundColor
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.96).cgColor
+            layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+            header.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+            docView.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
             borderLine.layer?.backgroundColor = NSColor.separatorColor.cgColor
             headerDivider.layer?.backgroundColor = NSColor.separatorColor.cgColor
-            hintBadge.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
+            hintBadgeBox.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
+            hintBadgeBox.layer?.borderColor = NSColor.separatorColor.cgColor
         }
     }
 
-    func setWidth(_ width: CGFloat) {
-        let clamped = min(Self.maxWidth, max(Self.minWidth, width))
-        guard clamped != panelWidth else { return }
-        panelWidth = clamped
-        UserDefaults.standard.set(Double(clamped), forKey: Self.defaultsWidthKey)
-        onLayoutChange?(side, panelWidth)
-    }
-
     @objc private func flipSideClicked() {
-        side = side == .right ? .left : .right
-        UserDefaults.standard.set(side.rawValue, forKey: Self.defaultsSideKey)
-        placeSideEdgeConstraints()
-        onLayoutChange?(side, panelWidth)
+        dispatch(.setSide(state.side == .right ? .left : .right))
     }
 
-    @objc private func refreshClicked() { onRefresh?() }
-    @objc private func closeClicked() { onClose?() }
+    @objc private func refreshClicked() { dispatch(.refreshRequested) }
+    @objc private func closeClicked() { dispatch(.close) }
 
-    func update(boards: [BoardSnapshot], feeds: WorkFeedSnapshot? = nil) {
-        boardSnapshots = boards
-        if let feeds { feedSnapshot = feeds }
-        rebuild()
-    }
-
-    func badgeSummary() -> (count: Int, tone: NSColor?) {
-        let needsCount = boardSnapshots.reduce(0) { $0 + $1.needsYou.count }
-        let blocked = boardSnapshots.contains { $0.needsYou.contains { $0.reason == .blocked } }
-        let asks = boardSnapshots.contains { $0.needsYou.contains { $0.reason == .question } }
-        let marked = boardSnapshots.contains { $0.needsYou.contains { $0.reason == .marked } }
-        let jobItems = feedSnapshot.results.flatMap(\.sections).filter { $0.id != "pull_requests" }.flatMap(\.items)
-        let activeJobs = jobItems.filter { $0.state == .needsYou || $0.state == .failed || $0.state == .working }.count
-        let failedJob = jobItems.contains { $0.state == .failed }
-        let workingJob = jobItems.contains { $0.state == .working }
-        let total = needsCount + activeJobs
-        let tone: NSColor? = blocked ? .systemOrange : failedJob ? .systemRed : asks ? .systemPurple : marked ? .systemPink : workingJob ? .systemBlue : (total > 0 ? .systemGreen : nil)
-        return (total, tone)
-    }
-
-    // MARK: - Rebuild
+    // MARK: - Rebuild from WorkPanelState.lines
 
     private func rebuild() {
         for view in contentStack.arrangedSubviews {
             contentStack.removeArrangedSubview(view)
             view.removeFromSuperview()
         }
+        sectionCards.removeAll()
+        rowViews.removeAll()
 
-        if let configError = feedSnapshot.configError {
-            let banner = makeNoticeBanner(text: configError, tone: .systemOrange)
-            contentStack.addArrangedSubview(banner)
-        }
+        let hasCustomFeeds = state.feedSnapshot.results.contains { !$0.feed.isBuiltInPulls }
 
-        // 1. Needs You across all open boards
-        let allNeeds = boardSnapshots.flatMap(\.needsYou)
-        contentStack.addArrangedSubview(makeSection(id: "needs_you", title: "Needs You", count: allNeeds.count, error: nil) { body in
-            if allNeeds.isEmpty {
-                body.addArrangedSubview(self.makeEmptyLabel("Nothing waiting on you."))
-            } else {
-                for row in allNeeds {
-                    body.addArrangedSubview(self.makeNeedsRow(row))
+        var idx = 0
+        while idx < state.lines.count {
+            let line = state.lines[idx]
+            switch line {
+            case .problem(let text):
+                let banner = makeNoticeBanner(text: text, tone: .systemOrange)
+                contentStack.addArrangedSubview(banner)
+                banner.widthAnchor.constraint(equalTo: contentStack.widthAnchor, constant: -16).isActive = true
+                idx += 1
+
+            case .head(let head):
+                var rows: [WorkDisplayRow] = []
+                idx += 1
+                while idx < state.lines.count, case .row(let row) = state.lines[idx] {
+                    rows.append(row)
+                    idx += 1
                 }
-            }
-        })
+                let card = makeSectionCard(head: head, rows: rows, hasCustomFeeds: hasCustomFeeds)
+                sectionCards[head.id] = card
+                contentStack.addArrangedSubview(card)
+                card.widthAnchor.constraint(equalTo: contentStack.widthAnchor, constant: -16).isActive = true
 
-        // 2. Custom work.json sections (Running Jobs, etc.)
-        let nonPRResults = feedSnapshot.results.filter { !$0.feed.isBuiltInPulls }
-        var hasCustomFeeds = false
-        for result in nonPRResults {
-            hasCustomFeeds = true
-            if result.sections.isEmpty {
-                let err = result.error
-                let title = (result.feed.run.first ?? "Feed")
-                contentStack.addArrangedSubview(makeSection(id: "feed:\(title)", title: title, count: 0, error: err) { body in
-                    body.addArrangedSubview(self.makeEmptyLabel(err ?? "Loading…"))
-                })
-                continue
-            }
-            for section in result.sections {
-                let secErr = section.error ?? result.error
-                contentStack.addArrangedSubview(makeSection(id: "sec:\(section.id)", title: section.title, count: section.total, error: secErr) { body in
-                    if section.items.isEmpty {
-                        body.addArrangedSubview(self.makeEmptyLabel(secErr ?? "No items."))
-                    } else {
-                        for item in section.items {
-                            self.appendWorkItem(item, feed: result.feed.run, depth: 0, into: body)
-                        }
-                    }
-                })
+            case .row:
+                idx += 1
             }
         }
-
-        // 3. Agents across all open boards (waiting longest first, idle last)
-        let allAgents = boardSnapshots.flatMap(\.agents).sorted { lhs, rhs in
-            let lRank = agentRank(lhs.state), rRank = agentRank(rhs.state)
-            if lRank != rRank { return lRank < rRank }
-            if let ls = lhs.since, let rs = rhs.since, ls != rs { return ls < rs }
-            return lhs.title < rhs.title
-        }
-        contentStack.addArrangedSubview(makeSection(id: "agents", title: "Agents", count: allAgents.count, error: nil) { body in
-            if allAgents.isEmpty {
-                body.addArrangedSubview(self.makeEmptyLabel("No active agents."))
-            } else {
-                for agent in allAgents {
-                    body.addArrangedSubview(self.makeAgentRow(agent))
-                }
-            }
-        })
-
-        // 4. Built-in gh Pull Requests fallback (only when work.json has no custom feeds)
-        if !hasCustomFeeds, let prResult = feedSnapshot.results.first(where: { $0.feed.isBuiltInPulls }) {
-            let section = prResult.sections.first
-            let items = section?.items ?? []
-            let count = section?.total ?? items.count
-            contentStack.addArrangedSubview(makeSection(id: "pull_requests", title: "Pull Requests", count: count, error: prResult.error) { body in
-                if items.isEmpty {
-                    body.addArrangedSubview(self.makeEmptyLabel(prResult.error ?? "No open pull requests."))
-                } else {
-                    for item in items {
-                        self.appendWorkItem(item, feed: prResult.feed.run, depth: 0, into: body)
-                    }
-                }
-            })
-        }
+        contentStack.needsLayout = true
+        docView.needsLayout = true
     }
 
-    private func agentRank(_ state: LifecycleState) -> Int {
-        switch state {
-        case .blocked: 0
-        case .working: 1
-        case .done: 2
-        case .idle, .unknown: 3
-        }
-    }
-
-    // MARK: - Section & Row Builders
-
-    private func makeSection(id: String, title: String, count: Int, error: String?, populate: (NSStackView) -> Void) -> NSView {
-        let folded = foldedSections.contains(id)
+    private func makeSectionCard(head: WorkSectionHeader, rows: [WorkDisplayRow], hasCustomFeeds: Bool) -> NSView {
         let card = NSView()
+        card.translatesAutoresizingMaskIntoConstraints = false
         card.wantsLayer = true
         card.layer?.cornerRadius = 9
-        card.layer?.borderWidth = 1
+        card.layer?.borderWidth = (head.folded && state.highlightedKey == "head:\(head.id)") ? 1.5 : 1
+        card.layer?.masksToBounds = true
         effectiveAppearance.performAsCurrentDrawingAppearance {
             card.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
-            card.layer?.borderColor = NSColor.separatorColor.cgColor
+            card.layer?.borderColor = (head.folded && state.highlightedKey == "head:\(head.id)")
+                ? NSColor.controlAccentColor.cgColor
+                : NSColor.separatorColor.cgColor
         }
 
-        let headerBtn = SectionHeaderButton(title: title, count: count, folded: folded, hasError: error != nil) { [weak self] in
-            guard let self else { return }
-            if self.foldedSections.contains(id) {
-                self.foldedSections.remove(id)
-            } else {
-                self.foldedSections.insert(id)
-            }
-            UserDefaults.standard.set(Array(self.foldedSections), forKey: Self.defaultsFoldedKey)
-            self.rebuild()
+        let headerView = SectionHeaderButton(
+            title: head.title,
+            count: head.count,
+            folded: head.folded,
+            hasError: head.error != nil,
+            highlighted: head.folded && state.highlightedKey == "head:\(head.id)"
+        ) { [weak self] in
+            self?.dispatch(.toggleSectionFold(head.id))
         }
-        headerBtn.translatesAutoresizingMaskIntoConstraints = false
+        headerView.translatesAutoresizingMaskIntoConstraints = false
 
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .width
+        stack.distribution = .fill
         stack.spacing = 0
         stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.addArrangedSubview(headerBtn)
+        func appendFullWidth(_ view: NSView) {
+            stack.addArrangedSubview(view)
+            view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
+        appendFullWidth(headerView)
 
-        if !folded {
-            if let error, !error.isEmpty {
-                stack.addArrangedSubview(makeDivider())
-                let errRow = makeNoticeBanner(text: error, tone: .systemOrange)
-                stack.addArrangedSubview(errRow)
+        if !head.folded {
+            if let error = head.error, !error.isEmpty {
+                appendFullWidth(makeDivider())
+                appendFullWidth(makeNoticeBanner(text: error, tone: .systemOrange))
             }
-            let body = NSStackView()
-            body.orientation = .vertical
-            body.alignment = .width
-            body.spacing = 0
-            populate(body)
-            stack.addArrangedSubview(makeDivider())
-            stack.addArrangedSubview(body)
+            appendFullWidth(makeDivider())
+            if rows.isEmpty {
+                let emptyText: String
+                switch head.id {
+                case "needs_you": emptyText = "Nothing waiting on you."
+                case "agents": emptyText = "No active agents."
+                case "pull_requests", "sec:pull_requests":
+                    emptyText = hasCustomFeeds
+                        ? "No open pull requests."
+                        : "No open pull requests. Add ~/.config/easl/work.json for custom jobs."
+                default: emptyText = head.error ?? "No items."
+                }
+                appendFullWidth(makeEmptyLabel(emptyText))
+            } else {
+                for (rIdx, row) in rows.enumerated() {
+                    if rIdx > 0 {
+                        appendFullWidth(makeDivider())
+                    }
+                    let rv = makeRowView(row)
+                    rowViews[row.key] = rv
+                    appendFullWidth(rv)
+                }
+            }
         }
 
         card.addSubview(stack)
@@ -455,275 +565,220 @@ final class WorkPanel: NSView {
         return card
     }
 
-    private func makeNeedsRow(_ row: NeedsRow) -> NSView {
-        let expanded = expandedRows.contains(row.key)
-        let color: NSColor = switch row.reason {
-        case .blocked: .systemOrange
-        case .question: .systemPurple
-        case .marked: .systemPink
-        case .done: .systemGreen
-        }
+    private func makeRowView(_ row: WorkDisplayRow) -> NSView {
+        let isHighlighted = state.highlightedKey == row.key
+        let focusedBtnIdx: Int? = (state.highlightedKey == row.key) ? state.focusedButtonIndex : nil
+        let depth: Int
+        if case .feedItem(_, _, let d, _) = row.kind { depth = d } else { depth = 0 }
+
+        let leftInset = CGFloat(10 + depth * 12)
+        let rightInset: CGFloat = 10
         let vStack = NSStackView()
         vStack.orientation = .vertical
-        vStack.alignment = .width
-        vStack.spacing = 5
-        vStack.edgeInsets = NSEdgeInsets(top: 7, left: 9, bottom: 7, right: 9)
-
-        let topLine = makeRowTop(dotColor: color, title: row.title, rightText: row.isCurrentBoard ? nil : row.boardTitle)
-        vStack.addArrangedSubview(topLine)
-        if !row.message.isEmpty {
-            let sub = makeSubLabel(row.message)
-            vStack.addArrangedSubview(sub)
-        }
-
-        if expanded && row.isQuestion {
-            let picked = pickedAskOptions[row.key]
-            if !row.options.isEmpty {
-                let optRow = NSStackView()
-                optRow.orientation = .vertical
-                optRow.alignment = .leading
-                optRow.spacing = 3
-                for (idx, opt) in row.options.prefix(9).enumerated() {
-                    let btn = ActionButton(title: "\(idx + 1). \(opt.label)", prominent: picked == opt.id) { [weak self] in
-                        guard let self else { return }
-                        self.pickedAskOptions[row.key] = (self.pickedAskOptions[row.key] == opt.id) ? nil : opt.id
-                        self.rebuild()
-                    }
-                    optRow.addArrangedSubview(btn)
-                }
-                vStack.addArrangedSubview(optRow)
-            }
-            let noteField = InlineInputField(placeholder: "Optional note…", initialValue: askNoteDrafts[row.key] ?? "")
-            noteField.onChange = { [weak self] text in self?.askNoteDrafts[row.key] = text }
-            noteField.onSubmit = { [weak self] text in
-                guard let self else { return }
-                let opt = self.pickedAskOptions[row.key]
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard opt != nil || !trimmed.isEmpty else { return }
-                self.onAnswerQuestion?(row.boardKey, row.objectID, opt, trimmed.isEmpty ? nil : trimmed)
-                self.pickedAskOptions[row.key] = nil
-                self.askNoteDrafts[row.key] = nil
-                self.expandedRows.remove(row.key)
-            }
-            vStack.addArrangedSubview(noteField)
-
-            let actions = NSStackView()
-            actions.orientation = .horizontal
-            actions.spacing = 6
-            let jumpBtn = ActionButton(title: "Go to tile", prominent: false) { [weak self] in
-                self?.onJumpToTile?(row.boardKey, row.objectID)
-            }
-            let dismissBtn = ActionButton(title: "Dismiss", prominent: false) { [weak self] in
-                self?.onDismissQuestion?(row.boardKey, row.objectID)
-            }
-            let answerBtn = ActionButton(title: "Answer", prominent: true) { [weak self] in
-                guard let self else { return }
-                let opt = self.pickedAskOptions[row.key]
-                let note = (self.askNoteDrafts[row.key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                guard opt != nil || !note.isEmpty else { return }
-                self.onAnswerQuestion?(row.boardKey, row.objectID, opt, note.isEmpty ? nil : note)
-                self.pickedAskOptions[row.key] = nil
-                self.askNoteDrafts[row.key] = nil
-                self.expandedRows.remove(row.key)
-            }
-            actions.addArrangedSubview(jumpBtn)
-            actions.addArrangedSubview(NSView())
-            actions.addArrangedSubview(dismissBtn)
-            actions.addArrangedSubview(answerBtn)
-            vStack.addArrangedSubview(actions)
-        } else if expanded && row.isBlockedTerminal {
-            let replyField = InlineInputField(placeholder: "Reply inline & press Return…", initialValue: "")
-            replyField.onSubmit = { [weak self] text in
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { return }
-                self?.onSendReply?(row.boardKey, row.objectID, trimmed)
-                self?.expandedRows.remove(row.key)
-                self?.rebuild()
-            }
-            vStack.addArrangedSubview(replyField)
-            let goBtn = ActionButton(title: "Open Terminal", prominent: false) { [weak self] in
-                self?.onJumpToTile?(row.boardKey, row.objectID)
-            }
-            vStack.addArrangedSubview(goBtn)
-        }
-
-        return wrapRow(vStack) { [weak self] in
-            guard let self else { return }
-            if row.isQuestion || row.isBlockedTerminal {
-                if self.expandedRows.contains(row.key) {
-                    self.expandedRows.remove(row.key)
-                } else {
-                    self.expandedRows.insert(row.key)
-                }
-                self.rebuild()
-            } else {
-                self.onJumpToTile?(row.boardKey, row.objectID)
-            }
-        }
-    }
-
-    private func makeAgentRow(_ agent: AgentRow) -> NSView {
-        let color: NSColor = switch agent.state {
-        case .blocked: .systemOrange
-        case .working: .systemBlue
-        case .done: .systemGreen
-        case .idle, .unknown: .tertiaryLabelColor
-        }
-        let vStack = NSStackView()
-        vStack.orientation = .vertical
-        vStack.alignment = .width
-        vStack.spacing = 2
-        vStack.edgeInsets = NSEdgeInsets(top: 6, left: 9, bottom: 6, right: 9)
-        let ageText = agent.since.map(Self.relativeAge) ?? (agent.state == .idle ? "idle" : nil)
-        vStack.addArrangedSubview(makeRowTop(dotColor: color, title: agent.title, rightText: ageText))
-        let subText = agent.isCurrentBoard ? agent.detail : "\(agent.detail) · \(agent.boardTitle)"
-        vStack.addArrangedSubview(makeSubLabel(subText))
-        return wrapRow(vStack) { [weak self] in
-            self?.onJumpToTile?(agent.boardKey, agent.objectID)
-        }
-    }
-
-    private func appendWorkItem(_ item: WorkItem, feed: [String], depth: Int, into body: NSStackView) {
-        let rowKey = "item:\(feed.joined(separator: "\u{1f}")):\(item.id)"
-        let expanded = expandedRows.contains(rowKey)
-        let hasDetails = !item.steps.isEmpty || !item.items.isEmpty || item.image != nil || item.video != nil
-        let color = workStateColor(item.state)
-
-        let vStack = NSStackView()
-        vStack.orientation = .vertical
-        vStack.alignment = .width
+        vStack.alignment = .leading
+        vStack.distribution = .fill
         vStack.spacing = 4
-        vStack.edgeInsets = NSEdgeInsets(top: 7, left: CGFloat(9 + depth * 12), bottom: 7, right: 9)
+        vStack.edgeInsets = NSEdgeInsets(top: 7, left: leftInset, bottom: 7, right: rightInset)
+        vStack.translatesAutoresizingMaskIntoConstraints = false
 
-        vStack.addArrangedSubview(makeRowTop(dotColor: color, title: item.title, rightText: item.at.map(Self.relativeAge)))
-
-        let meta = [item.status, item.detail, item.project].compactMap { $0 }.joined(separator: " · ")
-        if !meta.isEmpty {
-            vStack.addArrangedSubview(makeSubLabel(meta))
+        func addRowLine(_ view: NSView) {
+            vStack.addArrangedSubview(view)
+            view.leadingAnchor.constraint(equalTo: vStack.leadingAnchor, constant: leftInset).isActive = true
+            view.trailingAnchor.constraint(equalTo: vStack.trailingAnchor, constant: -rightInset).isActive = true
         }
 
-        if let progress = item.progress, progress.total > 0 {
+        let dotColor = color(for: row)
+        addRowLine(makeRowTop(dotColor: dotColor, title: row.title, rightText: row.rightText))
+
+        if let subtitle = row.subtitle, !subtitle.isEmpty {
+            addRowLine(makeSubLabel(subtitle))
+        }
+
+        if let progress = row.progress, progress.total > 0 {
             let ratio = min(1, max(0, CGFloat(progress.done) / CGFloat(progress.total)))
             let barRow = NSStackView()
             barRow.orientation = .horizontal
             barRow.alignment = .centerY
             barRow.spacing = 6
-            let bar = ProgressBarView(fraction: ratio, color: color)
+            barRow.translatesAutoresizingMaskIntoConstraints = false
+            let bar = ProgressBarView(fraction: ratio, color: dotColor)
             bar.translatesAutoresizingMaskIntoConstraints = false
+            bar.setContentHuggingPriority(.defaultLow, for: .horizontal)
             bar.heightAnchor.constraint(equalToConstant: 4).isActive = true
             let lbl = NSTextField(labelWithString: "\(progress.done)/\(progress.total)")
             lbl.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
             lbl.textColor = .secondaryLabelColor
+            lbl.setContentHuggingPriority(.required, for: .horizontal)
             barRow.addArrangedSubview(bar)
             barRow.addArrangedSubview(lbl)
-            vStack.addArrangedSubview(barRow)
+            addRowLine(barRow)
         }
 
-        if let mediaPath = item.image ?? item.video {
-            let isVideo = item.image == nil
-            let targetHeight: CGFloat = expanded ? 180 : 45
-            let targetWidth: CGFloat = expanded ? 280 : 72
-            let thumbView = MediaThumbView(path: mediaPath, isVideo: isVideo, width: targetWidth, height: targetHeight)
+        if let mediaPath = row.mediaPath {
+            let targetHeight: CGFloat = row.isExpanded ? 160 : 45
+            let targetWidth: CGFloat = row.isExpanded ? 260 : 72
+            let thumbView = MediaThumbView(path: mediaPath, isVideo: row.mediaIsVideo, width: targetWidth, height: targetHeight)
             if let cached = thumbCache[mediaPath] {
                 thumbView.image = cached
             } else {
-                loadThumbnail(path: mediaPath, isVideo: isVideo)
+                loadThumbnail(path: mediaPath, isVideo: row.mediaIsVideo)
             }
             thumbView.onClick = { [weak self] in
                 self?.onOpenLocalFile?(mediaPath)
             }
-            vStack.addArrangedSubview(thumbView)
+            let thumbWrap = NSStackView(views: [thumbView, flexibleSpacer()])
+            thumbWrap.orientation = .horizontal
+            thumbWrap.translatesAutoresizingMaskIntoConstraints = false
+            addRowLine(thumbWrap)
         }
 
-        if expanded && !item.steps.isEmpty {
+        if row.isExpanded && !row.steps.isEmpty {
             let stepsStack = NSStackView()
             stepsStack.orientation = .vertical
             stepsStack.alignment = .leading
             stepsStack.spacing = 2
-            for step in item.steps.prefix(40) {
+            stepsStack.translatesAutoresizingMaskIntoConstraints = false
+            for step in row.steps.prefix(40) {
                 let lbl = NSTextField(wrappingLabelWithString: "• " + step)
+                lbl.alignment = .left
                 lbl.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
                 lbl.textColor = .secondaryLabelColor
+                lbl.translatesAutoresizingMaskIntoConstraints = false
                 stepsStack.addArrangedSubview(lbl)
+                lbl.leadingAnchor.constraint(equalTo: stepsStack.leadingAnchor).isActive = true
+                lbl.trailingAnchor.constraint(equalTo: stepsStack.trailingAnchor).isActive = true
             }
-            vStack.addArrangedSubview(stepsStack)
+            addRowLine(stepsStack)
         }
 
-        if !item.actions.isEmpty || item.copy != nil || item.url != nil || item.object != nil {
-            let btnRow = NSStackView()
-            btnRow.orientation = .horizontal
-            btnRow.spacing = 5
-            for (idx, action) in item.actions.prefix(3).enumerated() {
-                let actKey = "\(rowKey):act:\(idx)"
-                let busy = pendingActions.contains(actKey)
-                let btn = ActionButton(title: busy ? "…" : action.label, prominent: false) { [weak self] in
-                    guard let self, !self.pendingActions.contains(actKey) else { return }
-                    self.pendingActions.insert(actKey)
-                    self.actionErrors[rowKey] = nil
-                    self.rebuild()
-                    Task { [weak self] in
-                        guard let self else { return }
-                        let res = await self.onRunAction?(feed, action.command) ?? .failure(WorkFeedError("Runner unavailable"))
-                        self.pendingActions.remove(actKey)
-                        if case .failure(let err) = res {
-                            self.actionErrors[rowKey] = err.message
-                        }
-                        self.rebuild()
+        // Inline Ask answering controls
+        if case .needsYou(let needs) = row.kind, needs.isQuestion, row.isExpanded {
+            let selectedOpt: String?
+            let noteText: String
+            if case .answering(let key, let opt, let note) = state.focus, key == row.key {
+                selectedOpt = opt
+                noteText = note
+            } else {
+                selectedOpt = needs.recommendedOption
+                noteText = ""
+            }
+            for (idx, opt) in needs.options.prefix(9).enumerated() {
+                let btn = ActionButton(title: "\(idx + 1). \(opt.label)", prominent: selectedOpt == opt.id, focused: false) { [weak self] in
+                    guard let self else { return }
+                    if case .answering(let k, _, _) = self.state.focus, k == row.key {
+                        self.dispatch(.pickOption(idx + 1))
+                    } else {
+                        self.dispatch(.clickRow(row.key))
+                        self.dispatch(.pickOption(idx + 1))
                     }
                 }
-                btn.isEnabled = !busy
+                addRowLine(btn)
+            }
+            let noteField = InlineInputField(placeholder: "Optional note…", initialValue: noteText)
+            noteField.onChange = { [weak self] text in self?.dispatchQuiet(.updateAnswerNote(text)) }
+            noteField.onSubmit = { [weak self] text in
+                self?.dispatchQuiet(.updateAnswerNote(text))
+                self?.dispatch(.submitAnswer)
+            }
+            addRowLine(noteField)
+        }
+
+        // Inline blocked terminal quick-reply
+        if case .needsYou(let needs) = row.kind, needs.isBlockedTerminal, row.isExpanded {
+            let replyText: String
+            if case .replying(let key, let text) = state.focus, key == row.key {
+                replyText = text
+            } else {
+                replyText = ""
+            }
+            let replyField = InlineInputField(placeholder: "Reply inline & press Return…", initialValue: replyText)
+            replyField.onChange = { [weak self] text in self?.dispatchQuiet(.updateReplyText(text)) }
+            replyField.onSubmit = { [weak self] text in
+                self?.dispatchQuiet(.updateReplyText(text))
+                self?.dispatch(.submitReply)
+            }
+            addRowLine(replyField)
+        }
+
+        if !row.buttons.isEmpty {
+            let btnRow = NSStackView()
+            btnRow.orientation = .horizontal
+            btnRow.alignment = .centerY
+            btnRow.spacing = 5
+            btnRow.translatesAutoresizingMaskIntoConstraints = false
+            for (bIdx, button) in row.buttons.enumerated() {
+                let prominent: Bool
+                let enabled: Bool
+                switch button {
+                case .answer: prominent = true; enabled = true
+                case .action(_, _, _, _, let busy): prominent = false; enabled = !busy
+                default: prominent = false; enabled = true
+                }
+                let btn = ActionButton(title: button.label, prominent: prominent, focused: focusedBtnIdx == bIdx) { [weak self] in
+                    guard let self else { return }
+                    switch button {
+                    case .action(_, _, let feed, let command, _):
+                        self.dispatch(.triggerAction(rowKey: row.key, feed: feed, command: command))
+                    case .copy(let text):
+                        self.execute(.copyText(text))
+                    case .openURL(let url):
+                        self.execute(.openURL(url))
+                    case .jumpTile(let boardKey, let objectID, _):
+                        self.execute(.jumpToTile(boardKey: boardKey, objectID: objectID))
+                    case .answer:
+                        self.dispatch(.submitAnswer)
+                    case .dismiss:
+                        self.dispatch(.dismissAsk)
+                    }
+                }
+                btn.isEnabled = enabled
                 btnRow.addArrangedSubview(btn)
             }
-            if let copyText = item.copy, !copyText.isEmpty {
-                btnRow.addArrangedSubview(ActionButton(title: "Copy", prominent: false) {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(copyText, forType: .string)
-                })
-            }
-            if let urlStr = item.url, let url = URL(string: urlStr) {
-                btnRow.addArrangedSubview(ActionButton(title: "Open", prominent: false) {
-                    NSWorkspace.shared.open(url)
-                })
-            }
-            if let objID = item.object {
-                let boardKey = boardSnapshots.first(where: \.isCurrent)?.boardKey ?? ""
-                btnRow.addArrangedSubview(ActionButton(title: "Tile", prominent: false) { [weak self] in
-                    self?.onJumpToTile?(boardKey, objID)
-                })
-            }
-            btnRow.addArrangedSubview(NSView())
-            vStack.addArrangedSubview(btnRow)
+            btnRow.addArrangedSubview(flexibleSpacer())
+            addRowLine(btnRow)
         }
 
-        if let err = actionErrors[rowKey] {
+        if let err = row.errorText {
             let errLbl = NSTextField(wrappingLabelWithString: err)
+            errLbl.alignment = .left
             errLbl.font = .systemFont(ofSize: 10)
             errLbl.textColor = .systemRed
-            vStack.addArrangedSubview(errLbl)
+            errLbl.translatesAutoresizingMaskIntoConstraints = false
+            addRowLine(errLbl)
         }
 
-        body.addArrangedSubview(wrapRow(vStack) { [weak self] in
-            guard let self else { return }
-            if hasDetails {
-                if self.expandedRows.contains(rowKey) {
-                    self.expandedRows.remove(rowKey)
-                } else {
-                    self.expandedRows.insert(rowKey)
-                }
-                self.rebuild()
-            } else if let objID = item.object, let boardKey = self.boardSnapshots.first(where: \.isCurrent)?.boardKey {
-                self.onJumpToTile?(boardKey, objID)
-            } else if let urlStr = item.url, let url = URL(string: urlStr) {
-                NSWorkspace.shared.open(url)
-            }
-        })
+        let clickable = ClickableRowView(content: vStack, highlighted: isHighlighted) { [weak self] in
+            self?.window?.makeFirstResponder(self)
+            self?.dispatch(.clickRow(row.key))
+        }
+        clickable.translatesAutoresizingMaskIntoConstraints = false
+        return clickable
+    }
 
-        if expanded && !item.items.isEmpty {
-            for child in item.items {
-                appendWorkItem(child, feed: feed, depth: min(depth + 1, 3), into: body)
+    private func dispatchQuiet(_ event: WorkPanelEvent) {
+        _ = state.handle(event)
+    }
+
+    private func color(for row: WorkDisplayRow) -> NSColor {
+        if case .needsYou(let needs) = row.kind {
+            return switch needs.reason {
+            case .blocked: .systemOrange
+            case .question: .systemPurple
+            case .marked: .systemPink
+            case .done: .systemGreen
             }
+        }
+        return switch row.state {
+        case .needsYou: .systemOrange
+        case .failed: .systemRed
+        case .working: .systemBlue
+        case .waiting: .secondaryLabelColor
+        case .ready, .done: .systemGreen
+        case .idle: .tertiaryLabelColor
         }
     }
+
+    // MARK: - Thumbnail Loader
 
     private func loadThumbnail(path: String, isVideo: Bool) {
         guard !thumbLoading.contains(path) else { return }
@@ -762,8 +817,7 @@ final class WorkPanel: NSView {
     }
 
     private static func videoThumbnail(path: String) async -> NSImage? {
-        let url = URL(fileURLWithPath: path)
-        let asset = AVURLAsset(url: url)
+        let asset = AVURLAsset(url: URL(fileURLWithPath: path))
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 280, height: 180)
@@ -778,65 +832,78 @@ final class WorkPanel: NSView {
         }
     }
 
-    // MARK: - Small UI Helpers
-
-    private func workStateColor(_ state: WorkState) -> NSColor {
-        switch state {
-        case .needsYou: .systemOrange
-        case .failed: .systemRed
-        case .working: .systemBlue
-        case .waiting: .secondaryLabelColor
-        case .ready, .done: .systemGreen
-        case .idle: .tertiaryLabelColor
-        }
-    }
+    // MARK: - Helpers
 
     private func makeRowTop(dotColor: NSColor, title: String, rightText: String?) -> NSView {
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 6
+        let row = NSView()
+        row.translatesAutoresizingMaskIntoConstraints = false
 
         let dot = NSView()
         dot.wantsLayer = true
         dot.layer?.cornerRadius = 3.5
         dot.layer?.backgroundColor = dotColor.cgColor
         dot.translatesAutoresizingMaskIntoConstraints = false
-        dot.widthAnchor.constraint(equalToConstant: 7).isActive = true
-        dot.heightAnchor.constraint(equalToConstant: 7).isActive = true
 
         let titleLbl = NSTextField(labelWithString: title)
         titleLbl.font = .systemFont(ofSize: 11.5, weight: .semibold)
         titleLbl.lineBreakMode = .byTruncatingTail
+        titleLbl.setContentHuggingPriority(.defaultLow, for: .horizontal)
         titleLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        titleLbl.translatesAutoresizingMaskIntoConstraints = false
 
-        row.addArrangedSubview(dot)
-        row.addArrangedSubview(titleLbl)
+        row.addSubview(dot)
+        row.addSubview(titleLbl)
+
+        var constraints: [NSLayoutConstraint] = [
+            dot.widthAnchor.constraint(equalToConstant: 7),
+            dot.heightAnchor.constraint(equalToConstant: 7),
+            dot.leadingAnchor.constraint(equalTo: row.leadingAnchor),
+            dot.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+
+            titleLbl.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 6),
+            titleLbl.topAnchor.constraint(equalTo: row.topAnchor),
+            titleLbl.bottomAnchor.constraint(equalTo: row.bottomAnchor),
+        ]
+
         if let rightText, !rightText.isEmpty {
             let right = NSTextField(labelWithString: rightText)
             right.font = .monospacedDigitSystemFont(ofSize: 10, weight: .regular)
             right.textColor = .tertiaryLabelColor
             right.setContentHuggingPriority(.required, for: .horizontal)
             right.setContentCompressionResistancePriority(.required, for: .horizontal)
-            row.addArrangedSubview(right)
+            right.translatesAutoresizingMaskIntoConstraints = false
+            row.addSubview(right)
+            constraints += [
+                right.trailingAnchor.constraint(equalTo: row.trailingAnchor),
+                right.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+                titleLbl.trailingAnchor.constraint(lessThanOrEqualTo: right.leadingAnchor, constant: -8),
+            ]
+        } else {
+            constraints.append(titleLbl.trailingAnchor.constraint(lessThanOrEqualTo: row.trailingAnchor))
         }
+        NSLayoutConstraint.activate(constraints)
         return row
     }
 
     private func makeSubLabel(_ text: String) -> NSTextField {
         let label = NSTextField(labelWithString: text)
+        label.alignment = .left
         label.font = .systemFont(ofSize: 10.5)
         label.textColor = .secondaryLabelColor
         label.lineBreakMode = .byTruncatingTail
+        label.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        label.translatesAutoresizingMaskIntoConstraints = false
         return label
     }
 
     private func makeEmptyLabel(_ text: String) -> NSView {
         let wrapper = NSView()
-        let label = NSTextField(labelWithString: text)
+        wrapper.translatesAutoresizingMaskIntoConstraints = false
+        let label = NSTextField(wrappingLabelWithString: text)
         label.font = .systemFont(ofSize: 10.5)
         label.textColor = .tertiaryLabelColor
-        label.lineBreakMode = .byTruncatingTail
+        label.setContentHuggingPriority(.defaultLow, for: .horizontal)
         label.translatesAutoresizingMaskIntoConstraints = false
         wrapper.addSubview(label)
         NSLayoutConstraint.activate([
@@ -850,6 +917,7 @@ final class WorkPanel: NSView {
 
     private func makeNoticeBanner(text: String, tone: NSColor) -> NSView {
         let view = NSView()
+        view.translatesAutoresizingMaskIntoConstraints = false
         view.wantsLayer = true
         view.layer?.cornerRadius = 6
         effectiveAppearance.performAsCurrentDrawingAppearance {
@@ -871,34 +939,27 @@ final class WorkPanel: NSView {
 
     private func makeDivider() -> NSView {
         let div = NSView()
+        div.translatesAutoresizingMaskIntoConstraints = false
         div.wantsLayer = true
         effectiveAppearance.performAsCurrentDrawingAppearance {
             div.layer?.backgroundColor = NSColor.separatorColor.cgColor
         }
-        div.translatesAutoresizingMaskIntoConstraints = false
         div.heightAnchor.constraint(equalToConstant: 1).isActive = true
         return div
     }
 
-    private func wrapRow(_ content: NSView, onClick: @escaping () -> Void) -> NSView {
-        let button = ClickableRowView(content: content, onClick: onClick)
-        return button
-    }
-
-    private static func relativeAge(_ date: Date) -> String {
-        let seconds = max(0, Int(Date().timeIntervalSince(date)))
-        if seconds < 60 { return "\(seconds)s" }
-        let minutes = seconds / 60
-        if minutes < 60 { return "\(minutes)m" }
-        let hours = minutes / 60
-        if hours < 24 { return "\(hours)h" }
-        return "\(hours / 24)d"
+    private func flexibleSpacer() -> NSView {
+        let spacer = NSView()
+        spacer.translatesAutoresizingMaskIntoConstraints = false
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return spacer
     }
 }
 
 // MARK: - Helper Subviews
 
-private final class FlippedStackContainer: NSView {
+private final class FlippedDocumentView: NSView {
     override var isFlipped: Bool { true }
 }
 
@@ -930,35 +991,48 @@ private final class ResizeEdgeView: NSView {
 private final class SectionHeaderButton: NSView {
     private let onClick: () -> Void
 
-    init(title: String, count: Int, folded: Bool, hasError: Bool, onClick: @escaping () -> Void) {
+    init(title: String, count: Int, folded: Bool, hasError: Bool, highlighted: Bool, onClick: @escaping () -> Void) {
         self.onClick = onClick
         super.init(frame: .zero)
         wantsLayer = true
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.04).cgColor
+            layer?.backgroundColor = highlighted
+                ? NSColor.controlAccentColor.withAlphaComponent(0.16).cgColor
+                : NSColor.labelColor.withAlphaComponent(0.045).cgColor
         }
         let chev = NSTextField(labelWithString: folded ? "▸" : "▾")
         chev.font = .systemFont(ofSize: 10, weight: .semibold)
         chev.textColor = .tertiaryLabelColor
+        chev.setContentHuggingPriority(.required, for: .horizontal)
+        chev.translatesAutoresizingMaskIntoConstraints = false
+
         let name = NSTextField(labelWithString: title)
         name.font = .systemFont(ofSize: 11, weight: .semibold)
         name.textColor = hasError ? .systemOrange : .labelColor
+        name.lineBreakMode = .byTruncatingTail
+        name.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        name.translatesAutoresizingMaskIntoConstraints = false
+
         let countLbl = NSTextField(labelWithString: "\(count)")
         countLbl.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
         countLbl.textColor = .secondaryLabelColor
+        countLbl.setContentHuggingPriority(.required, for: .horizontal)
+        countLbl.setContentCompressionResistancePriority(.required, for: .horizontal)
+        countLbl.translatesAutoresizingMaskIntoConstraints = false
 
-        let stack = NSStackView(views: [chev, name, NSView(), countLbl])
-        stack.orientation = .horizontal
-        stack.alignment = .centerY
-        stack.spacing = 6
-        stack.edgeInsets = NSEdgeInsets(top: 5, left: 9, bottom: 5, right: 9)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
+        addSubview(chev)
+        addSubview(name)
+        addSubview(countLbl)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
-            stack.topAnchor.constraint(equalTo: topAnchor),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+            heightAnchor.constraint(equalToConstant: 26),
+            chev.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            chev.centerYAnchor.constraint(equalTo: centerYAnchor),
+            name.leadingAnchor.constraint(equalTo: chev.trailingAnchor, constant: 6),
+            name.centerYAnchor.constraint(equalTo: centerYAnchor),
+            countLbl.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            countLbl.centerYAnchor.constraint(equalTo: centerYAnchor),
+            name.trailingAnchor.constraint(lessThanOrEqualTo: countLbl.leadingAnchor, constant: -8),
         ])
     }
 
@@ -968,12 +1042,18 @@ private final class SectionHeaderButton: NSView {
 
 private final class ClickableRowView: NSView {
     private let onClick: () -> Void
-    private var hovered = false
+    private let highlighted: Bool
 
-    init(content: NSView, onClick: @escaping () -> Void) {
+    init(content: NSView, highlighted: Bool, onClick: @escaping () -> Void) {
         self.onClick = onClick
+        self.highlighted = highlighted
         super.init(frame: .zero)
         wantsLayer = true
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = highlighted
+                ? NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor
+                : NSColor.clear.cgColor
+        }
         content.translatesAutoresizingMaskIntoConstraints = false
         addSubview(content)
         NSLayoutConstraint.activate([
@@ -988,14 +1068,14 @@ private final class ClickableRowView: NSView {
     required init?(coder: NSCoder) { fatalError("unused") }
 
     override func mouseEntered(with event: NSEvent) {
-        hovered = true
+        guard !highlighted else { return }
         effectiveAppearance.performAsCurrentDrawingAppearance {
             layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.05).cgColor
         }
     }
 
     override func mouseExited(with event: NSEvent) {
-        hovered = false
+        guard !highlighted else { return }
         layer?.backgroundColor = NSColor.clear.cgColor
     }
 
@@ -1005,23 +1085,26 @@ private final class ClickableRowView: NSView {
 private final class ActionButton: NSButton {
     private let onTap: () -> Void
 
-    init(title: String, prominent: Bool, onTap: @escaping () -> Void) {
+    init(title: String, prominent: Bool, focused: Bool, onTap: @escaping () -> Void) {
         self.onTap = onTap
         super.init(frame: .zero)
         isBordered = false
         refusesFirstResponder = true
         wantsLayer = true
         layer?.cornerRadius = 5
-        layer?.borderWidth = prominent ? 0 : 1
+        layer?.borderWidth = focused ? 1.5 : (prominent ? 0 : 1)
         let fg: NSColor = prominent ? .white : .labelColor
         let bg: NSColor = prominent ? .controlAccentColor : NSColor.labelColor.withAlphaComponent(0.06)
+        let pStyle = NSMutableParagraphStyle()
+        pStyle.alignment = .center
         attributedTitle = NSAttributedString(string: "  \(title)  ", attributes: [
             .font: NSFont.systemFont(ofSize: 10.5, weight: .medium),
             .foregroundColor: fg,
+            .paragraphStyle: pStyle,
         ])
         effectiveAppearance.performAsCurrentDrawingAppearance {
             layer?.backgroundColor = bg.cgColor
-            layer?.borderColor = NSColor.separatorColor.cgColor
+            layer?.borderColor = focused ? NSColor.controlAccentColor.cgColor : NSColor.separatorColor.cgColor
         }
         target = self
         action = #selector(clicked)
@@ -1044,6 +1127,7 @@ private final class InlineInputField: NSTextField, NSTextFieldDelegate {
         font = .systemFont(ofSize: 11)
         isBezeled = true
         bezelStyle = .roundedBezel
+        translatesAutoresizingMaskIntoConstraints = false
         delegate = self
     }
 

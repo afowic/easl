@@ -546,10 +546,13 @@ public enum WorkFeedParser {
 public actor WorkFeedRunner {
     private let remoteHost: RemoteHost?
     private let boardRoot: String?
-    private let onUpdate: @MainActor (WorkFeedSnapshot) -> Void
+    private let homeOverride: String?
+    private let commandTimeout: TimeInterval
+    private let configPollInterval: TimeInterval
+    private let onUpdate: @MainActor (UInt64, WorkFeedSnapshot) -> Void
 
     private var running = false
-    private var generation = 0
+    private var generation: UInt64 = 0
     private var loopTask: Task<Void, Never>?
     private var loginPath: String?
     private var hostHome: String?
@@ -561,17 +564,30 @@ public actor WorkFeedRunner {
     private var configError: String?
     private var activeProcesses: [UUID: Process] = [:]
 
-    public init(remoteHost: RemoteHost?, boardRoot: String?, onUpdate: @escaping @MainActor (WorkFeedSnapshot) -> Void) {
+    public init(
+        remoteHost: RemoteHost?,
+        boardRoot: String?,
+        homeOverride: String? = nil,
+        commandTimeout: TimeInterval = WorkFeedLimits.commandTimeoutSeconds,
+        configPollInterval: TimeInterval = WorkFeedLimits.configPollSeconds,
+        onUpdate: @escaping @MainActor (UInt64, WorkFeedSnapshot) -> Void
+    ) {
         self.remoteHost = remoteHost
         self.boardRoot = boardRoot
+        self.homeOverride = homeOverride
+        self.commandTimeout = max(0.1, commandTimeout)
+        self.configPollInterval = max(0.1, configPollInterval)
         self.onUpdate = onUpdate
     }
 
-    public func start() {
-        guard !running else { return }
+    public func start(generation gen: UInt64) {
+        if running && generation == gen { return }
+        if running { stop() }
         running = true
-        generation += 1
-        let gen = generation
+        generation = gen
+        lastConfigRead = .distantPast
+        lastFeedRead.removeAll()
+        inFlight.removeAll()
         loopTask = Task { [weak self] in
             await self?.runLoop(generation: gen)
         }
@@ -580,7 +596,7 @@ public actor WorkFeedRunner {
     public func stop() {
         guard running else { return }
         running = false
-        generation += 1
+        generation &+= 1
         loopTask?.cancel()
         loopTask = nil
         for (_, proc) in activeProcesses {
@@ -602,12 +618,12 @@ public actor WorkFeedRunner {
 
     public func runAction(feed: [String], command: [String]) async -> Result<Void, WorkFeedError> {
         guard !command.isEmpty else { return .failure(WorkFeedError("Empty action command")) }
-        let out = await execute(argv: command, timeout: WorkFeedLimits.commandTimeoutSeconds, expectJSON: false)
+        let gen = generation
+        let out = await execute(argv: command, timeout: commandTimeout, expectJSON: false)
         switch out {
         case .success:
-            if running {
+            if running && generation == gen {
                 lastFeedRead[feed] = nil
-                let gen = generation
                 if let spec = feeds.first(where: { $0.run == feed }) {
                     await poll(feed: spec, generation: gen)
                 }
@@ -618,18 +634,18 @@ public actor WorkFeedRunner {
         }
     }
 
-    private func runLoop(generation gen: Int) async {
+    private func runLoop(generation gen: UInt64) async {
         await loadLoginPathIfNeeded()
         while running && generation == gen && !Task.isCancelled {
             await tick(generation: gen)
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.sleep(for: .milliseconds(250))
         }
     }
 
-    private func tick(generation gen: Int) async {
+    private func tick(generation gen: UInt64) async {
         guard running && generation == gen else { return }
         let now = Date()
-        if now.timeIntervalSince(lastConfigRead) >= WorkFeedLimits.configPollSeconds {
+        if now.timeIntervalSince(lastConfigRead) >= configPollInterval {
             lastConfigRead = now
             await reloadConfig(generation: gen)
         }
@@ -650,7 +666,7 @@ public actor WorkFeedRunner {
     private func loadLoginPathIfNeeded() async {
         guard loginPath == nil else { return }
         let script = #"exec "${SHELL:-/bin/sh}" -lc 'printf "\036%s\036" "$PATH"'"#
-        let res = await runShell(script: script, args: [], timeout: WorkFeedLimits.loginTimeoutSeconds)
+        let res = await runShell(script: script, args: [], timeout: min(commandTimeout, WorkFeedLimits.loginTimeoutSeconds))
         if case .success(let data) = res {
             let text = String(decoding: data, as: UTF8.self)
             let parts = text.split(separator: "\u{1e}", omittingEmptySubsequences: false)
@@ -661,13 +677,13 @@ public actor WorkFeedRunner {
         }
     }
 
-    private func reloadConfig(generation gen: Int) async {
+    private func reloadConfig(generation gen: UInt64) async {
         let script = """
         printf '%s\\n' "$HOME"
         file=$HOME/.config/easl/work.json
         [ ! -e "$file" ] || exec cat "$file"
         """
-        let res = await runShell(script: script, args: [], timeout: WorkFeedLimits.commandTimeoutSeconds)
+        let res = await runShell(script: script, args: [], timeout: commandTimeout)
         guard running && generation == gen else { return }
         switch res {
         case .success(let data):
@@ -697,7 +713,7 @@ public actor WorkFeedRunner {
         case .failure(let err):
             configError = err.message
         }
-        await emit()
+        await emit(generation: gen)
     }
 
     private func applyConfig(_ next: [WorkFeedSpec]) {
@@ -715,10 +731,10 @@ public actor WorkFeedRunner {
         results = kept
     }
 
-    private func poll(feed: WorkFeedSpec, generation gen: Int) async {
+    private func poll(feed: WorkFeedSpec, generation gen: UInt64) async {
         defer { inFlight.remove(feed.run) }
         guard running && generation == gen else { return }
-        let out = await execute(argv: feed.run, timeout: WorkFeedLimits.commandTimeoutSeconds, expectJSON: true)
+        let out = await execute(argv: feed.run, timeout: commandTimeout, expectJSON: true)
         guard running && generation == gen else { return }
         guard let idx = results.firstIndex(where: { $0.feed.run == feed.run }) else { return }
         switch out {
@@ -738,7 +754,7 @@ public actor WorkFeedRunner {
         case .failure(let err):
             results[idx].error = err.message
         }
-        await emit()
+        await emit(generation: gen)
     }
 
     private func execute(argv: [String], timeout: TimeInterval, expectJSON: Bool) async -> Result<Data, WorkFeedError> {
@@ -768,6 +784,11 @@ public actor WorkFeedRunner {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = launchArgs
+        if remoteHost == nil, let homeOverride {
+            var env = ProcessInfo.processInfo.environment
+            env["HOME"] = homeOverride
+            proc.environment = env
+        }
         let stdout = Pipe()
         let stderr = Pipe()
         proc.standardInput = FileHandle.nullDevice
@@ -854,7 +875,8 @@ public actor WorkFeedRunner {
         activeProcesses.removeValue(forKey: pidKey)
 
         if timedOut {
-            return .failure(WorkFeedError("Timed out after \(Int(timeout))s"))
+            let label = timeout >= 1 ? "\(Int(timeout))s" : String(format: "%.1fs", timeout)
+            return .failure(WorkFeedError("Timed out after \(label)"))
         }
         guard proc.terminationStatus == 0 else {
             let reason = errText.split(whereSeparator: \.isNewline).last.map(String.init) ?? "exited \(proc.terminationStatus)"
@@ -863,10 +885,11 @@ public actor WorkFeedRunner {
         return .success(outData)
     }
 
-    private func emit() async {
+    private func emit(generation gen: UInt64) async {
+        guard running && generation == gen else { return }
         let snapshot = WorkFeedSnapshot(results: results, configError: configError, hostHome: hostHome)
         await MainActor.run {
-            onUpdate(snapshot)
+            onUpdate(gen, snapshot)
         }
     }
 

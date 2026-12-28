@@ -22,10 +22,9 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
     private let tiles = TileBar()
     private let breadcrumb = GroupBreadcrumb()
     private let workPanel = WorkPanel()
-    private var workPanelOpen = false
+    private var workPanelOpen: Bool { workPanel.isOpen }
     private var workPanelConstraints: [NSLayoutConstraint] = []
     private var workRunner: WorkFeedRunner?
-    private var workFeedSnapshot = WorkFeedSnapshot()
     private let tilePreview = TilePreview()
     let targetList = TargetList()
     /// The target whose place a terminal picked in the open `targetList` takes; nil to add or remove.
@@ -500,15 +499,13 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
     // MARK: - Work Panel (H)
 
     @objc func toggleWorkPanel(_ sender: Any?) {
-        workPanelOpen.toggle()
-        workPanel.isHidden = !workPanelOpen
+        let nextOpen = !workPanel.isOpen
+        workPanel.isHidden = !nextOpen
         if let container = window?.contentView {
+            workPanel.setOpen(nextOpen)
             layoutWorkPanel(in: container)
-        }
-        if workPanelOpen {
-            startWorkFeeds()
         } else {
-            stopWorkFeeds()
+            workPanel.setOpen(nextOpen)
         }
         refreshWorkPanel()
     }
@@ -519,19 +516,19 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         Task { await runner?.stop() }
     }
 
-    private func startWorkFeeds() {
+    private func startWorkFeeds(generation: UInt64) {
         if workRunner == nil {
             workRunner = WorkFeedRunner(
                 remoteHost: remote?.host,
                 boardRoot: board.root.path,
-                onUpdate: { [weak self] snapshot in
-                    self?.workFeedSnapshot = snapshot
-                    self?.refreshWorkPanel()
+                onUpdate: { [weak self] gen, snapshot in
+                    self?.workPanel.receiveFeed(generation: gen, snapshot: snapshot)
+                    self?.refreshWorkBadge()
                 }
             )
         }
         let runner = workRunner
-        Task { await runner?.start() }
+        Task { await runner?.start(generation: generation) }
     }
 
     private func layoutWorkPanel(in container: NSView) {
@@ -563,9 +560,23 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
     }
 
     private func configureWorkPanel() {
+        workPanel.onStartFeeds = { [weak self] gen in
+            self?.workPanel.isHidden = false
+            if let container = self?.window?.contentView { self?.layoutWorkPanel(in: container) }
+            self?.startWorkFeeds(generation: gen)
+        }
+        workPanel.onStopFeeds = { [weak self] in
+            self?.stopWorkFeeds()
+        }
         workPanel.onClose = { [weak self] in
-            guard let self, self.workPanelOpen else { return }
-            self.toggleWorkPanel(nil)
+            guard let self else { return }
+            self.workPanel.isHidden = true
+            if let container = self.window?.contentView { self.layoutWorkPanel(in: container) }
+            self.refreshWorkBadge()
+        }
+        workPanel.onReturnFocusToCanvas = { [weak self] in
+            guard let self else { return }
+            self.window?.makeFirstResponder(self.canvas.document)
         }
         workPanel.onRefresh = { [weak self] in
             let runner = self?.workRunner
@@ -622,15 +633,15 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         }
     }
 
-    func workBoardSnapshot(isCurrent: Bool) -> WorkPanel.BoardSnapshot {
+    func workBoardSnapshot(isCurrent: Bool) -> WorkBoardInput {
         let boardTitle = remote?.title(of: board) ?? board.root.lastPathComponent
-        let needsItems = canvas.needsYouItems.map { item -> WorkPanel.NeedsRow in
+        let needsItems = canvas.needsYouItems.map { item -> WorkNeedsInput in
             let obj = board.objects[item.id]
             let isQuestion = obj?.type == .question
             let spec = isQuestion ? obj.map { QuestionSpec($0.props) } : nil
             let title = obj.map { TileFrameView.title(for: $0) } ?? item.id
             let msg = item.message ?? spec?.question ?? ""
-            return WorkPanel.NeedsRow(
+            return WorkNeedsInput(
                 key: "\(board.id):\(item.id)",
                 boardKey: board.id,
                 boardTitle: boardTitle,
@@ -640,18 +651,21 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
                 message: isQuestion ? title : msg,
                 reason: item.reason,
                 options: spec?.options ?? [],
+                recommendedOption: spec?.recommended,
                 askConfidence: spec?.askConfidence ?? false,
                 isQuestion: isQuestion && spec?.status == .open,
                 isBlockedTerminal: obj?.type == .terminal && item.reason == .blocked
             )
         }
-        let agents = board.objects.values.compactMap { obj -> WorkPanel.AgentRow? in
+        let agents = board.objects.values.compactMap { obj -> WorkAgentInput? in
             guard obj.type == .terminal,
                   let stateRaw = obj.props["lifecycle"]?["state"]?.string,
                   let state = LifecycleState(rawValue: stateRaw) else { return nil }
-            let detail = obj.props["lifecycle"]?["question"]?.string ?? state.rawValue
+            let detail = obj.props["lifecycle"]?["question"]?.string
+                ?? obj.props["command"]?.array?.compactMap(\.string).joined(separator: " ")
+                ?? obj.props["cwd"]?.string.map { ($0 as NSString).abbreviatingWithTildeInPath }
             let since = obj.props["lifecycle"]?["at"]?.number.map { Date(timeIntervalSince1970: $0) }
-            return WorkPanel.AgentRow(
+            return WorkAgentInput(
                 key: "\(board.id):agent:\(obj.id)",
                 boardKey: board.id,
                 boardTitle: boardTitle,
@@ -663,12 +677,16 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
                 since: since
             )
         }
-        return WorkPanel.BoardSnapshot(boardKey: board.id, boardTitle: boardTitle, isCurrent: isCurrent, needsYou: needsItems, agents: agents)
+        return WorkBoardInput(boardKey: board.id, boardTitle: boardTitle, isCurrent: isCurrent, needsYou: needsItems, agents: agents)
     }
 
     private func refreshWorkPanel() {
         let snapshots = (NSApp.delegate as? AppDelegate)?.openBoardSnapshots(current: self) ?? [workBoardSnapshot(isCurrent: true)]
-        workPanel.update(boards: snapshots, feeds: workFeedSnapshot)
+        workPanel.updateBoards(snapshots)
+        refreshWorkBadge()
+    }
+
+    private func refreshWorkBadge() {
         let badge = workPanel.badgeSummary()
         tiles.show(workCount: badge.count, tone: badge.tone, open: workPanelOpen)
     }
@@ -750,7 +768,7 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
     }
 
     private func showTilesZoom() {
-        tiles.show(zoom: canvas.magnification, fitted: tilesFit.map(canvas.isAt) ?? false)
+        tiles.show(zoom: canvas.targetMagnification, fitted: tilesFit.map(canvas.isAt) ?? false)
     }
 
     /// The tile bar's zoom menu. Its levels past 100% turn on View ▸ Allow Board Zoom Past 100%.

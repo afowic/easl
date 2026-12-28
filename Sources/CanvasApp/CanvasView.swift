@@ -2048,6 +2048,7 @@ final class CanvasView: NSScrollView {
 
     /// Shows a viewport `viewport` reported earlier (Navigate Back/Forward).
     func show(_ viewport: Viewport) {
+        endFlight()
         apply(Layout.Jump(zoom: min(viewport.zoom, maxMagnification), origin: CGPoint(x: viewport.rect.x + CanvasDocumentView.origin.x, y: viewport.rect.y + CanvasDocumentView.origin.y)))
     }
 
@@ -2065,7 +2066,8 @@ final class CanvasView: NSScrollView {
         case .zoom(let factor):
             // A window-less event (input replay) carries its screen location.
             let point = event.window == nil ? window?.convertPoint(fromScreen: event.locationInWindow) ?? event.locationInWindow : event.locationInWindow
-            zoom(by: factor, around: contentView.convert(point, from: nil))
+            let anchorInClip = contentView.convert(point, from: nil)
+            zoom(by: factor, around: anchorInClip, animated: !event.hasPreciseScrollingDeltas)
         }
     }
 
@@ -2094,34 +2096,62 @@ final class CanvasView: NSScrollView {
         scroll(to: NSPoint(x: origin.x - delta.width / magnification, y: origin.y - delta.height / magnification))
     }
 
-    /// The zoom times `factor` (within the limits), keeping the document point `anchor` where it
-    /// is on screen.
-    private func zoom(by factor: CGFloat, around anchor: NSPoint) {
-        let old = magnification
-        let zoom = min(maxMagnification, max(minMagnification, old * factor))
-        guard zoom != old else { return }
-        let origin = contentView.bounds.origin
-        magnification = zoom
-        scroll(to: NSPoint(x: anchor.x - (anchor.x - origin.x) * old / zoom, y: anchor.y - (anchor.y - origin.y) * old / zoom))
+    /// The zoom times `factor` (within the limits), keeping `anchor` (in flipped document /
+    /// clip-bounds coordinates) where it is on screen.
+    private func zoom(by factor: CGFloat, around anchor: NSPoint, animated: Bool) {
+        if !animated {
+            endFlight()
+            let old = magnification
+            let zoom = min(maxMagnification, max(minMagnification, old * factor))
+            guard zoom != old else { return }
+            let origin = contentView.bounds.origin
+            magnification = zoom
+            scroll(to: NSPoint(x: anchor.x - (anchor.x - origin.x) * old / zoom, y: anchor.y - (anchor.y - origin.y) * old / zoom))
+            return
+        }
+        let current = currentJump
+        let base = flight?.jump ?? current
+        let zoom = min(maxMagnification, max(minMagnification, base.zoom * factor))
+        guard zoom != base.zoom else { return }
+        let screenOffset = CGPoint(
+            x: (anchor.x - current.origin.x) * current.zoom,
+            y: (anchor.y - current.origin.y) * current.zoom
+        )
+        let docAnchor = CGPoint(x: base.origin.x + screenOffset.x / base.zoom, y: base.origin.y + screenOffset.y / base.zoom)
+        let origin = CGPoint(x: docAnchor.x - screenOffset.x / zoom, y: docAnchor.y - screenOffset.y / zoom)
+        glide(to: Layout.Jump(zoom: zoom, origin: origin), duration: Self.wheelZoomDuration, easeOut: true, recordHistory: false)
     }
 
     /// Zooms to `scale` with the focused tile (the one holding the keyboard, else the one selected
     /// object) in the middle of the window; around the view's center without one, or when the
     /// user has panned away from it.
-    func zoom(to scale: CGFloat) {
-        let zoom = min(maxMagnification, max(minMagnification, scale)), visible = documentVisibleRect
+    func zoom(to scale: CGFloat, animated: Bool = true) {
+        let zoom = min(maxMagnification, max(minMagnification, scale)), base = flight?.jump ?? currentJump
+        let size = contentView.frame.size
+        let baseVisible = NSRect(origin: base.origin, size: NSSize(width: size.width / base.zoom, height: size.height / base.zoom))
+        let target: Layout.Jump
         if let id = focusedTile ?? (selection.count == 1 ? selection.first : nil), let rect = docFrame(id),
-           flight != nil || rect.intersects(visible) {
-            return apply(centered(rect, zoom: zoom))
+           flight != nil || rect.intersects(baseVisible) {
+            target = centered(rect, zoom: zoom)
+        } else {
+            let cx = base.origin.x + size.width / 2 / base.zoom
+            let cy = base.origin.y + size.height / 2 / base.zoom
+            target = Layout.Jump(zoom: zoom, origin: CGPoint(x: cx - size.width / 2 / zoom, y: cy - size.height / 2 / zoom))
         }
-        setMagnification(zoom, centeredAt: NSPoint(x: visible.midX, y: visible.midY))
-        scheduleLiveness()
+        if animated {
+            glide(to: target, duration: Self.zoomDuration, easeOut: true, recordHistory: false)
+        } else {
+            endFlight()
+            apply(target)
+        }
     }
+
+    var targetMagnification: CGFloat { flight?.jump.zoom ?? magnification }
 
     func updateBoardZoomLimit() {
         let limit = Self.boardZoomLimit
         guard maxMagnification != limit else { return }
-        if magnification > limit { zoom(to: limit) }
+        if targetMagnification > limit { zoom(to: limit, animated: false) }
         maxMagnification = limit
     }
 
@@ -2131,8 +2161,9 @@ final class CanvasView: NSScrollView {
 
     /// ⌘= / ⌘-: the next browser-like zoom level (`Layout.zoomStep`).
     func zoomStep(in zoomIn: Bool) {
-        let next = Layout.zoomStep(from: magnification, in: zoomIn, limits: minMagnification...maxMagnification)
-        if next != magnification { zoom(to: next) }
+        let base = targetMagnification
+        let next = Layout.zoomStep(from: base, in: zoomIn, limits: minMagnification...maxMagnification)
+        if next != base { zoom(to: next) }
     }
 
     /// The part of the viewport clear of the toolbar and tray, in canvas coordinates: where new
@@ -2156,16 +2187,18 @@ final class CanvasView: NSScrollView {
     /// they at 100%, centered clear of the chrome (their top when taller than the view); without one, around the viewport's center.
     func zoomToActualSize() {
         let rects = selection.compactMap(docFrame)
-        navigating {
-            if rects.count == 1 {
-                apply(centered(rects[0], zoom: 1))
-            } else if let first = rects.first {
-                apply(Layout.center(rects.dropFirst().reduce(first) { $0.union($1) }, in: clearArea, zoom: 1, padding: Self.jumpPadding))
-            } else {
-                zoom(to: 1)
-            }
-            return nil
+        let target: Layout.Jump
+        if rects.count == 1 {
+            target = centered(rects[0], zoom: 1)
+        } else if let first = rects.first {
+            target = Layout.center(rects.dropFirst().reduce(first) { $0.union($1) }, in: clearArea, zoom: 1, padding: Self.jumpPadding)
+        } else {
+            let base = flight?.jump ?? currentJump, size = contentView.frame.size
+            let cx = base.origin.x + size.width / 2 / base.zoom
+            let cy = base.origin.y + size.height / 2 / base.zoom
+            target = Layout.Jump(zoom: 1, origin: CGPoint(x: cx - size.width / 2, y: cy - size.height / 2))
         }
+        glide(to: target, duration: Self.zoomDuration, easeOut: true, recordHistory: true)
     }
 
     /// Room kept around whatever a fit shows, in document points.
@@ -2189,10 +2222,7 @@ final class CanvasView: NSScrollView {
     /// (`Layout.fitTarget`): a few strays far away don't shrink the board to nothing.
     func zoomToFit() {
         guard let jump = boardFit else { return }
-        navigating {
-            apply(jump)
-            return nil
-        }
+        glide(to: jump, duration: 0.28, easeOut: true, recordHistory: true)
     }
 
     /// The tile bar's whole view: the entered group's, else Zoom to Fit's.
@@ -2205,9 +2235,9 @@ final class CanvasView: NSScrollView {
         if let jump = tilesFit { fly(jump) }
     }
 
-    /// Whether the view is at `jump`, within what AppKit rounds.
+    /// Whether the view (or active flight target) is at `jump`, within what AppKit rounds.
     func isAt(_ jump: Layout.Jump) -> Bool {
-        let now = currentJump
+        let now = flight?.jump ?? currentJump
         return abs(now.zoom - jump.zoom) < 0.001 && abs(now.origin.x - jump.origin.x) * now.zoom < 1 && abs(now.origin.y - jump.origin.y) * now.zoom < 1
     }
 
@@ -2486,11 +2516,13 @@ final class CanvasView: NSScrollView {
         }
     }
 
-    /// A move of the view under way (`fly`).
+    /// A move of the view under way (`fly` / `glide`).
     private struct Flight {
         let start: Layout.Jump, jump: Layout.Jump
         /// Where it lands.
         let end: Viewport
+        let duration: CFTimeInterval
+        let easeOut: Bool
         let link: CADisplayLink
         /// When its first frame showed; its time runs from there, not from the step that asked.
         var began: CFTimeInterval?
@@ -2499,15 +2531,23 @@ final class CanvasView: NSScrollView {
     }
     private var flight: Flight?
     private static let flightDuration: CFTimeInterval = 0.35
+    private static let zoomDuration: CFTimeInterval = 0.24
+    private static let wheelZoomDuration: CFTimeInterval = 0.16
 
     /// Moves the view to `jump` over a third of a second, zooming on the way; at once with Reduce
     /// Motion. A newer flight or pan replaces it, and any other move of the view (a scroll, a
     /// pinch, Back) ends it there. Navigate Back returns to where it left from, even mid-flight.
     private func fly(_ jump: Layout.Jump, joining: Bool = false) {
+        glide(to: jump, duration: Self.flightDuration, easeOut: false, recordHistory: true, joining: joining)
+    }
+
+    private func glide(to jump: Layout.Jump, duration: CFTimeInterval, easeOut: Bool, recordHistory: Bool, joining: Bool = false) {
         let size = contentView.frame.size
         let end = Viewport(rect: Frame(x: jump.origin.x - CanvasDocumentView.origin.x, y: jump.origin.y - CanvasDocumentView.origin.y,
                                        w: size.width / jump.zoom, h: size.height / jump.zoom), zoom: jump.zoom)
-        navigation.record(NavigationHistory.Entry(from: flight?.end ?? viewport, to: end, reaim: nil), joining: joining)
+        if recordHistory {
+            navigation.record(NavigationHistory.Entry(from: flight?.end ?? viewport, to: end, reaim: nil), joining: joining)
+        }
         panAnimation?.cancel()
         // A display link doesn't fire for a window nobody sees.
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, window?.occlusionState.contains(.visible) == true, jump != currentJump else {
@@ -2516,8 +2556,9 @@ final class CanvasView: NSScrollView {
         }
         flight?.link.invalidate()
         let link = displayLink(target: self, selector: #selector(flightFrame(_:)))
-        flight = Flight(start: currentJump, jump: jump, end: end, link: link, last: currentJump)
+        flight = Flight(start: currentJump, jump: jump, end: end, duration: duration, easeOut: easeOut, link: link, last: currentJump)
         if jump.zoom != magnification { previewLiveNotes() }
+        onViewportChange?()
         link.add(to: .main, forMode: .common)
     }
 
@@ -2525,7 +2566,8 @@ final class CanvasView: NSScrollView {
         guard var flight, flight.link === link else { return link.invalidate() }
         guard currentJump == flight.last else { return endFlight() }
         let began = flight.began ?? link.timestamp
-        let t = CGFloat(min(1, (link.targetTimestamp - began) / Self.flightDuration)), eased = t * t * (3 - 2 * t)
+        let t = CGFloat(min(1, (link.targetTimestamp - began) / flight.duration))
+        let eased: CGFloat = flight.easeOut ? 1 - pow(1 - t, 3) : t * t * (3 - 2 * t)
         let start = flight.start, jump = flight.jump
         guard t < 1 else {
             apply(jump)
@@ -2800,8 +2842,9 @@ final class CanvasView: NSScrollView {
 
     // MARK: Viewport state (view.get, board.history)
 
-    /// What the window shows, in canvas coordinates.
+    /// What the window shows, in canvas coordinates (or the committed flight target while gliding).
     var viewport: Viewport {
+        if let end = flight?.end { return end }
         let visible = documentVisibleRect
         return Viewport(rect: Frame(x: visible.minX - CanvasDocumentView.origin.x, y: visible.minY - CanvasDocumentView.origin.y,
                                     w: visible.width, h: visible.height), zoom: magnification)
@@ -2825,6 +2868,7 @@ final class CanvasView: NSScrollView {
     }
 
     @objc private func magnifyStarted() {
+        endFlight()
         magnifying = true
         previewLiveNotes()
     }

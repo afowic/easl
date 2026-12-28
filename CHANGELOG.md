@@ -2,6 +2,14 @@
 
 Each version's section is its GitHub release's notes.
 
+## 0.5.5
+
+- Replaced ad hoc `WorkPanel` view state with a pure deterministic `WorkPanelState` machine covering panel lifecycle, feed generation fencing, row/section folding, keyboard navigation (`↓`/`j`, `↑`/`k`, `←`, `→`, `Return`, `a`, `1`–`9`, `Tab`/`⇧Tab`, layered `Esc`, `h`), inline Ask/quick-reply flows, one-shot action guards, live board/feed deduplication by object ID, and non-redundant agent status formatting.
+- Fixed `WorkPanel` layout and rendering bugs: centered `H` keycap pill badge with clean spacing beside `Work`, opaque `windowBackgroundColor` surface (no canvas dot bleed), full-width centered section cards and rows with consistent 8pt spacing (eliminating shrunk right-aligned cards and vertical voids), and explicit `work.json` hint on empty Pull Requests.
+- Smooth display-link zoom animations for `⌘=`, `⌘-`, `⌘0`, `⌘9`, `TileBar` zoom presets, and discrete `⌘+scroll` notches (cubic ease-out in `1/zoom` space, chaining smoothly on rapid steps and respecting Reduce Motion), matching the feel of `TileBar` tile switching.
+- Hardened `WorkFeedRunner` with generation tagging, `homeOverride` / configurable timeout and poll intervals, reset on reopen, and clean process-group termination on timeout or close.
+- Added `WorkPanelStateTests` (including 500-step deterministic invariant fuzz), live `WorkFeedRunnerLiveTests`, and native AppKit `Tests/WorkPanel` geometry, opacity, keyboard navigation, and screenshot regression tests.
+
 ## 0.5.4
 
 - Added the docked, resizable **Work & Running Jobs panel (`H`)** matching Easl Desktop's `~/.config/easl/work.json` v1 protocol (local and SSH host runner, 10s min poll, 20s timeout, process-group cleanup on close, `gh` Pull Requests fallback), with Needs You across all open boards, inline Ask answering & blocked-agent quick-reply, progress bars, foldable steps, nested groups, one-shot actions, safe image/video thumbnails, and a live `Work` badge in `TileBar`.
