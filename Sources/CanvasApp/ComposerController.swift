@@ -222,7 +222,7 @@ final class ComposerController {
         let targets = self.targets
         guard !targets.isEmpty else {
             if !bar.draft.isEmpty {
-                notice(board.objects.values.contains { $0.type == .terminal } ? "Pick a terminal to send to: click → at the right of the composer" : "No terminal to send to yet: ⌘T opens one")
+                notice(board.objects.values.contains { $0.type == .terminal } ? "Pick a terminal to send to: click + Add on the To line of the composer" : "No terminal to send to yet: ⌘T opens one")
             }
             return nil
         }

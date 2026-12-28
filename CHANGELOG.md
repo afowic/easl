@@ -2,6 +2,13 @@
 
 Each version's section is its GitHub release's notes.
 
+## 0.5.4
+
+- Added the docked, resizable **Work & Running Jobs panel (`H`)** matching Easl Desktop's `~/.config/easl/work.json` v1 protocol (local and SSH host runner, 10s min poll, 20s timeout, process-group cleanup on close, `gh` Pull Requests fallback), with Needs You across all open boards, inline Ask answering & blocked-agent quick-reply, progress bars, foldable steps, nested groups, one-shot actions, safe image/video thumbnails, and a live `Work` badge in `TileBar`.
+- Added `>` quick commands and open local/remote board switching inside `⌘P` (`NavigatorPanel`).
+- Restored `B1` classic stacked `TileBar` + `ComposerBar` frosted pills (keeping unified status colors, overlay zoom pill + 4-corner handles, grouped `TileBar` up to 400%, and persistent group breadcrumb) and removed the 2D minimap, move-mode viewport ring, and viewport-pinned code popover.
+- Updated stale `→` composer wording and added `TileBar` and Work panel (`H`) entries to `easl Basics`.
+
 ## 0.5.3
 
 - Restored `NoteMath` direct vector drawing over cached typesets, fixing the 22% offscreen bitmap-cache overhead in `0.5.2`.

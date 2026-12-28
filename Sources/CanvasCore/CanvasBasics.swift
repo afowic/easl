@@ -35,7 +35,9 @@ public enum CanvasBasics {
         Section(title: "Pointing your agent at things", items: [
             Item(term: "Hyper-click", text: "Hyper is ⌃⌥⇧⌘: Control+Option+Shift+Command, on a PC keyboard Ctrl+Alt+Shift+Win (a key remapper can make Caps Lock Hyper). Shift is optional for a click, not for keys like ⌃⌥⇧⌘V. Hyper-click a code line, page element, drawing or tile to stage it as a mention in the tray at the bottom; a group's title mentions the whole group."),
             Item(term: "⇧⌘M", text: "mention from the keyboard (Edit › Mention): the hunk or lines you're on in a changes tile, the selected text or range of a code tile, a note's block, a page's selection, a terminal's selection or last command; else the selected tiles or group."),
-            Item(term: "Composer", text: "the bar at the bottom is a prompt box: ⌘I from anywhere, ⌘↩ sends, Esc leaves. Staged mentions are its purple tokens, numbered [1], [2]… as your agent gets them; a Hyper-click puts its token where you're typing, and the words after a token are its note. Delete a token to unstage it; click one to see what it points at. The highlighted terminals at its right are where it goes (click one, ⇧-click to add more); a question an agent is blocked on shows above, and your text answers it. ↑ in an empty composer brings back what you sent. Edit › Remove Mention or ⌥⇧⌘M (the last one) take tokens off; ⌃⌥⇧⌘V pastes them into the terminal you're typing in, and ⌘Z brings them back."),
+            Item(term: "Composer", text: "the bar at the bottom is a prompt box: ⌘I from anywhere, ⌘↩ sends, Esc leaves. Staged mentions are its purple tokens, numbered [1], [2]… as your agent gets them; a Hyper-click puts its token where you're typing, and the words after a token are its note. Delete a token to unstage it; click one to see what it points at. Its To line shows which terminals receive it (+ Add picks more); a question an agent is blocked on shows above, and your text answers it. ↑ in an empty composer brings back what you sent. Edit › Remove Mention or ⌥⇧⌘M (the last one) take tokens off; ⌃⌥⇧⌘V pastes them into the terminal you're typing in, and ⌘Z brings them back."),
+            Item(term: "TileBar", text: "the pill above the composer steps through tiles with one tick per tile (grouped by frame, up to 400% zoom), plus a live Work badge to open the Work panel. Hyper-← / Hyper-→ step tiles and Hyper-↑ / Hyper-↓ step zoom."),
+            Item(term: "Work panel (H)", text: "press H on the board (or click Work in TileBar) to open the docked Work & Running Jobs panel: Needs You with inline Ask answers and quick-reply, Agents across open boards, gh Pull Requests, and custom host feeds from ~/.config/easl/work.json."),
             Item(term: "Get Started", text: "Help › Get Started walks through a first mention on a practice note: stage it, then send it with a prompt. It opens by itself only on a first launch."),
             Item(term: "Drawing", text: "the toolbar at the top draws boxes (R), ellipses (O), arrows (A), text (T) and ink (P); V selects, and M moves tiles by dragging anywhere on them, a terminal's body too. Hyper-click a drawing to show the agent what it marks."),
         ]),
@@ -48,7 +50,7 @@ public enum CanvasBasics {
             Item(term: "Groups and arrows", text: "a tinted, titled region holds tiles that belong together; an arrow's label says how two things relate, and one into a code tile points at its lines."),
             Item(term: "Captions", text: "the line under a code tile's header says why those lines matter. The tile keeps them as code moves; \"⚠︎ stale\" in its header means they're gone."),
             Item(term: "⌥⌘-arrows", text: "move between tiles: ⌥⌘↑ ⌥⌘↓ ⌥⌘← ⌥⌘→ go to the nearest tile that way and give it typing when it handles keys. ⌥⌘→ and ⌥⌘← step along the board's next-step arrows when the selected tile has one (\"Last step\" ends the walk). A tile not in view is centered."),
-            Item(term: "⌘P", text: "find a tile by its title or caption."),
+            Item(term: "⌘P", text: "find a tile, file:line, @symbol, note heading, open board, or > command."),
             Item(term: "Links", text: "a path:line link, Go to or ⌘-click goes to the tile already showing those lines, else opens them beside you. Links select the destination without taking typing from the source."),
             Item(term: "⌘[ · ⌘]", text: "back and forward through where you went: steps, links, Go to, definitions, ⌘J, Review Changes."),
             Item(term: "Browser history", text: "two- and three-finger history swipes are off so unused sideways scrolls pan the board. Use the tile's Back and Forward buttons or its context menu. While the page holds the keyboard, ⌘[ and ⌘] navigate its history. Browser automation still works. Swipe previews are not shown or recorded."),
@@ -88,7 +90,7 @@ public enum CanvasBasics {
         ]),
         Section(title: "Keyboard defaults", items: [
             Item(term: "⌘,", text: "open Settings › Keyboard Shortcuts to record, clear or reset a menu shortcut. The menus show your current bindings; the keys in this legend are defaults."),
-            Item(term: "⌘P", text: "go to a tile, file or symbol, or a heading in a note."),
+            Item(term: "⌘P", text: "go to a tile, file, @symbol, note heading, open board, or > command."),
             Item(term: "⌘T", text: "new terminal; then run omp, claude, codex, gemini or opencode."),
             Item(term: "⌘N · ⇧⌘B · ⇧⌘H", text: "new note · new browser tile · new HTML tile."),
             Item(term: "⌘O · ⇧⌘O", text: "open a file as a code tile · open a board."),

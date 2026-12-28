@@ -6,7 +6,7 @@ import CanvasCore
 /// its tile, a click flies there. In an entered group it lists only that group's tiles, after the
 /// group's name, which leaves the group. A tick's color is what its tile's title dot or marker says.
 @MainActor
-final class TileBar: NSView {
+final class TileBar: NSVisualEffectView {
     struct Item: Equatable {
         let id: ObjectID
         /// Nil for a tile with nothing to say.
@@ -22,6 +22,7 @@ final class TileBar: NSView {
     var onZoom: ((CGFloat) -> Void)?
     /// The tick under the pointer and its center in window coordinates; nil when none is.
     var onHover: ((_ tile: ObjectID?, _ x: CGFloat) -> Void)?
+    var onToggleWork: (() -> Void)?
 
     private var items: [Item] = []
     private var current: Int?
@@ -39,10 +40,15 @@ final class TileBar: NSView {
     private let ticks = TickStrip()
     private let count = NSTextField(labelWithString: "")
     private let zoom = NSButton()
+    private let workBadge = NSButton()
+    private let workDot = NSView()
+    private var workCount = 0
+    private var workTone: NSColor?
+    private var workOpen = false
 
     init() {
         super.init(frame: .zero)
-        wantsLayer = true
+        ComposerBar.styleBar(self)
 
         let previous = button("chevron.left", "Previous tile", #selector(goPrevious))
         let next = button("chevron.right", "Next tile", #selector(goNext))
@@ -79,13 +85,14 @@ final class TileBar: NSView {
         count.alignment = .right
         zoom.alignment = .right
 
-        let stack = NSStackView(views: [leave, previous, ticks, next, count, fit, zoom])
+        let stack = NSStackView(views: [leave, previous, ticks, next, count, fit, zoom, workBadge])
         stack.orientation = .horizontal
         stack.spacing = 6
         stack.setCustomSpacing(4, after: leave)
-        stack.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 10)
+        stack.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 8)
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
+        styleWorkBadge()
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -94,14 +101,79 @@ final class TileBar: NSView {
             height, countWidth, zoomWidth,
         ])
         zoomWidth.constant = Self.width("400%")
+        updateWorkBadge()
     }
 
     required init?(coder: NSCoder) { fatalError("unused") }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.borderColor = NSColor.separatorColor.cgColor
+            updateWorkBadge()
+        }
+    }
+
+    private func styleWorkBadge() {
+        workBadge.isBordered = false
+        workBadge.refusesFirstResponder = true
+        workBadge.wantsLayer = true
+        workBadge.layer?.cornerRadius = 10
+        workBadge.layer?.borderWidth = 1
+        workBadge.target = self
+        workBadge.action = #selector(toggleWorkClicked)
+        workBadge.toolTip = "Work & Running Jobs (H)"
+        workBadge.setAccessibilityLabel("Work Panel")
+        workBadge.translatesAutoresizingMaskIntoConstraints = false
+        workBadge.heightAnchor.constraint(equalToConstant: 20).isActive = true
+
+        workDot.wantsLayer = true
+        workDot.layer?.cornerRadius = 3
+        workDot.translatesAutoresizingMaskIntoConstraints = false
+        workBadge.addSubview(workDot)
+        NSLayoutConstraint.activate([
+            workDot.widthAnchor.constraint(equalToConstant: 6),
+            workDot.heightAnchor.constraint(equalToConstant: 6),
+            workDot.leadingAnchor.constraint(equalTo: workBadge.leadingAnchor, constant: 7),
+            workDot.centerYAnchor.constraint(equalTo: workBadge.centerYAnchor),
+        ])
+    }
+
+    @objc private func toggleWorkClicked() { onToggleWork?() }
+
+    func show(workCount count: Int, tone: NSColor?, open: Bool) {
+        guard count != workCount || tone != workTone || open != workOpen else { return }
+        workCount = count
+        workTone = tone
+        workOpen = open
+        updateWorkBadge()
+    }
+
+    private func updateWorkBadge() {
+        let label = workCount > 0 ? "Work · \(workCount)" : "Work"
+        let font = ChromeText.font(.monospacedDigitSystemFont(ofSize: 11, weight: .semibold))
+        let fg: NSColor = workOpen ? .controlAccentColor : .labelColor
+        let bg: NSColor = workOpen ? NSColor.controlAccentColor.withAlphaComponent(0.16) : NSColor.labelColor.withAlphaComponent(0.06)
+        let border: NSColor = workOpen ? NSColor.controlAccentColor.withAlphaComponent(0.55) : NSColor.separatorColor
+        let text = NSMutableAttributedString(string: "   " + label + " ", attributes: [.font: font, .foregroundColor: fg])
+        workBadge.attributedTitle = text
+        workBadge.layer?.backgroundColor = bg.cgColor
+        workBadge.layer?.borderColor = border.cgColor
+        workDot.layer?.backgroundColor = (workTone ?? .tertiaryLabelColor).cgColor
+        workDot.isHidden = false
+        let width = ceil((("   " + label + " ") as NSString).size(withAttributes: [.font: font]).width) + 12
+        workBadgeWidth.constant = width
+    }
 
     private lazy var height = heightAnchor.constraint(equalToConstant: ComposerBar.unfocusedHeight)
     /// Both labels keep the width of their longest text, so stepping and zooming don't resize the bar.
     private lazy var countWidth = count.widthAnchor.constraint(equalToConstant: 0)
     private lazy var zoomWidth = zoom.widthAnchor.constraint(equalToConstant: 0)
+    private lazy var workBadgeWidth: NSLayoutConstraint = {
+        let c = workBadge.widthAnchor.constraint(equalToConstant: 56)
+        c.isActive = true
+        return c
+    }()
     private static func width(_ text: String) -> CGFloat { ceil((text as NSString).size(withAttributes: [.font: font]).width) + 4 }
     private static var font: NSFont { ChromeText.font(.monospacedDigitSystemFont(ofSize: 12, weight: .medium)) }
 
@@ -181,6 +253,7 @@ final class TileBar: NSView {
         showGroup()
         showCount()
         showZoom()
+        updateWorkBadge()
     }
 
     private func showCount() {
