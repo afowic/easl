@@ -886,7 +886,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         bringForward(window)
     }
 
-    func openBoardSnapshots(current: CanvasWindowController) -> [WorkPanel.BoardSnapshot] {
+    func openBoardSnapshots(current: CanvasWindowController) -> [WorkBoardInput] {
         let ordered = openBoardsInOrder()
         let sorted = ordered.sorted { lhs, _ in lhs === current }
         return sorted.map { controller in

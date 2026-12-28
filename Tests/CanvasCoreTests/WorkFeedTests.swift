@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import CanvasCore
@@ -161,5 +162,229 @@ struct WorkFeedTests {
         #expect(sections[0].items[0].status == "checks running")
         #expect(sections[0].items[1].state == .ready)
         #expect(sections[0].items[1].status == "approved")
+    }
+}
+
+@MainActor
+private final class FeedCapture {
+    var events: [(UInt64, WorkFeedSnapshot)] = []
+}
+
+@Suite("WorkFeedRunner live execution")
+struct WorkFeedRunnerLiveTests {
+    private static func makeTempHome() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("easl-workfeed-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent(".config/easl"), withIntermediateDirectories: true)
+        return dir
+    }
+
+    private static func writeScript(_ path: URL, body: String) throws {
+        try Data(body.utf8).write(to: path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path.path)
+    }
+
+    private static func waitUntil(timeout: TimeInterval = 5, _ predicate: @escaping @MainActor () -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if await MainActor.run(body: predicate) { return true }
+            try? await Task.sleep(for: .milliseconds(30))
+        }
+        return await MainActor.run(body: predicate)
+    }
+
+    private static func processExists(_ pid: pid_t) -> Bool {
+        if pid <= 0 { return false }
+        if kill(pid, 0) == 0 { return true }
+        return errno == EPERM
+    }
+
+    @Test func realWorkJsonScriptActionAndReopen() async throws {
+        let home = try Self.makeTempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let counterFile = home.appendingPathComponent("action-count.txt")
+        let pollFile = home.appendingPathComponent("poll-count.txt")
+        let imgFile = home.appendingPathComponent("plots/loss.png")
+        try FileManager.default.createDirectory(at: imgFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: imgFile)
+
+        let feedScript = home.appendingPathComponent("feed.sh")
+        let actionScript = home.appendingPathComponent("action.sh")
+        try Self.writeScript(feedScript, body: """
+        #!/bin/sh
+        n=0
+        [ -f "\(pollFile.path)" ] && n=$(cat "\(pollFile.path)")
+        n=$((n + 1))
+        printf '%s' "$n" > "\(pollFile.path)"
+        cat <<EOF
+        {
+          "version": 1,
+          "root": "\(home.path)",
+          "sections": [
+            {
+              "id": "jobs",
+              "title": "Running Jobs",
+              "items": [
+                {
+                  "id": "j1",
+                  "title": "Eval #$n",
+                  "state": "working",
+                  "progress": { "done": 3, "total": 5 },
+                  "image": "plots/loss.png",
+                  "steps": ["Load", "Eval"],
+                  "actions": [{ "label": "Bump", "command": ["\(actionScript.path)"] }]
+                }
+              ]
+            }
+          ]
+        }
+        EOF
+        """)
+        try Self.writeScript(actionScript, body: """
+        #!/bin/sh
+        n=0
+        [ -f "\(counterFile.path)" ] && n=$(cat "\(counterFile.path)")
+        n=$((n + 1))
+        printf '%s' "$n" > "\(counterFile.path)"
+        """)
+
+        let config = #"{"feeds":[{"run":["\#(feedScript.path)"],"every":60}]}"#
+        try Data(config.utf8).write(to: home.appendingPathComponent(".config/easl/work.json"))
+
+        let capture = await MainActor.run { FeedCapture() }
+        let runner = WorkFeedRunner(
+            remoteHost: nil,
+            boardRoot: home.path,
+            homeOverride: home.path,
+            commandTimeout: 3,
+            configPollInterval: 10
+        ) { gen, snap in
+            capture.events.append((gen, snap))
+        }
+
+        await runner.start(generation: 1)
+        let gotFirst = await Self.waitUntil {
+            capture.events.contains { gen, snap in
+                gen == 1 && snap.results.first?.sections.first?.items.first?.title == "Eval #1"
+            }
+        }
+        #expect(gotFirst)
+
+        let snap1 = await MainActor.run { capture.events.last?.1 }
+        let item = try #require(snap1?.results.first?.sections.first?.items.first)
+        #expect(item.progress == WorkProgress(done: 3, total: 5))
+        #expect(item.steps == ["Load", "Eval"])
+        #expect(item.image == imgFile.path)
+        #expect(item.actions.count == 1)
+
+        // Run action once and verify counter == "1" and fresh re-poll emitted "Eval #2"
+        let res = await runner.runAction(feed: [feedScript.path], command: [actionScript.path])
+        guard case .success = res else {
+            Issue.record("Expected action success, got \(res)")
+            return
+        }
+        let countText = try String(contentsOf: counterFile, encoding: .utf8)
+        #expect(countText == "1")
+        let gotRepoll = await Self.waitUntil {
+            capture.events.contains { gen, snap in
+                gen == 1 && snap.results.first?.sections.first?.items.first?.title == "Eval #2"
+            }
+        }
+        #expect(gotRepoll)
+
+        // Stop emits nothing more; reopen starts generation 2 and re-polls immediately ("Eval #3")
+        await runner.stop()
+        let countAfterStop = await MainActor.run { capture.events.count }
+        try await Task.sleep(for: .milliseconds(350))
+        let countLater = await MainActor.run { capture.events.count }
+        #expect(countAfterStop == countLater)
+
+        await runner.start(generation: 2)
+        let gotGen2 = await Self.waitUntil {
+            capture.events.contains { gen, snap in
+                gen == 2 && snap.results.first?.sections.first?.items.first?.title == "Eval #3"
+            }
+        }
+        #expect(gotGen2)
+        await runner.stop()
+    }
+
+    @Test func timeoutKillsChildProcessGroup() async throws {
+        let home = try Self.makeTempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let pidFile = home.appendingPathComponent("child.pid")
+        let hangScript = home.appendingPathComponent("hang.sh")
+        try Self.writeScript(hangScript, body: """
+        #!/bin/sh
+        sleep 30 &
+        echo $! > "\(pidFile.path)"
+        wait
+        """)
+
+        let runner = WorkFeedRunner(
+            remoteHost: nil,
+            boardRoot: home.path,
+            homeOverride: home.path,
+            commandTimeout: 0.4,
+            configPollInterval: 10
+        ) { _, _ in }
+
+        let res = await runner.runAction(feed: [], command: [hangScript.path])
+        guard case .failure(let err) = res else {
+            Issue.record("Expected timeout error")
+            return
+        }
+        #expect(err.message.contains("Timed out"))
+
+        let rawPID = try String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let childPID = try #require(pid_t(rawPID))
+        // Allow kernel brief moment to reap killed child
+        let dead = await Self.waitUntil(timeout: 2) { !Self.processExists(childPID) }
+        #expect(dead, "Child process \(childPID) should have been killed on timeout")
+    }
+
+    @Test func stopKillsInFlightChildAndEmitsZeroPostStopUpdates() async throws {
+        let home = try Self.makeTempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let pidFile = home.appendingPathComponent("inflight.pid")
+        let slowFeed = home.appendingPathComponent("slow-feed.sh")
+        try Self.writeScript(slowFeed, body: """
+        #!/bin/sh
+        sleep 30 &
+        echo $! > "\(pidFile.path)"
+        wait
+        """)
+        let config = #"{"feeds":[{"run":["\#(slowFeed.path)"],"every":60}]}"#
+        try Data(config.utf8).write(to: home.appendingPathComponent(".config/easl/work.json"))
+
+        let capture = await MainActor.run { FeedCapture() }
+        let runner = WorkFeedRunner(
+            remoteHost: nil,
+            boardRoot: home.path,
+            homeOverride: home.path,
+            commandTimeout: 10,
+            configPollInterval: 10
+        ) { gen, snap in
+            capture.events.append((gen, snap))
+        }
+
+        await runner.start(generation: 1)
+        let spawned = await Self.waitUntil(timeout: 5) {
+            FileManager.default.fileExists(atPath: pidFile.path)
+        }
+        #expect(spawned)
+        let rawPID = try String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let childPID = try #require(pid_t(rawPID))
+
+        await runner.stop()
+        let countAtStop = await MainActor.run { capture.events.count }
+        let dead = await Self.waitUntil(timeout: 2) { !Self.processExists(childPID) }
+        #expect(dead, "In-flight child \(childPID) should have been killed on stop()")
+
+        try await Task.sleep(for: .milliseconds(350))
+        let countAfterWait = await MainActor.run { capture.events.count }
+        #expect(countAtStop == countAfterWait)
     }
 }
