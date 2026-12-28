@@ -13,6 +13,10 @@ struct NavigatorRow {
         case file(String, lines: LineRange?)
         /// A note's heading, by its markdown line: the note shown from there.
         case heading(ObjectID, line: Int)
+        /// A quick command invoked via `>` in Go to….
+        case command(String)
+        /// Another open local or remote board window/tab.
+        case board(String)
         /// A line that says what's going on ("Searching symbols…"); choosing it does nothing.
         case status
     }
@@ -202,6 +206,8 @@ final class NavigatorPanel: NSVisualEffectView, NSTextFieldDelegate, NSTableView
     private var height: NSLayoutConstraint!
     private var footerHeight: NSLayoutConstraint!
     private var allRows: [NavigatorRow] = []
+    private var commandRows: [NavigatorRow] = []
+    private var boardRows: [NavigatorRow] = []
     private var rows: [NavigatorRow] = []
     private var files = FileIndex(paths: [])
     /// File rows listed below the object rows at most.
@@ -240,7 +246,7 @@ final class NavigatorPanel: NSVisualEffectView, NSTextFieldDelegate, NSTableView
         field.drawsBackground = false
         field.focusRingType = .none
         field.font = .systemFont(ofSize: 15)
-        field.placeholderString = "Go to…"
+        field.placeholderString = "Go to… (> commands, @ symbols, file:line)"
         field.cell?.isScrollable = true
         field.cell?.wraps = false
         field.delegate = self
@@ -303,9 +309,11 @@ final class NavigatorPanel: NSVisualEffectView, NSTextFieldDelegate, NSTableView
     // MARK: Open / close
 
     /// `files`: the board root's files, listed below the objects once something is typed.
-    func open(rows: [NavigatorRow], files: FileIndex) {
+    func open(rows: [NavigatorRow], files: FileIndex, commands: [NavigatorRow] = [], boards: [NavigatorRow] = []) {
         guard let window else { return }
         allRows = rows
+        commandRows = commands
+        boardRows = boards
         self.files = files
         field.stringValue = ""
         isHidden = false
@@ -378,10 +386,36 @@ final class NavigatorPanel: NSVisualEffectView, NSTextFieldDelegate, NSTableView
     /// name nothing else matched, lists the language servers' workspace symbols instead.
     private func filter(keeping selected: NavigatorRow.Target? = nil) {
         let raw = field.stringValue.trimmingCharacters(in: .whitespaces)
+        if raw.hasPrefix(">") {
+            let needle = raw.dropFirst().trimmingCharacters(in: .whitespaces)
+            let found = needle.isEmpty ? commandRows : commandRows.filter { $0.matches(needle) }
+            symbolSearch?.cancel()
+            symbolSearch = nil
+            pendingSymbols = nil
+            rows = found.isEmpty ? [NavigatorRow(target: .status, title: "No commands matching “\(needle)”", kind: "", dot: nil)] : found
+            table.reloadData()
+            let row = selected.flatMap { target in rows.firstIndex { $0.target == target } } ?? rows.firstIndex { $0.target != .status }
+            if let row {
+                table.selectRowIndexes([row], byExtendingSelection: false)
+                table.scrollRowToVisible(row)
+            } else {
+                table.deselectAll(nil)
+            }
+            let shown = min(rows.count, Self.visibleRows)
+            let listHeight = shown > 0 ? table.rect(ofRow: shown - 1).maxY + table.rect(ofRow: 0).minY : 0
+            footer.stringValue = ""
+            footer.isHidden = true
+            footerHeight.constant = 0
+            height.constant = Self.fieldHeight + 1 + (shown > 0 ? listHeight + 8 : 0)
+            list.isHidden = rows.isEmpty
+            separator.isHidden = rows.isEmpty
+            return
+        }
         let query = GoToQuery.parse(raw)
         var found: [NavigatorRow] = []
         if !query.symbol {
-            found = allRows.filter { $0.matches(raw) } + files.search(query.text, limit: Self.maxFileRows).map { path in
+            let matchedBoards = boardRows.filter { $0.matches(raw) }
+            found = allRows.filter { $0.matches(raw) } + matchedBoards + files.search(query.text, limit: Self.maxFileRows).map { path in
                 let at = query.lines.map { $0.end > $0.start ? ":\($0.start)-\($0.end)" : ":\($0.start)" } ?? ""
                 return NavigatorRow(target: .file(path, lines: query.lines), title: path + at, kind: "Open File", dot: nil, toolTip: path)
             }

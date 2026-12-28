@@ -18,13 +18,14 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
     private var getStarted: GetStartedPanel?
     /// The open-asks count beside the drawing toolbar (`AsksChip`).
     private let asks = AsksChip()
-    /// Steps through the board's tiles, docked inside `bottomDeck`.
+    /// Steps through the board's tiles, stacked above the composer (B1).
     private let tiles = TileBar()
-    private lazy var bottomDeck = BottomDeck(composer: tray, tileBar: tiles)
-    private let minimap = CanvasMinimap()
     private let breadcrumb = GroupBreadcrumb()
-    private let moveOverlay = MoveModeOverlay()
-    private let movePill = MoveModePill()
+    private let workPanel = WorkPanel()
+    private var workPanelOpen = false
+    private var workPanelConstraints: [NSLayoutConstraint] = []
+    private var workRunner: WorkFeedRunner?
+    private var workFeedSnapshot = WorkFeedSnapshot()
     private let tilePreview = TilePreview()
     let targetList = TargetList()
     /// The target whose place a terminal picked in the open `targetList` takes; nil to add or remove.
@@ -196,68 +197,63 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
 
         let container = NSView()
         canvas.translatesAutoresizingMaskIntoConstraints = false
-        bottomDeck.translatesAutoresizingMaskIntoConstraints = false
-        minimap.translatesAutoresizingMaskIntoConstraints = false
+        tray.translatesAutoresizingMaskIntoConstraints = false
+        tiles.translatesAutoresizingMaskIntoConstraints = false
         breadcrumb.translatesAutoresizingMaskIntoConstraints = false
-        moveOverlay.translatesAutoresizingMaskIntoConstraints = false
-        movePill.translatesAutoresizingMaskIntoConstraints = false
+        workPanel.translatesAutoresizingMaskIntoConstraints = false
+        workPanel.isHidden = true
         container.addSubview(canvas)
-        container.addSubview(moveOverlay)
-        container.addSubview(bottomDeck)
-        container.addSubview(minimap)
+        container.addSubview(workPanel)
+        container.addSubview(tray)
+        container.addSubview(tiles)
         container.addSubview(breadcrumb)
         NSLayoutConstraint.activate([
-            canvas.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            canvas.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             canvas.topAnchor.constraint(equalTo: container.topAnchor),
             canvas.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-            moveOverlay.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            moveOverlay.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            moveOverlay.topAnchor.constraint(equalTo: container.topAnchor),
-            moveOverlay.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-            bottomDeck.centerXAnchor.constraint(equalTo: container.centerXAnchor),
-            bottomDeck.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -12),
-            bottomDeck.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -40),
+            workPanel.topAnchor.constraint(equalTo: container.topAnchor),
+            workPanel.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            tray.centerXAnchor.constraint(equalTo: canvas.centerXAnchor),
+            tray.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -12),
+            tray.widthAnchor.constraint(lessThanOrEqualTo: canvas.widthAnchor, constant: -40),
             {
-                let width = bottomDeck.widthAnchor.constraint(equalToConstant: 760)
+                let width = tray.widthAnchor.constraint(equalToConstant: 760)
                 width.priority = NSLayoutConstraint.Priority(480)
                 return width
             }(),
-            minimap.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
-            minimap.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -16),
-            breadcrumb.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+            tiles.centerXAnchor.constraint(equalTo: canvas.centerXAnchor),
+            tiles.bottomAnchor.constraint(equalTo: tray.topAnchor, constant: -8),
+            tiles.widthAnchor.constraint(lessThanOrEqualTo: tray.widthAnchor),
+            breadcrumb.leadingAnchor.constraint(equalTo: canvas.leadingAnchor, constant: 14),
             breadcrumb.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
         ])
+        layoutWorkPanel(in: container)
         window.contentView = container
         emptyHint.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(emptyHint)
         NSLayoutConstraint.activate([
-            emptyHint.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            emptyHint.centerXAnchor.constraint(equalTo: canvas.centerXAnchor),
             emptyHint.centerYAnchor.constraint(equalTo: container.centerYAnchor),
-            emptyHint.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -40),
+            emptyHint.widthAnchor.constraint(lessThanOrEqualTo: canvas.widthAnchor, constant: -40),
         ])
         drawing = ShapeLayer.install(on: canvas, toolbarIn: container)
         if let toolbar = drawing?.toolbar {
             asks.translatesAutoresizingMaskIntoConstraints = false
             container.addSubview(asks)
-            container.addSubview(movePill)
             NSLayoutConstraint.activate([
                 asks.leadingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: 12),
                 asks.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
-                movePill.centerXAnchor.constraint(equalTo: container.centerXAnchor),
-                movePill.topAnchor.constraint(equalTo: toolbar.bottomAnchor, constant: 8),
             ])
         }
-        movePill.onExit = { [weak self] in self?.drawing?.tool = .select }
-        drawing?.observeToolChange { [weak self] in self?.refreshMoveMode() }
-        minimap.onJump = { [weak self] docCenter in self?.canvas.centerViewport(at: docCenter) }
         breadcrumb.onExit = { [weak self] in self?.canvas.exitGroup() }
         asks.onGo = { [weak self] in self?.canvas.goToNextAsk() }
-        canvas.chromeInsets = { [weak self, weak container, weak bottomDeck, weak drawing] in
+        canvas.onToggleWork = { [weak self] in self?.toggleWorkPanel(nil) }
+        tiles.onToggleWork = { [weak self] in self?.toggleWorkPanel(nil) }
+        configureWorkPanel()
+        canvas.chromeInsets = { [weak self, weak container, weak tray, weak drawing] in
             guard let container else { return NSEdgeInsets() }
-            if bottomDeck?.frame.isEmpty ?? false { container.layoutSubtreeIfNeeded() }
+            if tray?.frame.isEmpty ?? false { container.layoutSubtreeIfNeeded() }
             let top = drawing?.toolbar.map { $0.isHidden ? 0 : container.bounds.maxY - $0.frame.minY } ?? 0
-            let bottom = bottomDeck.map { $0.isHidden ? 0 : $0.frame.maxY } ?? 0
+            let bottom = tray.map { tray in tray.isHidden ? 0 : self.map { $0.tiles.isHidden ? tray.frame.maxY : $0.tiles.frame.maxY } ?? tray.frame.maxY } ?? 0
             let left = self?.getStarted?.isOpen == true ? GetStartedPanel.leading + GetStartedPanel.width : 0
             return NSEdgeInsets(top: top, left: left, bottom: bottom, right: 0)
         }
@@ -274,13 +270,12 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         canvas.onChromeHiddenChange = { [weak self] in
             guard let self else { return }
             self.drawing?.toolbar?.isHidden = self.canvas.chromeHidden
-            self.bottomDeck.isHidden = self.canvas.chromeHidden
+            self.tray.isHidden = self.canvas.chromeHidden
             if self.canvas.chromeHidden { self.targetList.close() }
             self.refreshAsks()
             self.refreshTiles()
-            self.refreshMoveMode()
         }
-        // Above the toolbar and deck, so the navigator is never covered.
+        // Above the toolbar and tray, so the navigator is never covered.
         for view in [nothingHere, targetList, navigator] {
             view.translatesAutoresizingMaskIntoConstraints = false
             container.addSubview(view)
@@ -291,18 +286,18 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
                         targetList.heightAnchor.constraint(equalToConstant: TargetList.size.height)]
         for constraint in listSize { constraint.priority = NSLayoutConstraint.Priority(480) }
         NSLayoutConstraint.activate(listSize + [
-            targetList.centerXAnchor.constraint(equalTo: bottomDeck.centerXAnchor),
-            targetList.bottomAnchor.constraint(equalTo: bottomDeck.topAnchor, constant: -8),
-            targetList.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -24),
+            targetList.centerXAnchor.constraint(equalTo: tray.centerXAnchor),
+            targetList.bottomAnchor.constraint(equalTo: tray.topAnchor, constant: -8),
+            targetList.widthAnchor.constraint(lessThanOrEqualTo: canvas.widthAnchor, constant: -24),
             targetList.topAnchor.constraint(greaterThanOrEqualTo: container.topAnchor, constant: 12),
         ])
         NSLayoutConstraint.activate([
-            nothingHere.centerXAnchor.constraint(equalTo: container.centerXAnchor),
-            nothingHere.bottomAnchor.constraint(equalTo: bottomDeck.topAnchor, constant: -10),
-            navigator.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            nothingHere.centerXAnchor.constraint(equalTo: canvas.centerXAnchor),
+            nothingHere.bottomAnchor.constraint(equalTo: tiles.topAnchor, constant: -10),
+            navigator.centerXAnchor.constraint(equalTo: canvas.centerXAnchor),
             navigator.topAnchor.constraint(equalTo: container.topAnchor, constant: 60),
             navigatorWidth,
-            navigator.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -40),
+            navigator.widthAnchor.constraint(lessThanOrEqualTo: canvas.widthAnchor, constant: -40),
         ])
         container.addSubview(tilePreview, positioned: .below, relativeTo: targetList)
         tiles.onGo = { [weak self] in self?.canvas.fly(to: $0, joining: $1) }
@@ -319,7 +314,6 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
             // Where the board fits depends on the window's size.
             if self.canvas.contentView.frame.size != self.fitSize { self.scheduleTiles() }
             self.showTilesZoom()
-            self.minimap.updateViewport(self.canvas.documentVisibleRect)
         }
         let drawingSelection = canvas.onSelectionChange
         canvas.onSelectionChange = { [weak self] in
@@ -337,6 +331,8 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
                 guard let self else { return }
                 let stored = self.board.relativePath(path.hasPrefix("/") ? path : self.navigationRoot.appendingPathComponent(path).path)
                 if let id = self.open(path: stored, lines: lines) { self.selectGoToLines(lines, in: id) }
+            case .command(let id): self?.runNavigatorCommand(id)
+            case .board(let key): (NSApp.delegate as? AppDelegate)?.focusBoard(key: key)
             case .status: break
             }
         }
@@ -501,10 +497,211 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         updateTargetList()
     }
 
-    private func refreshMoveMode() {
-        let active = drawing?.tool == .move && !canvas.chromeHidden
-        moveOverlay.isHidden = !active
-        movePill.isHidden = !active
+    // MARK: - Work Panel (H)
+
+    @objc func toggleWorkPanel(_ sender: Any?) {
+        workPanelOpen.toggle()
+        workPanel.isHidden = !workPanelOpen
+        if let container = window?.contentView {
+            layoutWorkPanel(in: container)
+        }
+        if workPanelOpen {
+            startWorkFeeds()
+        } else {
+            stopWorkFeeds()
+        }
+        refreshWorkPanel()
+    }
+
+    func stopWorkFeeds() {
+        let runner = workRunner
+        workRunner = nil
+        Task { await runner?.stop() }
+    }
+
+    private func startWorkFeeds() {
+        if workRunner == nil {
+            workRunner = WorkFeedRunner(
+                remoteHost: remote?.host,
+                boardRoot: board.root.path,
+                onUpdate: { [weak self] snapshot in
+                    self?.workFeedSnapshot = snapshot
+                    self?.refreshWorkPanel()
+                }
+            )
+        }
+        let runner = workRunner
+        Task { await runner?.start() }
+    }
+
+    private func layoutWorkPanel(in container: NSView) {
+        NSLayoutConstraint.deactivate(workPanelConstraints)
+        let width = workPanel.panelWidth
+        if !workPanelOpen {
+            workPanelConstraints = [
+                canvas.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                canvas.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                workPanel.widthAnchor.constraint(equalToConstant: width),
+                workPanel.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            ]
+        } else if workPanel.side == .right {
+            workPanelConstraints = [
+                canvas.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                canvas.trailingAnchor.constraint(equalTo: workPanel.leadingAnchor),
+                workPanel.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                workPanel.widthAnchor.constraint(equalToConstant: width),
+            ]
+        } else {
+            workPanelConstraints = [
+                workPanel.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                workPanel.widthAnchor.constraint(equalToConstant: width),
+                canvas.leadingAnchor.constraint(equalTo: workPanel.trailingAnchor),
+                canvas.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            ]
+        }
+        NSLayoutConstraint.activate(workPanelConstraints)
+    }
+
+    private func configureWorkPanel() {
+        workPanel.onClose = { [weak self] in
+            guard let self, self.workPanelOpen else { return }
+            self.toggleWorkPanel(nil)
+        }
+        workPanel.onRefresh = { [weak self] in
+            let runner = self?.workRunner
+            Task { await runner?.refreshNow() }
+        }
+        workPanel.onLayoutChange = { [weak self] _, _ in
+            guard let self, let container = self.window?.contentView else { return }
+            self.layoutWorkPanel(in: container)
+        }
+        workPanel.onJumpToTile = { [weak self] boardKey, objectID in
+            guard let self else { return }
+            if boardKey == self.board.id {
+                self.canvas.go(to: objectID)
+            } else if let app = NSApp.delegate as? AppDelegate, let target = app.controller(forBoardKey: boardKey) {
+                if let win = target.window { app.focusBoardWindow(win) }
+                target.canvas.go(to: objectID)
+            }
+        }
+        workPanel.onAnswerQuestion = { [weak self] boardKey, objectID, option, note in
+            let target = (NSApp.delegate as? AppDelegate)?.controller(forBoardKey: boardKey) ?? self
+            _ = try? target?.board.answerQuestion(objectID, option: option, note: note, confidence: nil)
+            self?.refreshWorkPanel()
+        }
+        workPanel.onDismissQuestion = { [weak self] boardKey, objectID in
+            let target = (NSApp.delegate as? AppDelegate)?.controller(forBoardKey: boardKey) ?? self
+            _ = try? target?.board.cancelQuestion(objectID)
+            self?.refreshWorkPanel()
+        }
+        workPanel.onSendReply = { [weak self] boardKey, terminalID, text in
+            guard let target = (NSApp.delegate as? AppDelegate)?.controller(forBoardKey: boardKey) ?? self,
+                  let send = target.composer.send else { return }
+            Task {
+                try? await send(text, terminalID, [], true)
+            }
+        }
+        workPanel.onRunAction = { [weak self] feed, command in
+            guard let runner = self?.workRunner else { return .failure(WorkFeedError("Work runner not started")) }
+            return await runner.runAction(feed: feed, command: command)
+        }
+        workPanel.onLoadRemoteImage = remote.map { [weak self] source in
+            { path in
+                guard let root = self?.board.root.path else { return nil }
+                let policy: HostFileRequest.Policy = path.hasPrefix("/")
+                    ? .pageImage(relative: nil, absolute: path, temps: [])
+                    : .boardImage(path)
+                let req = HostFileRequest(source: .directory(root), policy: policy, bytes: true)
+                guard let file = try? await source.files.read(req) else { return nil }
+                return NSImage(data: file.data)
+            }
+        }
+        workPanel.onOpenLocalFile = { [weak self] path in
+            guard self?.remote == nil else { return }
+            NSWorkspace.shared.open(URL(fileURLWithPath: path))
+        }
+    }
+
+    func workBoardSnapshot(isCurrent: Bool) -> WorkPanel.BoardSnapshot {
+        let boardTitle = remote?.title(of: board) ?? board.root.lastPathComponent
+        let needsItems = canvas.needsYouItems.map { item -> WorkPanel.NeedsRow in
+            let obj = board.objects[item.id]
+            let isQuestion = obj?.type == .question
+            let spec = isQuestion ? obj.map { QuestionSpec($0.props) } : nil
+            let title = obj.map { TileFrameView.title(for: $0) } ?? item.id
+            let msg = item.message ?? spec?.question ?? ""
+            return WorkPanel.NeedsRow(
+                key: "\(board.id):\(item.id)",
+                boardKey: board.id,
+                boardTitle: boardTitle,
+                isCurrentBoard: isCurrent,
+                objectID: item.id,
+                title: isQuestion ? (spec?.question.isEmpty == false ? spec!.question : title) : title,
+                message: isQuestion ? title : msg,
+                reason: item.reason,
+                options: spec?.options ?? [],
+                askConfidence: spec?.askConfidence ?? false,
+                isQuestion: isQuestion && spec?.status == .open,
+                isBlockedTerminal: obj?.type == .terminal && item.reason == .blocked
+            )
+        }
+        let agents = board.objects.values.compactMap { obj -> WorkPanel.AgentRow? in
+            guard obj.type == .terminal,
+                  let stateRaw = obj.props["lifecycle"]?["state"]?.string,
+                  let state = LifecycleState(rawValue: stateRaw) else { return nil }
+            let detail = obj.props["lifecycle"]?["question"]?.string ?? state.rawValue
+            let since = obj.props["lifecycle"]?["at"]?.number.map { Date(timeIntervalSince1970: $0) }
+            return WorkPanel.AgentRow(
+                key: "\(board.id):agent:\(obj.id)",
+                boardKey: board.id,
+                boardTitle: boardTitle,
+                isCurrentBoard: isCurrent,
+                objectID: obj.id,
+                title: TileFrameView.title(for: obj),
+                state: state,
+                detail: detail,
+                since: since
+            )
+        }
+        return WorkPanel.BoardSnapshot(boardKey: board.id, boardTitle: boardTitle, isCurrent: isCurrent, needsYou: needsItems, agents: agents)
+    }
+
+    private func refreshWorkPanel() {
+        let snapshots = (NSApp.delegate as? AppDelegate)?.openBoardSnapshots(current: self) ?? [workBoardSnapshot(isCurrent: true)]
+        workPanel.update(boards: snapshots, feeds: workFeedSnapshot)
+        let badge = workPanel.badgeSummary()
+        tiles.show(workCount: badge.count, tone: badge.tone, open: workPanelOpen)
+    }
+
+    private func navigatorCommands() -> [NavigatorRow] {
+        [
+            NavigatorRow(target: .command("work"), title: workPanelOpen ? "Hide Work Panel (H)" : "Show Work Panel (H)", kind: "Command", dot: nil, terms: ["work", "jobs", "panel"]),
+            NavigatorRow(target: .command("chrome"), title: canvas.chromeHidden ? "Show Board Chrome" : "Hide Board Chrome", kind: "Command", dot: nil, terms: ["chrome", "present"]),
+            NavigatorRow(target: .command("fit"), title: "Zoom to Fit", kind: "Command", dot: nil, terms: ["zoom", "fit"]),
+            NavigatorRow(target: .command("terminal"), title: "New Terminal", kind: "Command", dot: nil, terms: ["terminal", "shell", "new"]),
+            NavigatorRow(target: .command("note"), title: "New Note", kind: "Command", dot: nil, terms: ["note", "new", "markdown"]),
+            NavigatorRow(target: .command("file"), title: "Open File…", kind: "Command", dot: nil, terms: ["open", "file", "code"]),
+            NavigatorRow(target: .command("review"), title: "Review Changes", kind: "Command", dot: nil, terms: ["review", "diff", "git", "changes"]),
+            NavigatorRow(target: .command("group"), title: "Group Selection", kind: "Command", dot: nil, terms: ["group"]),
+            NavigatorRow(target: .command("ungroup"), title: "Ungroup", kind: "Command", dot: nil, terms: ["ungroup"]),
+            NavigatorRow(target: .command("remote"), title: "Open Remote…", kind: "Command", dot: nil, terms: ["remote", "ssh"]),
+        ]
+    }
+
+    private func runNavigatorCommand(_ id: String) {
+        switch id {
+        case "work": toggleWorkPanel(nil)
+        case "chrome": toggleCanvasChrome(nil)
+        case "fit": canvas.zoomToFit()
+        case "terminal": newTerminal(nil)
+        case "note": (NSApp.delegate as? AppDelegate)?.newNote(nil)
+        case "file": openCodeTile(nil)
+        case "review": reviewChanges(nil)
+        case "group": groupSelection(nil)
+        case "ungroup": ungroupSelection(nil)
+        case "remote": (NSApp.delegate as? AppDelegate)?.openRemote(nil)
+        default: break
+        }
     }
 
     private func refreshTiles() {
@@ -543,23 +740,13 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
             items = shown.map { TileBar.Item(id: $0.id, color: Self.tickColor($0, needs: needs[$0.id])) }
         }
         tiles.isHidden = canvas.chromeHidden || (items.isEmpty && group == nil)
-        bottomDeck.syncSeparator()
         tiles.show(group: groupName)
         tiles.show(items, current: canvas.focusedTile ?? (canvas.selection.count == 1 ? canvas.selection.first : nil))
         fitSize = canvas.contentView.frame.size
         tilesFit = canvas.tilesFit
         showTilesZoom()
         updateTargetList()
-
-        minimap.isHidden = canvas.chromeHidden || board.objects.isEmpty
-        if !minimap.isHidden {
-            let mapGroups = orderedGroups.map { CanvasMinimap.MapGroup(frame: $0.region) }
-            let mapTiles = canvas.tiles.keys.sorted().compactMap { id -> CanvasMinimap.MapTile? in
-                guard let tile = canvas.tiles[id], !tile.isHidden, let obj = board.objects[id] else { return nil }
-                return CanvasMinimap.MapTile(frame: tile.frame, color: Self.tickColor(obj, needs: needs[id]))
-            }
-            minimap.update(groups: mapGroups, tiles: mapTiles, visible: canvas.documentVisibleRect)
-        }
+        refreshWorkPanel()
     }
 
     private func showTilesZoom() {
@@ -598,7 +785,7 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         case nil: object.type == .terminal ? object.props["lifecycle"]?["state"]?.string?.capitalized : nil
         }
         tilePreview.show(tile, detail: state.map { "\(kind) · \($0)" } ?? (tile.title == kind ? "" : kind),
-                         x: container.convert(NSPoint(x: x, y: 0), from: nil).x, bottom: bottomDeck.frame.maxY + 8)
+                         x: container.convert(NSPoint(x: x, y: 0), from: nil).x, bottom: tiles.frame.maxY + 8)
     }
 
     /// The composer's terminals (`ComposerController.send`): `agent.prompt` from the user, set by
@@ -610,7 +797,7 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
 
     /// ⌘I (Edit ▸ Write Prompt): the composer takes the keyboard, from anywhere on the board.
     @objc func focusComposer(_ sender: Any?) {
-        if bottomDeck.isHidden { toggleCanvasChrome(nil) }
+        if tray.isHidden { toggleCanvasChrome(nil) }
         tray.focus()
     }
 
@@ -987,6 +1174,7 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
             return
         }
         isBoardOpen = false
+        stopWorkFeeds()
         if remote == nil {
             canvas.saveViewport()
             composer.save()
@@ -1081,7 +1269,8 @@ final class CanvasWindowController: NSWindowController, NSWindowDelegate, NSMenu
         guard window?.attachedSheet == nil else { return }
         if navigator.isOpen { return navigator.focusField() }
         let files = BoardFiles.of(navigationRoot, languages: languages)
-        navigator.open(rows: canvas.navigatorRows(), files: files.index)
+        let boards = (NSApp.delegate as? AppDelegate)?.openBoardTargets(excluding: self) ?? []
+        navigator.open(rows: canvas.navigatorRows(), files: files.index, commands: navigatorCommands(), boards: boards)
         files.refresh { [weak self] index in self?.navigator.update(files: index) }
     }
 

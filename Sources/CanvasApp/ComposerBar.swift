@@ -8,7 +8,7 @@ import CanvasCore
 /// half the window's height. A blocked target's question shows above the text. The bar edits
 /// the draft; `ComposerController` keeps it in step with the tray and sends it.
 @MainActor
-final class ComposerBar: NSView, NSTextViewDelegate {
+final class ComposerBar: NSVisualEffectView, NSTextViewDelegate {
     let text = ComposerTextView(usingTextLayoutManager: false)
     private let scroll = OverlayScrollView()
     private let placeholder = NSTextField(labelWithString: "")
@@ -55,7 +55,7 @@ final class ComposerBar: NSView, NSTextViewDelegate {
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        wantsLayer = true
+        Self.styleBar(self)
         text.isRichText = true
         text.importsGraphics = false
         text.allowsUndo = true
@@ -131,6 +131,13 @@ final class ComposerBar: NSView, NSTextViewDelegate {
     }
 
     required init?(coder: NSCoder) { fatalError("unused") }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.borderColor = NSColor.separatorColor.cgColor
+        }
+    }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()

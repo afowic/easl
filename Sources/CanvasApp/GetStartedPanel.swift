@@ -224,9 +224,9 @@ final class GetStartedPanel: NSVisualEffectView {
         case .none:
             "Press ⌘T for a terminal, run claude, codex, omp or opencode in it, and ask something, like \u{201C}what does this note say?\u{201D}. The chip waits in the tray for your prompt; answering the agent's own questions (Codex asks to trust the folder) doesn't use it."
         case .choose:
-            "Click \u{201C}\u{2192} choose a terminal\u{201D} at the right of the tray to pick your agent's terminal, then ask it something there."
+            "Click \u{201C}+ Add\u{201D} on the composer\u{2019}s To line to pick your agent\u{2019}s terminal, then ask it something there."
         case .agent:
-            "Press ⌘I and type a question after the token, like \u{201C}what does this note say?\u{201D}, then ⌘↩. Or ask in your agent's terminal and press Return: the mention goes with that prompt, to the terminal the tray's \u{2192} names; answering the agent's own questions doesn't use it."
+            "Press ⌘I and type a question after the token, like \u{201C}what does this note say?\u{201D}, then ⌘↩. Or ask in your agent's terminal and press Return: the mention goes with that prompt, to the terminal named on the To line; answering the agent's own questions doesn't use it."
         case .plain:
             "In the terminal, run claude, codex, omp or opencode and ask it something, like \u{201C}what does this note say?\u{201D}. The chip goes with your prompt. Any other program: ⌃⌥⇧⌘V pastes it in."
         }

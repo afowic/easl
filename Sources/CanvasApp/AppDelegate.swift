@@ -383,7 +383,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         backgroundLoads = [:]
         for load in remoteLoads.values { load.cancel() }
         remoteLoads = [:]
-        for controller in remoteControllers.values { controller.remote?.mirror.close() }
+        for controller in remoteControllers.values {
+            controller.stopWorkFeeds()
+            controller.remote?.mirror.close()
+        }
+        for controller in controllers.values { controller.stopWorkFeeds() }
         RemoteProcesses.shared.terminateAll()
         // Hosted terminals' connections; their sessions keep running on their hosts.
         TerminalHost.closeAll()
@@ -855,6 +859,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// `windows.focus`), as `bringForward` does.
     func focusBoardWindow(_ window: NSWindow) {
         bringForward(window)
+    }
+
+    func openBoardTargets(excluding current: CanvasWindowController) -> [NavigatorRow] {
+        openBoardsInOrder().compactMap { controller in
+            guard controller !== current else { return nil }
+            let key = controller.board.id
+            let title = controller.remote?.title(of: controller.board) ?? controller.board.root.lastPathComponent
+            let subtitle = controller.remote.map { "\($0.host.name) · \(controller.board.root.path)" } ?? controller.board.root.path
+            let needsCount = controller.canvas.needsYouItems.count
+            let reason: NeedsYouItem.Reason? = needsCount > 0 ? controller.canvas.needsYouItems.first?.reason : nil
+            return NavigatorRow(
+                target: .board(key),
+                title: needsCount > 0 ? "\(title) (\(needsCount))" : title,
+                kind: "Board",
+                dot: needsCount > 0 ? .systemOrange : nil,
+                needs: reason,
+                subtitle: (subtitle as NSString).abbreviatingWithTildeInPath,
+                terms: [title, subtitle, "board", "tab"]
+            )
+        }
+    }
+
+    func focusBoard(key: BoardID) {
+        guard let controller = controllers[key] ?? remoteControllers[key], let window = controller.window else { return }
+        bringForward(window)
+    }
+
+    func openBoardSnapshots(current: CanvasWindowController) -> [WorkPanel.BoardSnapshot] {
+        let ordered = openBoardsInOrder()
+        let sorted = ordered.sorted { lhs, _ in lhs === current }
+        return sorted.map { controller in
+            controller.workBoardSnapshot(isCurrent: controller === current)
+        }
+    }
+
+    func controller(forBoardKey key: String) -> CanvasWindowController? {
+        controllers[key] ?? remoteControllers[key]
     }
 
     /// Shows `window`'s tab in its tab group, unless the group is on a Space nobody is viewing:
@@ -1670,6 +1711,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func toggleBasics(_ sender: Any?) { keyController?.toggleBasics(sender) }
     @objc func toggleGetStarted(_ sender: Any?) { keyController?.toggleGetStarted(sender) }
     @objc func toggleCanvasChrome(_ sender: Any?) { keyController?.toggleCanvasChrome(sender) }
+    @objc func toggleWorkPanel(_ sender: Any?) { keyController?.toggleWorkPanel(sender) }
     @objc func toggleLassoSelection(_ sender: Any?) { keyController?.toggleLassoSelection(sender) }
     @objc func toggleBoardZoomPast100(_ sender: Any?) {
         CanvasView.allowBoardZoomPast100.toggle()
@@ -1989,6 +2031,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item("Show Web Inspector", #selector(toggleWebInspector(_:))),
             // Presenting: toolbar, tray, selection rings, author marks, code headers, markers.
             item("Hide Board Chrome", #selector(toggleCanvasChrome(_:))),
+            item("Work Panel", #selector(toggleWorkPanel(_:))),
             lasso,
             item("Exit Group", #selector(exitGroup(_:))),
             .separator(),

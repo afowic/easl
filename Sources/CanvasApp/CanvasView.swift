@@ -101,6 +101,7 @@ final class CanvasDocumentView: NSView {
         switch (event.keyCode, plain) {
         case (53, true): cancelOperation(nil)
         case (51, true), (117, true): deleteBackward(nil)
+        case (4, true): canvas?.onToggleWork?()
         default:
             // A selected changes tile's keys say to press Return first (they act once it has the keyboard).
             if canvas?.selectedChangesTile?.keyWhileSelected(event) == true { return }
@@ -233,6 +234,8 @@ final class CanvasView: NSScrollView {
     /// Tab (true: ⇧Tab) with the canvas holding the keyboard: an open panel (Get Started) takes
     /// it at its first (last) button; false when none is open.
     var onTab: ((Bool) -> Bool)?
+    /// Plain `H` while the canvas holds the keyboard toggles the Work & Running Jobs panel.
+    var onToggleWork: (() -> Void)?
     /// Whether a panel is open over the board that Esc on the canvas closes once nothing else
     /// is left to leave (Get Started), and closing it.
     var panelOpen: (() -> Bool)?
@@ -902,13 +905,6 @@ final class CanvasView: NSScrollView {
                     NSPoint(x: f.maxX, y: f.maxY),
                 ].map { handles.convert($0, from: document) }
             }
-    }
-
-    /// Pans the viewport (keeping current zoom) so `docPoint` sits centered in the view.
-    func centerViewport(at docPoint: NSPoint) {
-        let size = contentView.frame.size
-        let z = max(magnification, 0.05)
-        scroll(to: NSPoint(x: docPoint.x - size.width / 2 / z, y: docPoint.y - size.height / 2 / z))
     }
 
     /// The tile the user last clicked (its body or title bar): Code ▸ commands fall back to it

@@ -2,8 +2,8 @@ import AppKit
 import CanvasCore
 
 /// The popover for code navigation: hover docs, reference/definition/outline lists, and short
-/// messages. Mounted in the enclosing `CanvasView` at 1× screen scale so it stays crisp at any
-/// board zoom, never takes keyboard focus, and follows its anchor on pan/zoom. One at a time.
+/// messages. It lives in the canvas document rather than a separate window, so it pans and zooms
+/// with its tile, never takes keyboard focus, and shows up in `view.snapshot`. One at a time.
 @MainActor
 final class NavigationPanel: NSView {
     enum Kind { case hover, list, message }
@@ -13,11 +13,6 @@ final class NavigationPanel: NSView {
     let kind: Kind
     /// Hover panels close when the pointer leaves them (it may enter to read long docs).
     var onPointerExit: (() -> Void)?
-    private weak var anchorView: NSView?
-    private weak var hostContainer: NSView?
-    private var anchorPoint = NSPoint.zero
-    private var anchorLineHeight: CGFloat = 0
-    private var viewportObserver: NSObjectProtocol?
 
     static let maxSize = NSSize(width: 560, height: 360)
     private static let inset: CGFloat = 8
@@ -71,59 +66,28 @@ final class NavigationPanel: NSView {
         if kind != .list { dismiss() }
     }
 
-    /// Shows the panel below `anchor` (a point in `view`), pinned at 1× scale inside the enclosing
-    /// `CanvasView` (or window) and clamped to what's visible.
+    /// Shows the panel below `anchor` (a point in `view`), above the line when there's no room,
+    /// inside the nearest canvas document (or the window) and clamped to what's visible.
     func show(below anchor: NSPoint, lineHeight: CGFloat, in view: NSView) {
         Self.current?.dismiss()
-        let canvas = sequence(first: view, next: \.superview).first { $0 is CanvasView } as? CanvasView
-        let container: NSView = canvas ?? view.window?.contentView ?? view
-        anchorView = view
-        hostContainer = container
-        anchorPoint = anchor
-        anchorLineHeight = lineHeight
-        reposition()
-        container.addSubview(self)
-        Self.current = self
-        if let canvas {
-            viewportObserver = NotificationCenter.default.addObserver(
-                forName: NSView.boundsDidChangeNotification,
-                object: canvas.contentView,
-                queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated { self?.reposition() }
-            }
-        }
-    }
-
-    private func reposition() {
-        guard let view = anchorView, let container = hostContainer else { return }
-        if view.window == nil || view.window !== container.window {
-            dismiss()
-            return
-        }
-        let point = container.convert(anchorPoint, from: view)
-        let scaledLineHeight = abs(container.convert(NSSize(width: 0, height: anchorLineHeight), from: view).height)
-        let visible = container.bounds.insetBy(dx: 8, dy: 8)
-        if !visible.insetBy(dx: -40, dy: -40).contains(point) && superview != nil {
-            dismiss()
-            return
-        }
+        let container = sequence(first: view, next: \.superview).first { $0 is CanvasDocumentView } ?? view.window?.contentView ?? view
+        let point = container.convert(anchor, from: view)
+        let visible = container.visibleRect.insetBy(dx: 8, dy: 8)
         var origin = NSPoint(x: point.x, y: 0)
         let flipped = container.isFlipped
-        let belowY = flipped ? point.y + scaledLineHeight : point.y - scaledLineHeight - frame.height
+        // "Below" in screen terms: +y in a flipped container, -y otherwise.
+        let belowY = flipped ? point.y + lineHeight : point.y - lineHeight - frame.height
         let aboveY = flipped ? point.y - frame.height - 4 : point.y + 4
         let fitsBelow = flipped ? belowY + frame.height <= visible.maxY : belowY >= visible.minY
         origin.y = fitsBelow ? belowY : aboveY
         origin.x = min(max(origin.x, visible.minX), max(visible.minX, visible.maxX - frame.width))
         origin.y = min(max(origin.y, visible.minY), max(visible.minY, visible.maxY - frame.height))
         setFrameOrigin(origin)
+        container.addSubview(self)
+        Self.current = self
     }
 
     func dismiss() {
-        viewportObserver.map(NotificationCenter.default.removeObserver)
-        viewportObserver = nil
-        anchorView = nil
-        hostContainer = nil
         removeFromSuperview()
         if Self.current === self { Self.current = nil }
     }
