@@ -1,14 +1,14 @@
 #!/bin/sh
 # Build easl and assemble .build/easl.app (ad-hoc signed) so macOS and window managers
 # treat it as a real application. Usage: scripts/bundle.sh [debug|release]
-# EASL_VERSION (default: the VERSION file) and EASL_BUILD (default 1) set the bundle version.
+# EASL_VERSION (default: the FORK_VERSION file) and EASL_BUILD (default 1) set the bundle version.
 # EASL_BUNDLE_APP assembles it elsewhere (a frozen copy for studies), leaving the bundle a
 # running dev instance launched from .build/easl.app untouched.
 # Distribution signing (Developer ID, hardened runtime, notarization) is scripts/notarize.sh's.
 set -eu
 config="${1:-debug}"
 repo="$(cd "$(dirname "$0")/.." && pwd)"
-version="${EASL_VERSION:-$(cat "$repo/VERSION")}"
+version="${EASL_VERSION:-$(cat "$repo/FORK_VERSION")}"
 build="${EASL_BUILD:-1}"
 cd "$repo"
 swift build -j 2 -c "$config" --product Easl
