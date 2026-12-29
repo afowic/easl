@@ -10,8 +10,9 @@ if [[ $(uname -s) != Linux ]]; then
   exit 2
 fi
 
-# Unix socket paths hold about 100 bytes, and the tests' own directories take most of them.
-TMPDIR=$(mktemp -d /tmp/easl.XXXXXX)
+# Short, as Unix socket paths hold about 100 bytes and the tests' own directories take most of them. Without a
+# dot, at which codex-trust.test.ts would split the path.
+TMPDIR=$(mktemp -d /tmp/easl-XXXXXX)
 export TMPDIR
 trap 'chmod -R u+w "$TMPDIR"; rm -rf "$TMPDIR"' EXIT
 export PATH="$TMPDIR/zmx:$PATH"
