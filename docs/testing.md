@@ -493,11 +493,33 @@ phase and momentum remain forwarded to older hosts.
 
 The real Unix-socket viewer regression covers absent/false gesture advertisements,
 legacy input, stale gesture and stream replies, and current-answer board fallback.
-It runs WebKit and the actual remote tile through the native application event loop:
+It runs WebKit and the actual remote tile through the native application event loop.
+`failed-load` streams a page that goes by script to a port where nobody listens, ten times,
+and prints how long the viewer takes to say so. It then holds input as the message comes, types and
+pastes behind it, presses Retry twice, and gives the viewer's tile another page:
 
 ```sh
 python3 Tests/BrowserInitialAdmission/run.py --bin-path "$(swift build --build-system native -c release --show-bin-path)" --case remote-wheel
+python3 Tests/BrowserInitialAdmission/run.py --bin-path "$(swift build --build-system native -c release --show-bin-path)" --case failed-load
 ```
+
+The capture regression streams a real page to a viewer on a real socket, once as JPEG and once
+as video. An unchanged page must not be drawn, and a change made by style, canvas, frame, shadow
+root, scrolling or a transition, in a click's own frame or 800 ms later, must reach the viewer
+within 5 seconds, well before the 10-second recheck would find it. Canvas and style animations and
+a video must keep streaming, and a reload must end as loaded:
+
+```sh
+python3 Tests/BrowserCapture/run.py --bin-path "$(swift build --build-system native -c release --show-bin-path)"
+```
+
+The viewer's last picture must also become the page as it is after a wheel event, smooth
+scrolling and a wheel event of this Mac's own user, to the last bit as JPEG.
+
+`--measure N` prints drawings, CPU seconds and delays instead, about 9 minutes with N at 10;
+`--cases click,quiet` measures only those. Compare builds with `--link-only PATH` for each and
+`--executable PATH` in turns. A frame count alone proves nothing: input is reported with a frame
+even when the picture is an old one, so look at `pictures`.
 
 ```sh
 scripts/bundle.sh

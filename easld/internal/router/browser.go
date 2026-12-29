@@ -2,7 +2,9 @@ package router
 
 import (
 	"math"
+	"os"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/twaldin/easl/easld/internal/api"
@@ -81,19 +83,15 @@ func clientEntries(listed []clients.ListedClient, board string) []any {
 	return out
 }
 
-// fillMissingOwners has each browser tile on boards that names no drawing Mac drawn by the board's
-// earliest client, each fill an API write (Board.Sending): one easld couldn't send is left unmade.
+// fillMissingOwners has each browser tile on boards that names no drawing Mac drawn by the client that
+// draws a new one there (drawingOwner), and leaves the others where they are. Each fill is an API write
+// (Board.Sending): one easld couldn't send is left unmade.
 func (r *Router) fillMissingOwners(boards []string) {
 	for _, id := range boards {
 		b, ok := r.reg.Board(id)
 		if !ok {
 			continue
 		}
-		owner, ok := r.clients.Earliest(b.ID())
-		if !ok {
-			continue
-		}
-		machine := map[string]any{"id": owner.Identity, "host": owner.Host}
 		for _, o := range b.Objects() {
 			if o.Type != model.Browser {
 				continue
@@ -101,18 +99,31 @@ func (r *Router) fillMissingOwners(boards []string) {
 			if _, has := o.Props["drawingMachine"]; has {
 				continue
 			}
+			owner, ok := r.drawingOwner(b, o.Props["url"], nil)
+			if !ok {
+				continue
+			}
+			machine := map[string]any{"id": owner.Identity, "host": owner.Host}
 			_ = b.Sending(func() error { return b.WriteQuiet(o.ID, map[string]any{"drawingMachine": machine}) }, nil)
 		}
 	}
 }
 
-func (r *Router) drawingOwner(b *board.Board, from Conn) (clients.Owner, bool) {
+// drawingOwner is the app that draws a new page at url on b: the one that asks, else the one whose user
+// focused b last, else the earliest (clients.Registry.Drawer). A file is this machine's, and an app on
+// another would show its own of that name, or none.
+func (r *Router) drawingOwner(b *board.Board, url any, from Conn) (clients.Owner, bool) {
+	at, _ := url.(string)
+	if len(at) >= 5 && strings.EqualFold(at[:5], "file:") {
+		here, _ := os.Hostname()
+		return r.clients.DrawerOn(here, b.ID())
+	}
 	if from != nil {
 		if owner, ok := r.clients.Eligible(from, b.ID()); ok {
 			return owner, true
 		}
 	}
-	return r.clients.Earliest(b.ID())
+	return r.clients.Drawer(b.ID())
 }
 
 func (r *Router) withDrawing(b *board.Board, props map[string]any, from Conn) (map[string]any, error) {
@@ -125,7 +136,7 @@ func (r *Router) withDrawing(b *board.Board, props map[string]any, from Conn) (m
 	if _, ok := props["drawingMachine"].(map[string]any); ok {
 		return props, nil
 	}
-	owner, ok := r.drawingOwner(b, from)
+	owner, ok := r.drawingOwner(b, props["url"], from)
 	if !ok {
 		return props, nil
 	}
@@ -187,8 +198,9 @@ func (r *Router) drawingUnavailable(id, host, board, method string) error {
 	return fail(api.CodeUnavailable, "draws on %s, which is offline", label)
 }
 
-func (r *Router) browserTile(id string) (*board.Board, model.Object, error) {
-	b, err := r.boardForObject(id)
+// browserTile is the browser tile id, on the board that params p name (heldBoard).
+func (r *Router) browserTile(p map[string]any, id string) (*board.Board, model.Object, error) {
+	b, err := r.heldBoard(p, id)
 	if err != nil {
 		return nil, model.Object{}, err
 	}
@@ -228,7 +240,7 @@ func (r *Router) browserCall(p map[string]any) (any, error) {
 	if !ok || params == nil {
 		return nil, invalid("params must be an object")
 	}
-	b, o, err := r.browserTile(id)
+	b, o, err := r.browserTile(p, id)
 	if err != nil {
 		return nil, err
 	}
@@ -254,7 +266,7 @@ func (r *Router) browserReport(rid any, p map[string]any, c Conn) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	b, o, err := r.browserTile(id)
+	b, o, err := r.browserTile(p, id)
 	if err != nil {
 		return nil, err
 	}

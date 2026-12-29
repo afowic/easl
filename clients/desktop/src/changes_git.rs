@@ -4,7 +4,7 @@
 
 #[path = "changes_diff.rs"]
 mod diff;
-pub(in crate::viewer) use diff::{Diff, Line, wrap};
+pub(in crate::viewer) use diff::{Diff, File as DiffFile, Hunk as DiffHunk, Line, wrap};
 
 use easl_desktop::{CodeHost, Comparison, TransportError};
 use std::{
@@ -68,6 +68,8 @@ pub(super) enum Refused {
     Slow,
     Failed,
     Unconfirmed,
+    /// The diff itself says why not.
+    Not(&'static str),
 }
 
 impl Refused {
@@ -83,6 +85,7 @@ impl Refused {
             Self::Slow => "Git took too long.",
             Self::Failed => "Git refused.",
             Self::Unconfirmed => "No answer from Git.",
+            Self::Not(why) => why,
         }
     }
 }
@@ -204,6 +207,25 @@ pub(super) async fn act(host: &CodeHost, scope: &Scope, request: Request) -> Res
         host.run("run git", SCRIPT, &args, &request.input, MAX_RECEIPT, ACT).await
     };
     receipt(done, request, record)
+}
+
+/// Does `action` to a file of the diff that the user saw, its hunk or `lines` of that. If the file has changed
+/// since, as by the action before this one, then to what is there now, as long as the user saw that.
+pub(super) async fn act_on(
+    host: &CodeHost, scope: &Scope, seen: &Model, (file, hunk): (usize, Option<usize>), lines: Option<Range<usize>>, action: Action,
+) -> Result<Swap, Refused> {
+    let request = seen.request(file, hunk, lines.clone(), action).map_err(Refused::Not)?;
+    let done = act(host, scope, request).await;
+    if !matches!(done, Err(Refused::Stale)) {
+        return done;
+    }
+    let model = read(host, scope).await.ok_or(Refused::Stale)?;
+    let (file, hunk) = model.find(seen, (file, hunk)).ok_or(Refused::Stale)?;
+    if !model.offers(file, hunk, action) {
+        return Err(Refused::Not(model.refusal(file, action)));
+    }
+    let request = model.request(file, hunk, lines, action).map_err(Refused::Not)?;
+    act(host, scope, request).await
 }
 
 impl Request {
@@ -613,6 +635,8 @@ pub(in crate::viewer) struct Model {
     pub default_branch: String,
     /// Neither side has a commit that the other does not.
     pub at_head: bool,
+    /// The commits compared, whole, or for the working tree the last one it has. None if only the host knows.
+    pub ends: Option<[String; 2]>,
     /// Two commits, in a few digits each.
     pub commits: Option<[String; 2]>,
     /// [`look`] at the time.
@@ -763,7 +787,8 @@ impl Model {
             against,
             default_branch,
             at_head,
-            commits: raw.starts_with(b"commits\n").then(|| [base, head].map(|commit| commit[..commit.len().min(7)].to_owned())),
+            commits: raw.starts_with(b"commits\n").then(|| [&base, &head].map(|commit| commit[..commit.len().min(7)].to_owned())),
+            ends: Some([base, head]),
             looked,
             digest: digest.finish(),
             more,
@@ -804,6 +829,26 @@ impl Model {
             against: if base == "merge-base" { "the default branch".into() } else { base.clone() },
             at_head: named.is_empty() && base.eq_ignore_ascii_case("head"),
             ..Self::default()
+        }
+    }
+
+    /// Where this diff has a file or a hunk of the diff `seen`: a hunk with the same lines at the same place of the
+    /// base, or a file with nothing in it that was not there.
+    pub(in crate::viewer) fn find(&self, seen: &Self, (file, hunk): (usize, Option<usize>)) -> Option<(usize, Option<usize>)> {
+        let old = &seen.files[file];
+        let at = self.files.iter().position(|file| file.path() == old.path())?;
+        let (old, new) = (&old.section, &self.files[at].section);
+        let same = |a: &Hunk, b: &Hunk| {
+            a.old == b.old && a.lines.len() == b.lines.len()
+                && a.lines.iter().zip(&b.lines).all(|(a, b)| a.0 == b.0 && seen.raw[a.1.clone()] == self.raw[b.1.clone()])
+        };
+        match hunk {
+            Some(hunk) => {
+                let hunk = new.hunks.iter().position(|new| same(&old.hunks[hunk], new))?;
+                Some((at, Some(hunk)))
+            }
+            None if new.hunks.is_empty() => (new.side(1) == old.side(1)).then_some((at, None)),
+            None => new.hunks.iter().all(|new| old.hunks.iter().any(|old| same(old, new))).then_some((at, None)),
         }
     }
 
@@ -1036,4 +1081,4 @@ fn reach(blocks: &[Block]) -> Range<usize> {
 
 #[cfg(all(test, unix))]
 #[path = "changes_git_tests.rs"]
-mod tests;
+pub(super) mod tests;

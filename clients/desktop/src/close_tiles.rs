@@ -1,10 +1,11 @@
 //! Closing tiles, as Ctrl+W, Delete and a title's cross do: at once, and undone at once, except
-//! that a terminal ends what runs in it, so it asks first and names that.
+//! that a terminal ends what runs in it, so it asks first and names that. So does an undo that
+//! takes a terminal away.
 
-use super::{Viewer, icons, nav_history, shortcuts_config::Action, tile_frame, walkthrough};
+use super::{Viewer, canvas_edit::{Drag, Pointer, Replay, TitleControl}, icons, nav_history, shortcuts_config::Action, tile_frame, walkthrough};
 use crate::sessions::{self, Session};
-use easl_desktop::{Frame, Kind};
-use gpui::{Context, Div, MouseButton, MouseDownEvent, Stateful, Window, prelude::*};
+use easl_desktop::{BoardObject, Frame, Kind};
+use gpui::{App, Context, Div, MouseButton, MouseDownEvent, Stateful, Window, prelude::*};
 
 /// What a close leaves behind, for what comes next.
 #[derive(Clone, Debug, PartialEq)]
@@ -15,6 +16,12 @@ pub(super) struct Closed {
     pub(super) typing: bool,
 }
 
+/// An agent on another machine is known by what it reports.
+fn reported(terminal: &BoardObject) -> Option<Session> {
+    let report = terminal.agent_report.as_ref().filter(|_| terminal.runs_agent())?;
+    Some(Session { program: Some(report.kind.to_string()), background: Vec::new() })
+}
+
 impl Viewer {
     /// The cross at the right end of the title bar of `id`.
     pub(super) fn cross(&self, id: &str, scale: f32, cx: &Context<Self>) -> Stateful<Div> {
@@ -22,19 +29,36 @@ impl Viewer {
             Some(keys) => format!("Close   {keys}"),
             None => "Close".to_owned(),
         };
-        let id = id.to_owned();
         tile_frame::control(format!("close:{id}").into(), icons::CLOSE, tip.into(), scale, self.chrome_text().px(11.))
-            .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
-                if viewer.chrome_press(&id, event) {
-                    cx.stop_propagation();
-                    if event.click_count == 1 {
-                        viewer.leave_tile(window, cx);
-                        viewer.selection.select(&id);
-                        viewer.close_tiles(false, window, cx);
-                    }
-                    cx.notify();
-                }
-            }))
+            .on_mouse_down(MouseButton::Left, self.title_press(id, TitleControl::Close, cx))
+    }
+
+    /// Takes a press on `control` in the title bar of `id`, which acts once it is let go there.
+    pub(super) fn title_press(
+        &self, id: &str, control: TitleControl, cx: &Context<Self>,
+    ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+        let id = id.to_owned();
+        cx.listener(move |viewer, event: &MouseDownEvent, _, cx| {
+            if viewer.chrome_press(&id, event) {
+                cx.stop_propagation();
+                // The second press of a double click can be on the cross of the tile that was under the first.
+                let again = matches!(control, TitleControl::Close) && event.click_count > 1;
+                viewer.drag = (!again).then(|| Drag::Control(Pointer::new(super::xy(event.position)), id.clone(), control));
+            }
+        })
+    }
+
+    pub(super) fn title_control(&mut self, id: String, control: TitleControl, window: &mut Window, cx: &mut Context<Self>) {
+        match control {
+            TitleControl::Close => {
+                self.leave_tile(window, cx);
+                self.selection.select(&id);
+                self.close_tiles(false, window, cx);
+            }
+            TitleControl::Restart => self.restart_terminal(id, window, cx),
+            TitleControl::Zoom(zoom) => self.zoom_tile(&id, zoom),
+        }
+        cx.notify();
     }
 
     /// Closes the selected tiles. With `next`, the nearest tile left is selected, so that the same
@@ -44,9 +68,6 @@ impl Viewer {
         self.leave_text();
         if self.edits.texts.saving() {
             self.edits.texts.closing = Some(next);
-            return;
-        }
-        if self.edits.busy() {
             return;
         }
         let Some(scene) = self.edit_scene() else {
@@ -59,9 +80,7 @@ impl Viewer {
             area = Some(area.map_or(object.frame, |area| walkthrough::union(area, object.frame)));
             if object.kind == Kind::Terminal {
                 terminals.push(object.id.clone());
-                // An agent on another machine is known by what it reports.
-                agents.push(object.agent_report.as_ref().filter(|_| object.runs_agent())
-                    .map(|report| Session { program: Some(report.kind.to_string()), background: Vec::new() }));
+                agents.push(reported(object));
             }
         }
         let typing = self.terminals.typing().is_some() || self.browsers.typing(self.selection.single());
@@ -98,14 +117,44 @@ impl Viewer {
         }).detach();
     }
 
+    /// An undo, or a redo, of the change made `at` that revision ends `terminals`: it goes on by itself only if
+    /// nothing runs in them.
+    pub(super) fn ask_to_end(&mut self, direction: Replay, at: u64, terminals: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(scene) = self.edit_scene() else { return };
+        let agents: Vec<_> = terminals.iter().map(|id| scene.object(id).and_then(reported)).collect();
+        // They need not be in view, nor be what the user meant.
+        let what = match terminals.as_slice() {
+            [one] => super::short_line(scene.object(one).map_or("a terminal", BoardObject::terminal_notice_name)),
+            many => format!("{} terminals", many.len()),
+        };
+        let title = if direction == Replay::Undo { format!("Undo and close {what}?") } else { format!("Redo and close {what}?") };
+        let (scope, board, tiles) = ((self.link, scene.epoch), scene.board.clone(), terminals.clone());
+        let found = cx.background_executor().spawn(async move { sessions::sessions(&board, &tiles) });
+        cx.spawn_in(window, async move |this, cx| {
+            let found: Vec<_> = found.await.into_iter().zip(agents).map(|(found, agent)| found.or(agent)).collect();
+            let still = |viewer: &Self| viewer.edit_scene().is_some_and(|scene| (viewer.link, scene.epoch) == scope);
+            if found.iter().any(|session| *session != Some(Session::default())) {
+                let answer = this.update_in(cx, |viewer, window, cx| {
+                    still(viewer).then(|| viewer.ask_first(title, sessions::closing(&found), "Close", window, cx))
+                });
+                let Ok(Some(answer)) = answer else { return };
+                if answer.recv().await.is_err() {
+                    return;
+                }
+            }
+            let _ = this.update(cx, |viewer, cx| {
+                if still(viewer) {
+                    viewer.edits.replay_ending(direction, at, terminals);
+                    viewer.drain_edits();
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
     fn send_close(&mut self, ids: Vec<String>, after: Closed) {
-        if self.edits.busy() {
-            self.edits.notice = Some("Another edit is still saving.".into());
-        } else if let Some(scene) = &self.scene
-            && let Some(edit) = self.edits.close(scene, ids, after)
-        {
-            self.send_edit(edit);
-        }
+        self.edits.queue_close(ids, after);
+        self.drain_edits();
     }
 
     /// The tiles are gone: unless the user selected something else meanwhile, the nearest one left

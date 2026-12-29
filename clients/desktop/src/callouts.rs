@@ -4,7 +4,7 @@
 
 use super::attention::{Item, Reason};
 use super::board_view::{BoardView, Bounds as Area};
-use super::canvas_edit::Gesture;
+use super::canvas_edit::Moves;
 use super::drawing_toolbar::Tip;
 use super::{GROUP_HEADER, TILE_HEADER, Viewer, drawing, pixels, radius, short_line, titled};
 use crate::palette::{BOARD, DONE, FLOATING, HAIRLINE, INK, MUTED, rgb, tint};
@@ -161,7 +161,7 @@ fn told(callout: Stateful<Div>, text: Option<SharedString>, size: Pixels) -> Sta
 impl Viewer {
     /// The callouts of `board`, whose tiles `preview` has moved as they show.
     pub(super) fn callouts(
-        &self, board: &Scene, index: &BoardView, preview: Option<&Gesture>, viewport: Frame, window: &Window, cx: &Context<Self>,
+        &self, board: &Scene, index: &BoardView, preview: Option<Moves<'_>>, viewport: Frame, window: &Window, cx: &Context<Self>,
     ) -> Vec<AnyElement> {
         let items = self.board_tabs.active_attention();
         if items.is_empty() || self.picture.is_some() {
@@ -190,6 +190,7 @@ impl Viewer {
                 Some(Tile { at, frame, title: if titled(frame, zoom) { 1. + TILE_HEADER * zoom } else { 0. } })
             }));
         }
+        let [height, pad, icon, space] = [HEIGHT, PAD, ICON, SPACE].map(|length| f64::from(f32::from(chrome.px(length))));
         let typing = self.terminals.typing();
         let mut marks = Vec::new();
         let mut bubbles = Vec::new();
@@ -209,7 +210,9 @@ impl Viewer {
                 Reason::Done => (2., 0.),
             };
             let ring = grown(frame, stroke + inset);
-            if ring.intersects(viewport) {
+            // A selected question has the ring of the selection alone.
+            let ringed = item.reason != Reason::Ask || !self.selection.contains(&object.id);
+            if ringed && ring.intersects(viewport) {
                 let color = if item.reason == Reason::Done { tint(DONE, 0xa8) } else { rgb(item.reason.color()) };
                 let corner = radius(frame, object.kind == Kind::Group, zoom) + stroke + inset;
                 marks.push(div().absolute().left(pixels(ring.x)).top(pixels(ring.y)).w(pixels(ring.w)).h(pixels(ring.h))
@@ -225,8 +228,8 @@ impl Viewer {
             } else if blocked || item.reason == Reason::Marked && readable {
                 let tile = room.tiles.iter().find(|tile| std::ptr::eq(&board.objects[tile.at], object));
                 let tile = tile.map_or(Tile { at: usize::MAX, frame, title: 0. }, |tile| Tile { frame, ..*tile });
-                // Where its title is out of view, a pill says it.
-                if room.bubble(tile, ring, [0.; 2]).is_none() { away.push(one) } else { bubbles.push((one, tile, ring, readable)) }
+                // Where its title is out of view, a pill says it. How wide the bubble gets does not matter for that.
+                if room.bubble(tile, ring, [0., height]).is_none() { away.push(one) } else { bubbles.push((one, tile, ring, readable)) }
             }
         }
         let mut style = window.text_style();
@@ -236,7 +239,6 @@ impl Viewer {
             style.font_weight = weight;
             f64::from(f32::from(window.text_system().layout_line(text.clone(), size, &[style.to_run(text.len())], None).width.ceil()))
         };
-        let [height, pad, icon, space] = [HEIGHT, PAD, ICON, SPACE].map(|length| f64::from(f32::from(chrome.px(length))));
 
         for (Away { item, object, .. }, tile, ring, readable) in bubbles {
             let (name, says) = words(item);

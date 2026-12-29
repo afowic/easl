@@ -1,5 +1,7 @@
 use super::*;
-use easl_desktop::Link;
+use crate::viewer::mentions::Mention;
+use easl_desktop::{Link, Scene};
+use serde_json::json;
 use std::{
     fs,
     io::Write,
@@ -8,12 +10,12 @@ use std::{
     process::{Command, Stdio},
 };
 
-struct Repo {
+pub(in crate::viewer) struct Repo {
     dir: tempfile::TempDir,
     scope: Scope,
 }
 
-fn numbered(edits: &[(usize, &str)]) -> String {
+pub(in crate::viewer) fn numbered(edits: &[(usize, &str)]) -> String {
     (1..=60).map(|n| {
         let line = edits.iter().find(|(at, _)| *at == n).map_or_else(|| format!("line {n}"), |(_, text)| (*text).to_owned());
         line + "\n"
@@ -21,7 +23,7 @@ fn numbered(edits: &[(usize, &str)]) -> String {
 }
 
 impl Repo {
-    fn new(files: &[(&str, &str)]) -> Self {
+    pub fn new(files: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let comparison = Comparison { base: "HEAD".into(), ..Comparison::default() };
         let repo = Self { scope: Scope::new(dir.path().to_str().unwrap(), &comparison), dir };
@@ -33,11 +35,11 @@ impl Repo {
         repo
     }
 
-    fn path(&self, path: &str) -> PathBuf {
+    pub fn path(&self, path: &str) -> PathBuf {
         self.dir.path().join(path)
     }
 
-    fn write(&self, path: &str, text: &str) {
+    pub fn write(&self, path: &str, text: &str) {
         fs::create_dir_all(self.path(path).parent().unwrap()).unwrap();
         fs::write(self.path(path), text).unwrap();
     }
@@ -46,7 +48,7 @@ impl Repo {
         fs::read_to_string(self.path(path)).unwrap()
     }
 
-    fn git(&self, args: &[&str]) -> String {
+    pub fn git(&self, args: &[&str]) -> String {
         let done = Command::new("git").current_dir(self.dir.path())
             .args(["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "core.quotePath=false"])
             .args(args).output().unwrap();
@@ -59,7 +61,7 @@ impl Repo {
         self.git(&["commit", "-q", "-m", message]);
     }
 
-    fn status(&self) -> String {
+    pub fn status(&self) -> String {
         self.git(&["status", "--porcelain", "-uall"])
     }
 
@@ -142,7 +144,7 @@ impl Repo {
     }
 }
 
-const THREE: [(usize, &str); 3] = [(5, "five"), (30, "thirty\nand more"), (55, "fifty-five")];
+pub(in crate::viewer) const THREE: [(usize, &str); 3] = [(5, "five"), (30, "thirty\nand more"), (55, "fifty-five")];
 
 #[test]
 fn one_hunk_of_three_is_staged_unstaged_and_discarded_alone() {
@@ -170,6 +172,34 @@ fn one_hunk_of_three_is_staged_unstaged_and_discarded_alone() {
     assert_eq!(repo.read("a.txt"), numbered(&THREE));
     repo.undo(&redo).unwrap();
     assert_eq!(repo.read("a.txt"), numbered(&THREE[1..]));
+}
+
+/// All of them on the diff from before the first.
+#[test]
+fn actions_on_one_file_follow_each_other_on_the_diff_that_the_user_saw() {
+    let repo = Repo::new(&[("a.txt", &numbered(&[]))]);
+    repo.write("a.txt", &numbered(&THREE));
+    let seen = repo.model();
+    let host = CodeHost::of(&Link::Socket("/unused".into())).unwrap();
+    let act = |hunk, action| smol::block_on(act_on(&host, &repo.scope, &seen, (0, hunk), None, action));
+    let index = || repo.git(&["show", ":a.txt"]);
+    act(Some(0), Action::Stage).unwrap();
+    act(Some(1), Action::Stage).unwrap();
+    assert_eq!(index(), numbered(&THREE[..2]));
+    assert_eq!(act(Some(1), Action::Stage).unwrap_err(), Refused::Not("Already staged."));
+    act(Some(1), Action::Discard).unwrap();
+    assert_eq!(repo.read("a.txt"), numbered(&[THREE[0], THREE[2]]));
+    act(Some(2), Action::Stage).unwrap();
+    assert_eq!(act(Some(1), Action::Discard).unwrap_err(), Refused::Stale, "it is gone");
+    // What nobody saw is not staged along with the file, nor with the hunk that it is in now.
+    repo.write("a.txt", &numbered(&[THREE[0], (7, "unseen"), THREE[2]]));
+    let staged = index();
+    assert_eq!(act(None, Action::Stage).unwrap_err(), Refused::Stale);
+    assert_eq!(act(Some(0), Action::Stage).unwrap_err(), Refused::Stale);
+    assert_eq!(index(), staged);
+    repo.write("a.txt", &numbered(&[THREE[0], THREE[2]]));
+    act(None, Action::Stage).unwrap();
+    assert_eq!(repo.status(), "M  a.txt\n");
 }
 
 #[test]
@@ -961,9 +991,15 @@ fn a_conflict_a_filter_and_a_locked_index_are_refused() {
 
     repo.write("a.txt", "edited\n");
     let model = repo.model();
-    fs::write(repo.path(".git/index.lock"), "").unwrap();
+    let lock = repo.path(".git/index.lock");
+    fs::write(&lock, "").unwrap();
     assert_eq!(repo.act(&model, "a.txt", Some(0), Action::Stage).unwrap_err(), Refused::Locked);
-    fs::remove_file(repo.path(".git/index.lock")).unwrap();
+    let reader = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        fs::remove_file(lock).unwrap();
+    });
+    repo.act(&model, "a.txt", Some(0), Action::Stage).expect("it waits for one that only reads");
+    reader.join().unwrap();
 
     repo.commit("ours");
     repo.git(&["checkout", "-q", "-b", "other", "HEAD~1"]);
@@ -1043,6 +1079,40 @@ fn a_diff_shows_each_kind_of_file_with_its_lines_and_their_numbers() {
         ('+', 0, 4, "// end", true),
     ]));
     assert_eq!(diff.files[2].hunks[0].label, "Removed line 1");
+}
+
+/// The cases of easl.app, whose hunks are cut the same.
+#[test]
+fn a_mention_names_the_lines_of_a_hunk_on_the_side_they_are_on() {
+    let repo = Repo::new(&[("app.txt", &numbered(&[])), ("gone.txt", "line 1\nline 2\nline 3\n"), ("old.txt", &numbered(&[]))]);
+    repo.write("app.txt", &numbered(&[(3, "line 3 changed"), (20, "line 20\ninserted after 20")]));
+    fs::remove_file(repo.path("gone.txt")).unwrap();
+    repo.git(&["mv", "old.txt", "renamed.txt"]);
+    repo.write("renamed.txt", &numbered(&[(1, "one")]));
+    let head = Comparison { base: "HEAD".into(), ..Comparison::default() };
+    let tile = Scene::from_snapshot(serde_json::from_str(&json!({"board": "brd_a", "root": "/r", "revision": 1, "objects": [
+        {"id": "obj_a", "type": "changes", "z": 1, "rev": 1, "frame": {"x": 0, "y": 0, "w": 6, "h": 4}, "props": {"base": "HEAD"}},
+    ]}).to_string()).unwrap()).objects.remove(0);
+    let (model, diff, commit) = (repo.model(), shown(&repo, &head), repo.git(&["rev-parse", "HEAD"]));
+    let mention = |file: usize, hunk: usize, lines| Mention::change(&tile, &model, &diff.files[file], &diff.files[file].hunks[hunk], lines);
+    // The first hunk of app.txt: lines 1 and 2, line 3 as it was and as it is, and lines 4 to 6.
+    for (file, hunk, lines, path, side, [start, end], detail, label) in [
+        (0, 0, None, "app.txt", "new", [3, 3], "whole hunk +1 \u{2212}1 · unstaged", "app.txt:3"),
+        (0, 0, Some(2..4), "app.txt", "new", [3, 3], "changed lines · unstaged hunk", "app.txt:3"),
+        (0, 0, Some(2..3), "app.txt", "old", [3, 3], "removed line · unstaged hunk", "app.txt:3 (old)"),
+        (0, 0, Some(3..4), "app.txt", "new", [3, 3], "added line · unstaged hunk", "app.txt:3"),
+        (0, 0, Some(0..6), "app.txt", "new", [1, 5], "changed lines · unstaged hunk", "app.txt:1-5"),
+        (0, 1, Some(0..1), "app.txt", "new", [18, 18], "context line · unstaged hunk", "app.txt:18"),
+        (1, 0, None, "gone.txt", "old", [1, 3], "whole hunk +0 \u{2212}3 · unstaged", "gone.txt:1-3 (old)"),
+        (2, 0, Some(0..1), "old.txt", "old", [1, 1], "removed line · unstaged hunk", "old.txt:1 (old)"),
+    ] {
+        let mention = mention(file, hunk, lines);
+        assert_eq!(mention.target, json!({
+            "kind": "code", "object": "obj_a", "path": path, "side": side, "commit": commit.trim(), "diff": detail,
+            "lines": {"start": start, "end": end},
+        }));
+        assert_eq!(mention.label, label);
+    }
 }
 
 #[test]

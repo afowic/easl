@@ -26,6 +26,12 @@ pub(super) struct Boards {
 }
 
 impl Viewer {
+    /// Whether a host here that takes no edits is the Mac app before this one: an easld here is this
+    /// app's own.
+    pub(super) fn on_mac_app(&self) -> bool {
+        cfg!(target_os = "macos") && matches!(self.connection.host, Some(HostKey::Local { .. }))
+    }
+
     /// How the link to the machine does, in words and in a color.
     fn link_state(&self) -> (&'static str, u32) {
         if self.board_tabs.reconnecting() {
@@ -36,7 +42,9 @@ impl Viewer {
             Availability::Connecting => ("Connecting…", STALE),
             Availability::Disconnected(_) => ("Not connected", ERROR),
             Availability::Unlinked | Availability::Captured | Availability::Failed(_) => ("Not connected", MUTED),
-            live if live.badge(self.scene.as_ref()).0 == READ_ONLY => ("Connected, read only: update easl there", STALE),
+            live if live.badge(self.scene.as_ref()).0 == READ_ONLY => {
+                (if self.on_mac_app() { "Connected, read only while easl.app runs" } else { "Connected, read only: update easl there" }, STALE)
+            }
             _ => ("Connected", DONE),
         }
     }
@@ -104,7 +112,7 @@ impl Viewer {
         add.key = self.shortcuts.display(Action::OpenRemote).map(Into::into);
 
         rows.rule();
-        if !matches!(self.availability, Availability::Live | Availability::EmptyHost | Availability::Switching) && self.live.is_some() {
+        if (self.late || !matches!(self.availability, Availability::Live | Availability::EmptyHost | Availability::Switching)) && self.live.is_some() {
             rows.call("Reconnect", |viewer, window, cx| viewer.connect(window, cx)).key = Some("R".into());
         }
         if let Some(host) = host {

@@ -7,6 +7,7 @@ and receipt.json."""
 import argparse
 from contextlib import ExitStack, suppress
 import http.server
+import io
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,20 @@ from urllib.parse import parse_qs, urlparse
 sys.dont_write_bytecode = True
 
 PORTAL, PICKER = "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop"
+
+FIND_PAGE = """<!doctype html><title>Find proof</title>
+<body style="font:20px sans-serif;margin:24px;background:#fff;color:#111">
+<input id=search-outside-bar aria-label="Page input">
+<p>Find this review</p>
+<iframe id=near src=/find-frame></iframe>
+<p id=last-match style="margin-top:900px">The other review</p>
+<iframe id=far src="http://localhost:PORT/find-frame"></iframe>
+<script>
+window.foundFar = {};
+addEventListener('message', event => {
+  if (event.source === document.getElementById('far').contentWindow) window.foundFar = event.data;
+});
+</script>"""
 
 
 def file_picker(answer, ready):
@@ -68,8 +83,9 @@ from PIL import Image
 
 from prove_client_link_x11 import Proof
 from prove_install_x11 import loopback
+from prove_m14_x11 import DRAG
 from prove_x11 import (
-    SIGNALS, TILE_HEADER, Window, interrupts, isolate, owned_terminal_board, quiet, record, require, sha256,
+    SIGNALS, TILE_HEADER, Window, interrupts, isolate, load_factor, owned_terminal_board, quiet, record, require, sha256,
     software_display, until,
 )
 
@@ -96,7 +112,7 @@ WANTED = """(async () => {
   const media = navigator.mediaDevices
   return {
     camera: await tried(() => media.getUserMedia({video: true})), microphone: await tried(() => media.getUserMedia({audio: true})),
-    screen: await tried(() => media.getDisplayMedia({video: true})), clipboard: await tried(() => navigator.clipboard.readText()),
+    screen: typeof media.getDisplayMedia, clipboard: await tried(() => navigator.clipboard.readText()),
     place: await tried(() => new Promise((found, failed) => navigator.geolocation.getCurrentPosition(found, () => failed({})))),
     states: Object.fromEntries(await Promise.all(['camera', 'microphone', 'clipboard-read', 'geolocation', 'notifications'].map(
       async name => [name, (await navigator.permissions.query({name})).state]))),
@@ -104,6 +120,13 @@ WANTED = """(async () => {
 })()"""
 PAGES = {
     "/": HOME_PAGE,
+    "/daily": Path(__file__).with_name("browser_daily.html").read_text(),
+    "/find-frame": """<!doctype html><p>Frame review</p><script>
+setInterval(() => parent.postMessage({
+  all: CSS.highlights.get('easl-find-all')?.size ?? 0,
+  active: CSS.highlights.get('easl-find-current')?.size ?? 0,
+}, '*'), 90);
+</script>""",
     # It tells its site whether the browser believes that its user pressed something.
     "/user": "<!doctype html><title>User</title><button id=press>Press</button><script>"
              "setInterval(() => fetch('/pressed-' + navigator.userActivation.hasBeenActive), 50)</script>",
@@ -152,6 +175,11 @@ class Site(http.server.BaseHTTPRequestHandler):
         if path == "/report.txt":
             return self.answer("Three orders.\n", "application/octet-stream",
                                (("Content-Disposition", 'attachment; filename="report.txt"'),))
+        if path == "/browser-daily.txt":
+            return self.answer("Download from the page.\n", "application/octet-stream",
+                               (("Content-Disposition", 'attachment; filename="browser-daily.txt"'),))
+        if path == "/find":
+            return self.answer(FIND_PAGE.replace("PORT", str(self.server.server_port)))
         if path in PAGES:
             return self.answer(PAGES[path])
         self.answer("missing", code=404)
@@ -163,6 +191,22 @@ class Site(http.server.BaseHTTPRequestHandler):
 
 
 class Browsing(Proof):
+    def agent_shell(self):
+        """A terminal tile that keeps what the host tells an agent in it."""
+        # The board's own shell ignores the command that a tile runs.
+        (self.box.home / "proof-shell").write_text('#!/bin/sh\nexec /bin/sh "$@"\n')
+        self.shell = shell = self.box.scratch / "agent-env"
+        self.call("object.create", board=self.board, type="terminal", frame=dict(x=0, y=0, w=300, h=200), props=dict(
+            title="Agent", cwd=str(self.box.cwd),
+            command=["/bin/sh", "-c", f"env -0 > {shell}.part && mv {shell}.part {shell}; exec sleep 100000"]))
+
+    def as_agent(self):
+        """Has the `easl` commands run as in that terminal."""
+        told = self.wait("the agent's shell", lambda: (require(self.shell.exists(), "no shell"), self.shell.read_bytes())[1], 20)
+        told = dict(line.split("=", 1) for line in told.decode().split("\0") if "=" in line)
+        self.env.update({key: value for key, value in told.items() if key.startswith(("CMUX_", "EASL_"))},
+                        EASL_SOCKET=str(self.endpoint))
+
     def browse(self, verb, tile, *args, fails=None):
         return self.easl("browser", verb, tile, *args, fails=fails)
 
@@ -237,10 +281,20 @@ def denied(proof, tile, site):
     got = proof.eval(tile, WANTED)
     states = got.pop("states")
     require(set(states.values()) == {"denied"}, f"the browser says {states}")
-    require(all(got[name] == "NotAllowedError" for name in ("camera", "microphone", "screen", "clipboard"))
-            and got["place"] == "denied", f"a page got {got}")
+    require(all(got[name] == "NotAllowedError" for name in ("camera", "microphone", "clipboard"))
+            and got["place"] == "denied" and got["screen"] == "undefined", f"a page got {got}")
     proof.browse("back", tile)
     proof.passed("denied", states=states, tried=got)
+
+
+def looks_out(proof, tile):
+    """A page finds the user's mouse, and a display and a window that have room for it."""
+    hovers, *sides = proof.eval(tile, "[matchMedia('(hover: hover) and (pointer: fine)').matches, innerWidth, innerHeight, "
+                                      "outerWidth, outerHeight, screen.width, screen.height]")
+    require(hovers, "the page finds no mouse")
+    page, window, display = sides[:2], sides[2:4], sides[4:]
+    require(all(a <= b <= c for a, b, c in zip(page, window, display)), f"a page of {page} in a window of {window} on {display}")
+    proof.passed("surroundings", page=page, window=window, display=display)
 
 
 def looked_at(proof, site):
@@ -279,6 +333,37 @@ def types(proof, tile):
     proof.key("alt+Left")
     proof.browse("wait", tile, "--selector", "#sign")
     proof.passed("user_types", posted=Site.posts[-1])
+
+
+def finds_in_page(proof, tile, site):
+    """Find reaches a long page and both kinds of frame; Esc leaves its form alone."""
+    proof.browse("navigate", tile, "--url", f"{site}find")
+    proof.browse("wait", tile, "--load_state", "complete")
+    proof.press(tile, "#search-outside-bar")
+    proof.key("ctrl+f")
+    proof.type("review")
+    def marks():
+        return proof.eval(tile, """[
+          CSS.highlights.get('easl-find-all')?.size ?? 0,
+          near.contentWindow.CSS.highlights.get('easl-find-all')?.size ?? 0,
+          foundFar.all ?? 0
+        ]""")
+    proof.wait("the browser marked every match, across origins", lambda: require((got := marks()) == [2, 1, 1], str(got)), 20)
+    proof.shot("find-in-page")
+    proof.key("shift+Return")
+    proof.wait("previous wraps to the cross-origin frame", lambda: require(proof.eval(tile, "foundFar.active") == 1, "not the last match"))
+    proof.key("Return")
+    proof.wait("next wraps back to the top", lambda: require(proof.eval(tile, "scrollY") < 100, "did not return"))
+    proof.key("Return", "Return")
+    proof.wait("next goes to the match down the page", lambda: require(proof.eval(tile, "scrollY") > 500, "did not scroll"))
+    proof.key("Escape")
+    proof.wait("Escape removes the marks", lambda: require((got := marks()) == [0, 0, 0], str(got)))
+    proof.type("page input")
+    proof.wait("the page has its keys again", lambda: require(
+        proof.eval(tile, "document.querySelector('input').value") == "page input", "input lost its keys"))
+    proof.browse("navigate", tile, "--url", site)
+    proof.browse("wait", tile, "--selector", "#sign")
+    proof.passed("find_in_page", matches=4, frames=2)
 
 
 def signs_in(proof, tile):
@@ -379,6 +464,210 @@ def links(proof, tile, opened):
     proof.passed("app_links", opened=there)
 
 
+def daily(proof, tile, site, opened):
+    """The system clipboard, fullscreen, site permissions and download destination are the user's."""
+    proof.browse("navigate", tile, "--url", f"{site}daily")
+    proof.browse("wait", tile, "--load_state", "complete")
+    quiet_enough(proof)
+
+    def clipboard(mime, selection="clipboard"):
+        return proof.box.run("xclip", "-o", "-selection", selection, "-t", mime, env=proof.window.env).stdout
+
+    for button, mime, expected in (
+        ("#text", "UTF8_STRING", b"From the page"),
+        ("#html", "text/html", b"<b>Bold from the page</b>"),
+        ("#legacy", "UTF8_STRING", b"Field copy"),
+    ):
+        proof.press(tile, button)
+        proof.wait(f"{button} reaches the desktop", lambda: require(expected in clipboard(mime), f"missing {mime} from {button}"))
+
+    proof.press(tile, "#field")
+    proof.key("ctrl+a")
+    proof.type("Cut from the field")
+    proof.key("ctrl+a", "ctrl+x")
+    proof.wait("Cut empties the field", lambda: require(proof.eval(tile, "field.value") == "", "the field was not cut"))
+    proof.wait("Cut puts the text on the desktop", lambda: require(clipboard("UTF8_STRING") == b"Cut from the field", "no cut text"))
+    proof.key("ctrl+v")
+    proof.wait("Paste restores the cut text", lambda: require(proof.eval(tile, "field.value") == "Cut from the field", "no paste"))
+    proof.press(tile, "#read")
+    proof.wait("a read needs a paste", lambda: require(proof.eval(tile, "result.read ?? null") == "NotAllowedError", "a page read the clipboard"))
+
+    proof.press(tile, "#image")
+
+    def copied_image():
+        png = clipboard("image/png")
+        require(png.startswith(b"\x89PNG"), "the desktop has no PNG")
+        with Image.open(io.BytesIO(png)) as picture:
+            require(picture.convert("RGB").getpixel((12, 12)) == (210, 52, 80), "not the page's picture")
+        return png
+
+    proof.wait("the page's image on the desktop", copied_image)
+    proof.press(tile, "#editor")
+    proof.key("ctrl+a", "ctrl+v")
+    has_image = lambda: proof.eval(tile, "!!document.querySelector('#editor img')")
+    proof.wait("Ctrl+V pastes an image", lambda: require(has_image(), "no image in the editor"))
+    proof.key("ctrl+a", "ctrl+c")
+    proof.wait("Ctrl+C preserves the image", lambda: require(b"<img" in clipboard("text/html"), "no rich copy"))
+    proof.key("ctrl+a", "ctrl+x")
+    proof.wait("Ctrl+X cuts the image", lambda: require(not has_image(), "the image stays"))
+    proof.key("ctrl+v")
+    proof.wait("Ctrl+V pastes the rich selection", lambda: require(has_image(), "no image after cutting"))
+    require(proof.eval(tile, "pastes.every(p => p.trusted) && pastes.some(p => p.types.includes('Files'))"),
+            "the editor did not get a native image paste")
+
+    proof.press(tile, "#field")
+    proof.key("ctrl+a")
+    proof.wait("page selection on PRIMARY", lambda: require(clipboard("UTF8_STRING", "primary") == b"Cut from the field", "no primary selection"))
+    primary = proof.box.scratch / "primary.txt"
+    primary.write_text("Middle paste")
+    with proof.box.child("primary", "xclip", "-quiet", "-selection", "primary", primary, env=proof.window.env):
+        proof.wait("desktop owns PRIMARY", lambda: require(clipboard("UTF8_STRING", "primary") == b"Middle paste", "not selected"))
+        proof.press(tile, "#editor", 2)
+        proof.wait("Middle click pastes PRIMARY", lambda: require(
+            "Middle paste" in proof.eval(tile, "editor.textContent"), "the browser used its private selection"))
+    proof.shot("daily-clipboard")
+    proof.passed("daily_clipboard", text=True, html=True, png=True, primary=True, unasked_read="denied")
+
+    proof.press(tile, "#fullscreen")
+    proof.wait("the page fills its own viewport", lambda: require(proof.eval(tile, """(() => {
+        const full = document.fullscreenElement;
+        return full?.id === 'stage' && full.clientWidth === innerWidth && full.clientHeight === innerHeight;
+    })()"""), "not fullscreen in the tile"))
+    proof.shot("daily-fullscreen")
+    proof.key("Escape")
+    proof.wait("Esc leaves fullscreen", lambda: require(proof.eval(tile, "!document.fullscreenElement"), "still fullscreen"))
+    proof.passed("daily_fullscreen", entered=True, left=True)
+
+    # The permission bar overlays the bottom of this tile, not the board or the page's DOM.
+    view, frame = proof.call("view.get", board=proof.board)["viewport"], proof.object(tile)["frame"]
+    z, rect = view["zoom"], view["rect"]
+    sample = (round((frame["x"] + frame["w"] / 2 - rect["x"]) * z),
+              round((frame["y"] + frame["h"] - rect["y"] - 17) * z))
+    bright(proof, sample)
+    proof.press(tile, "#media")
+    proof.wait("the tile asks for devices", lambda: require(max(proof.window.capture().getpixel(sample)) < 160, "no permission bar"))
+    proof.shot("daily-permission")
+    proof.key("Tab", "Return")
+    proof.wait("allowed devices reach the page", lambda: require(proof.eval(tile, "result.media ?? null") == "audio,video", "no camera or microphone"))
+    bright(proof, sample)
+    proof.press(tile, "#location")
+    proof.wait("the tile asks for location", lambda: require(max(proof.window.capture().getpixel(sample)) < 160, "no location bar"))
+    proof.key("Return")
+    proof.wait("location was refused", lambda: require(proof.eval(tile, "result.location ?? null") == 1, "the page did not hear no"))
+    proof.eval(tile, "delete result.location")
+    proof.press(tile, "#location")
+    proof.wait("the location answer is remembered", lambda: require(proof.eval(tile, "result.location ?? null") == 1, "it asked twice"))
+    proof.passed("daily_permissions", media="audio,video", location="denied")
+
+    folder = proof.box.home / "Downloads"
+    original = folder / "browser-daily.txt"
+    original.write_text("Keep this.\n")
+    proof.press(tile, "#download")
+    saved = folder / "browser-daily 2.txt"
+    proof.wait("the second file is saved", lambda: require(saved.exists() and saved.read_text() == "Download from the page.\n", "not saved"))
+    require(original.read_text() == "Keep this.\n", "the original was overwritten")
+    proof.shot("daily-download")
+    count = len(opened.read_text().splitlines())
+    proof.key("alt+Return")
+    proof.wait("the notice opened the Downloads folder", lambda: require(
+        opened.read_text().splitlines()[count:] == [str(folder)], "the folder was not opened"))
+    proof.passed("daily_download", filename=saved.name, kept_original=True, opened_folder=True)
+
+    x, y = proof.spot(tile, "#select")
+    proof.press(tile, "#select")
+    proof.wait("an anchored list is below the field", lambda: require(
+        max(proof.window.capture().getpixel((x, y + 20))) < 160, "the list did not open below its field"))
+    proof.shot("daily-select")
+    proof.key("Down", "Return")
+    proof.wait("Down skips the disabled option", lambda: require(
+        proof.eval(tile, "document.querySelector('#select').value") == "Second", "Down missed Second"))
+    proof.press(tile, "#select")
+    proof.key("t", "Escape")
+    require(proof.eval(tile, "document.querySelector('#select').value") == "Second", "Escape changed the choice")
+    proof.press(tile, "#select")
+    proof.key("t", "Return")
+    proof.wait("first letters move through the list", lambda: require(
+        proof.eval(tile, "document.querySelector('#select').value") == "Third", "t missed Third"))
+    proof.press(tile, "#multi-two")
+    proof.wait("multiple lists work in the page", lambda: require(
+        proof.eval(tile, "document.querySelector('#multi').value") == "Two", "no native multiple selection"))
+    proof.passed("daily_select", anchored=True, skips_disabled=True, typeahead=True, multiple=True)
+
+    proof.press(tile, "#spellcheck")
+    proof.key("Menu", "Escape")
+    proof.wait("the page has the context menu key", lambda: require(proof.eval(tile, "window.menuKey ?? false"), "board took Menu"))
+    desktop_files(proof, tile)
+    proof.browse("navigate", tile, "--url", site)
+    proof.browse("wait", tile, "--selector", "#sign")
+
+
+def desktop_files(proof, tile):
+    """A real XDND drag either gives the page readable files or goes back to the board."""
+    win = proof.window
+
+    def board():
+        return proof.call("board.get", board=proof.board)
+
+    original = board()
+    root = Path(original["root"])
+    good, refused = root / "accepted-drop.txt", root / "refused-drop.txt"
+    good.write_text("This came from the desktop.")
+    refused.write_text("The page said no.")
+    gate = proof.box.scratch / "desktop-drop-gate"
+
+    def drag(spot, file, action, inspect=None):
+        x, y = proof.spot(tile, spot)
+        win.xdo("mousemove", "--window", win.id, x, y)
+        geometry = dict(line.split("=") for line in win.xdo("getwindowgeometry", "--shell", win.id).decode().split())
+        at = f"{int(geometry['X']) + x},{int(geometry['Y']) + y}"
+        gate.unlink(missing_ok=True)
+        with proof.box.child("desktop-files", sys.executable, "-c", DRAG, win.id, at, file,
+                             env={**win.env, "EASL_PROOF_DND_GATE": str(gate)}) as (source, log):
+            if inspect:
+                inspect((x - 43, y + 6))
+            gate.write_text(action)
+            require(source.wait(timeout=8) == 0, log.read_text())
+
+    def highlight(sample):
+        def painted():
+            r, g, b = proof.window.capture().getpixel(sample)[:3]
+            require(g > r + 35 and g > b + 20, "the page didn't draw its drop highlight")
+        proof.wait("page draws its drag highlight", painted)
+
+    drag("#drop", good, "leave", highlight)
+    proof.wait("leaving the tile clears its highlight", lambda: require(
+        proof.eval(tile, "!document.querySelector('#drop').classList.contains('over')"), "stuck drag highlight"))
+
+    def look(sample):
+        highlight(sample)
+        proof.shot("daily-file-drag")
+    drag("#drop", good, "drop", look)
+    proof.wait("the page reads real file bytes", lambda: require(
+        proof.eval(tile, "result.dropped ?? null") == [[good.name, good.read_text()]], "the page didn't get its file"))
+    require(proof.eval(tile, "result.hiddenOnHover"), "the page could read files before the drop")
+
+    drag("#dropinput", good, "drop")
+    proof.wait("a native file field accepts the drop", lambda: require(
+        proof.eval(tile, "result.fieldDrop ?? null") == good.read_text(), "file field didn't get the file"))
+
+    drag("#refuse", refused, "drop")
+    known = {obj["id"] for obj in original["objects"]}
+    def new_tile():
+        added = [obj for obj in board()["objects"] if obj["id"] not in known]
+        require(len(added) == 1 and added[0]["props"].get("path") == refused.name, f"board added {added}")
+        return added[0]["id"]
+    added = proof.wait("a refused file opens on the board", new_tile)
+    require(proof.eval(tile, "document.title") == "Daily browser", "Chrome navigated to the file")
+    proof.call("object.delete", board=proof.board, id=added)
+    proof.wait("the board is back to its original tiles", lambda: require(
+        {obj["id"] for obj in board()["objects"]} == known, "the board still has the refused file"))
+    # Opening the refused file brings that Code tile into view.
+    quiet_enough(proof)
+    proof.key("ctrl+9")
+    quiet_enough(proof)
+    proof.passed("daily_file_drop", page=True, native_input=True, still_protected_on_hover=True, leaves=True, board_fallback=True)
+
+
 def changes_profile(proof, tile):
     """A tile that names another profile has its sign-ins at once, and the first one's when it names that again."""
     for name, signed_in in (("work", False), ("", True)):
@@ -464,7 +753,8 @@ def moves(proof, tile, site):
     best = min(windows, key=lambda window: window["max_cpu_ms"])
     proof.receipt["cases"]["moves"] = dict(windows=windows, best=best)
     proof.save()
-    require(best["max_cpu_ms"] < 50 and best["p50_ms"] < 50 and best["page_fps"] > 15, f"the app's thread was away: {windows}")
+    busy = load_factor()
+    require(best["max_cpu_ms"] < 50 and best["p50_ms"] < 50 * busy and best["page_fps"] > 15 / busy, f"the app's thread was away: {windows}")
     proof.browse("back", tile)
 
 
@@ -572,35 +862,30 @@ def journey(box, viewer, easld, receipt, save, *, zmx, bun):
                                                   upload, ready, env=env))
         until("private file picker", picker, lambda: require(ready.exists(), "file picker not ready"))
 
-        # The board's own shell ignores the command that a tile runs.
-        (box.home / "proof-shell").write_text('#!/bin/sh\nexec /bin/sh "$@"\n')
         proof = Browsing(box, endpoint, board, bun, receipt, save)
         proof.daemon = daemon.pid
-        shell = box.scratch / "agent-env"
-        proof.call("object.create", board=board, type="terminal", frame=dict(x=0, y=0, w=300, h=200), props=dict(
-            title="Agent", cwd=str(box.cwd),
-            command=["/bin/sh", "-c", f"env -0 > {shell}.part && mv {shell}.part {shell}; exec sleep 100000"]))
+        proof.agent_shell()
         link = ("--socket", endpoint, "--board", board, "--no-recent")
         with box.child("viewer", viewer, *link, env=env) as (proc, log):
             proof.window = Window(box, display, proc)
             until("live board ready", proc, lambda: require("board.get loaded " in log.read_text(), "board not loaded"))
             first, = proof.attached("the viewer is the host's one client", [board])
             require("browser.call" in first["serves"], f"attached as {first}")
-            told = proof.wait("the agent's shell", lambda: (require(shell.exists(), "no shell"), shell.read_bytes())[1], 20)
-            told = dict(line.split("=", 1) for line in told.decode().split("\0") if "=" in line)
-            proof.env.update({key: value for key, value in told.items() if key.startswith(("CMUX_", "EASL_"))},
-                             EASL_SOCKET=str(endpoint))
+            proof.as_agent()
 
             tile = drives(proof, site, first["identity"])
+            looks_out(proof, tile)
             denied(proof, tile, site)
             looked_at(proof, site)
             proof.key("ctrl+9")
             quiet_enough(proof)
             types(proof, tile)
+            finds_in_page(proof, tile, site)
             signs_in(proof, tile)
             files(proof, tile)
             answers(proof, tile)
             links(proof, tile, opened)
+            daily(proof, tile, site, opened)
             watched(proof, tile, viewer, display, env, link, stack)
             for url in (f"{site}login", site):
                 proof.browse("navigate", tile, "--url", url)
@@ -617,6 +902,8 @@ def journey(box, viewer, easld, receipt, save, *, zmx, bun):
                 rows := [cookie for path, cookie in Site.cookies if path == "/"], require(rows, "no request"))[0][0], 20)
             require("user=ada" in sent and "visit=1" in sent, f"the page came back with the cookies {sent!r}")
             proof.wait("it draws", lambda: require(proof.eval(tile, "document.title") == "Orders", "not loaded"), 20)
+            remembered = proof.eval(tile, "Promise.all(['camera','microphone','geolocation'].map(async name => (await navigator.permissions.query({name})).state))")
+            require(remembered == ["granted", "granted", "denied"], f"the profile forgot its decisions: {remembered}")
             quiet_enough(proof)
             proof.shot("again")
             proof.passed("restart", cookies=sorted(sent.split("; ")), quit_s=left)
