@@ -4,7 +4,7 @@ import ImageIO
 import Testing
 @testable import CanvasCore
 
-@SurfaceHardwareCodec
+@Suite(.hardwareCodec) @SurfaceHardwareCodec
 struct SurfaceImageEncoderTests {
     private final class RefreshQueue {
         let queue = DispatchQueue(label: "easl.tests.surface.refresh")

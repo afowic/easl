@@ -10,7 +10,7 @@ actor SurfaceHardwareCodec {
     static let shared = SurfaceHardwareCodec()
 }
 
-@SurfaceHardwareCodec
+@Suite(.hardwareCodec) @SurfaceHardwareCodec
 struct SurfaceVideoTests {
     nonisolated private func image(width: Int = 64, height: Int = 64, red: Bool = false) throws -> CGImage {
         let context = try #require(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,

@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 import Testing
 import CanvasCore
 
-@SurfaceHardwareCodec
+@Suite(.hardwareCodec) @SurfaceHardwareCodec
 struct SurfaceImageDecoderTests {
     private func image(redLeftHalf: Bool = false, width: Int = 65, height: Int = 67,
                        noise: Bool = false) throws -> CGImage {
