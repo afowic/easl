@@ -260,7 +260,7 @@ private enum BrowserQuality {
 }
 
 #if !SURFACE_QUALITY_PROBE
-@SurfaceHardwareCodec
+@Suite(.hardwareCodec) @SurfaceHardwareCodec
 struct SurfaceVideoQualityTests {
     @Test func realBrowserPagesRetainSharpReferenceThroughTwoHundredDocsCaretTransitions() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/browser-quality")
