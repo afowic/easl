@@ -110,6 +110,10 @@ class ViewerReplay(TypedDict):
     changed: Required[list["CanvasObject"]]
     deleted: Required[list["Id"]]
     kept: Required[list["Id"]]
+    at: NotRequired[int]
+    did: NotRequired[str]
+    by: NotRequired[str]
+    ends: NotRequired[list["Id"]]
 
 SurfaceStream = str
 
@@ -139,6 +143,13 @@ class SurfaceFrame(TypedDict):
     canvas: NotRequired["SurfaceSize"]
     offset: NotRequired[int]
     total: NotRequired[int]
+    failed: NotRequired["SurfaceFailed"]
+
+class SurfaceFailed(TypedDict):
+    """The page's last load failed. It is on every frame while that holds, and a change of it sends a frame at once, also with the same picture, which may still be the page before. Absent: the page is fine, or the host is too old to say."""
+    url: Required[str]
+    reason: Required[str]
+    retry: NotRequired[int]
 
 class SurfaceFile(TypedDict):
     """A viewer-picked file held only in memory. All files in one answer total at most 8 MiB decoded, including empty files. No viewer path or drawing-machine staging file is sent."""
@@ -739,14 +750,14 @@ class BoardApi:
         params = {"board": board, "viewer": viewer, "since": since, "cursor": cursor, "routes": routes, "branch": branch}
         return self._call("board.get", params, ["board"])
 
-    def undo(self, *, viewer: "ViewerId", step: int, board: "Id" | None = None) -> dict[str, Any]:
-        """Undo this remote viewer's latest host-accepted step at or before step. Only fields still equal to the values that step wrote are reverted; concurrent edits remain and their objects appear in kept. The host retains up to 200 steps per viewer in memory. Nothing from another viewer or agent enters this viewer's history."""
-        params = {"board": board, "viewer": viewer, "step": step}
+    def undo(self, *, viewer: "ViewerId", board: "Id" | None = None, step: int | None = None, after: int | None = None, until: int | None = None, ends: list["Id"] | None = None) -> dict[str, Any]:
+        """Undo this remote viewer's latest host-accepted step at or before step. Only fields still equal to the values that step wrote are reverted; concurrent edits remain and their objects appear in kept. The host retains up to 200 steps per viewer in memory. Nothing from another viewer or agent enters this viewer's history. Without `step` (easld only, when events.subscribe answered `boardUndo`): undo the board's latest change, whoever made it, an agent or any window. An API write is one step, as are the writes of one viewer step unless another change came between them on the same objects; what no one chose (a terminal's lifecycle, a page's title, what a follow tile shows, what the host writes itself) is none. The host keeps the latest 200 in memory."""
+        params = {"board": board, "viewer": viewer, "step": step, "after": after, "until": until, "ends": ends}
         return self._call("board.undo", params, ["board"])
 
-    def redo(self, *, viewer: "ViewerId", step: int, board: "Id" | None = None) -> dict[str, Any]:
-        """Redo the fields this viewer's undo actually changed. Fields edited since that undo remain unchanged and their objects appear in kept. A new host-accepted step from this viewer clears its redo history."""
-        params = {"board": board, "viewer": viewer, "step": step}
+    def redo(self, *, viewer: "ViewerId", board: "Id" | None = None, step: int | None = None, after: int | None = None, until: int | None = None, ends: list["Id"] | None = None) -> dict[str, Any]:
+        """Redo the fields this viewer's undo actually changed. Fields edited since that undo remain unchanged and their objects appear in kept. A new host-accepted step from this viewer clears its redo history. Without `step` (easld only, when events.subscribe answered `boardUndo`): make the change that board.undo took back last again, unless anyone changed the board since."""
+        params = {"board": board, "viewer": viewer, "step": step, "after": after, "until": until, "ends": ends}
         return self._call("board.redo", params, ["board"])
 
     def history(self, *, board: "Id" | None = None, since: Union[int, str] | None = None, limit: int | None = None, kinds: list[Literal["created", "updated", "deleted", "viewport", "selection", "follow", "restart", "message"]] | None = None) -> dict[str, Any]:
@@ -895,6 +906,16 @@ class TrayApi:
         return self._call("tray.commit", params, ["board"])
 
 @_snake_case_hints
+class PageApi:
+    def __init__(self, call: Callable[[str, dict[str, Any], list[str]], Any]) -> None:
+        self._call = call
+
+    def send(self, *, id: "Id", board: "Id" | None = None, opening: str | None = None, payload: Any | None = None, submit: dict[str, Any] | None = None, gesture: bool | None = None) -> dict[str, Any]:
+        """easld only, for a viewer that runs an HTML tile's page: hands what the page says to the agent terminal that made the tile, as `canvasKit.send` (`payload`) and `canvasKit.submit` (`submit`) do. The agent reads it from agent.inbox as untrusted page data, never as a prompt, and `gesture` wakes it with one notice of ids alone. Refused with nothing changed: a creator that is gone, exited or restarting (`unavailable`, `conflict`), one that takes no page messages (`unsupported`: it needs agent.report protocol 3 or later, on the page's own board), a payload over 64 KiB (`too_large`), and a full queue or more than 8 messages in 10 seconds (`refused`). A submission to an agent that takes no page messages is recorded all the same, for the agent to find, with the `reason` instead of a `message`. An older easld answers unknown method."""
+        params = {"id": id, "board": board, "opening": opening, "payload": payload, "submit": submit, "gesture": gesture}
+        return self._call("page.send", params, [])
+
+@_snake_case_hints
 class FollowApi:
     def __init__(self, call: Callable[[str, dict[str, Any], list[str]], Any]) -> None:
         self._call = call
@@ -1014,9 +1035,9 @@ class BrowserApi:
     def __init__(self, call: Callable[[str, dict[str, Any], list[str]], Any]) -> None:
         self._call = call
 
-    def call(self, *, id: "Id", method: Literal["browser.navigate", "browser.back", "browser.forward", "browser.reload", "browser.url.get", "browser.eval", "browser.snapshot", "browser.screenshot", "browser.click", "browser.dblclick", "browser.hover", "browser.focus", "browser.check", "browser.uncheck", "browser.scroll_into_view", "browser.type", "browser.fill", "browser.press", "browser.scroll", "browser.wait"], params: dict[str, Any], caller: "Id" | None = None) -> dict[str, Any]:
+    def call(self, *, id: "Id", method: Literal["browser.navigate", "browser.back", "browser.forward", "browser.reload", "browser.url.get", "browser.eval", "browser.snapshot", "browser.screenshot", "browser.click", "browser.dblclick", "browser.hover", "browser.focus", "browser.check", "browser.uncheck", "browser.scroll_into_view", "browser.type", "browser.fill", "browser.press", "browser.scroll", "browser.wait"], params: dict[str, Any], board: "Id" | None = None, opening: str | None = None, caller: "Id" | None = None) -> dict[str, Any]:
         """Run a page-scoped cmux browser command on this browser tile's persisted drawingMachine. Easld forwards only to that attached identity, never to the most recently focused viewer. The drawing Mac uses its own page and profile. Results and errors pass through in memory, an error's message cut, where it must be, to the line easld can send; no page body, image, cookie or profile is stored by easld. Offline returns unavailable naming the drawing machine. Structural cmux open, list and close stay on easld. The Mac app's host API answers unsupported; its own agents use the cmux socket."""
-        params = {"id": id, "method": method, "params": params, "caller": caller}
+        params = {"id": id, "board": board, "opening": opening, "method": method, "params": params, "caller": caller}
         return self._call("browser.call", params, ["caller"])
 
     def report(self, *, id: "Id", url: str | None = None, page_title: str | None | _Unset = _UNSET, caller: "Id" | None = None, actor: Literal["user", "system"] | None = None) -> dict[str, Any]:
@@ -1047,6 +1068,7 @@ class GeneratedApi:
         self.object = ObjectApi(call)
         self.layout = LayoutApi(call)
         self.tray = TrayApi(call)
+        self.page = PageApi(call)
         self.follow = FollowApi(call)
         self.view = ViewApi(call)
         self.session = SessionApi(call)
@@ -1057,7 +1079,7 @@ class GeneratedApi:
         self.browser = BrowserApi(call)
         self.text = TextApi(call)
 
-METHODS = ["image.preview","code.preview","changes.preview","surface.stream","surface.ack","surface.progress","surface.input","surface.answer","surface.stop","system.ping","agent.prompt_epoch","app.metrics","app.update","board.get","board.undo","board.redo","board.history","board.list","board.stale","board.open","board.open_remote","board.close","board.export","object.get","object.find","object.create","object.update","object.upsert","object.delete","object.measure","object.reload","object.batch","layout.place","layout.stack","layout.translate","layout.grid","layout.check","tray.list","tray.stage","tray.unstage","tray.drain","tray.commit","agent.report","agent.report_session","agent.release","agent.list","agent.prompt","agent.wait","agent.read","agent.inbox","agent.restart","follow.report","view.seen","view.attention","view.get","view.open_file","view.open_url","view.render","view.snapshot","session.spawn","session.list","session.kill","relay.open","events.subscribe","viewer.activity","client.attach","client.list","browser.call","browser.report","text.measure"]
+METHODS = ["image.preview","code.preview","changes.preview","surface.stream","surface.ack","surface.progress","surface.input","surface.answer","surface.stop","system.ping","agent.prompt_epoch","app.metrics","app.update","board.get","board.undo","board.redo","board.history","board.list","board.stale","board.open","board.open_remote","board.close","board.export","object.get","object.find","object.create","object.update","object.upsert","object.delete","object.measure","object.reload","object.batch","layout.place","layout.stack","layout.translate","layout.grid","layout.check","tray.list","tray.stage","tray.unstage","tray.drain","tray.commit","agent.report","agent.report_session","agent.release","agent.list","agent.prompt","agent.wait","agent.read","agent.inbox","agent.restart","page.send","follow.report","view.seen","view.attention","view.get","view.open_file","view.open_url","view.render","view.snapshot","session.spawn","session.list","session.kill","relay.open","events.subscribe","viewer.activity","client.attach","client.list","browser.call","browser.report","text.measure"]
 
 # Reads the client re-sends when the connection drops after sending (the app restarted), with `timeoutMs` reduced by the time already spent.
 RESEND_METHODS = ["agent.wait"]

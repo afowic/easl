@@ -6,7 +6,7 @@ package api
 const SchemaVersion = 2
 
 // SchemaHash is the first 16 hex digits of the SHA-256 of the schema file this build was generated from (client.attach `schema`).
-const SchemaHash = "90d23ab2e9c0746f"
+const SchemaHash = "a6da23327531ca43"
 
 // Error codes of a failed response's `error.code`, with what each means.
 const (
@@ -101,12 +101,12 @@ var Methods = map[string]ParamSpec{
 		Required: nil,
 	},
 	"board.undo": {
-		Accepted: []string{"board", "viewer", "step"},
-		Required: []string{"viewer", "step"},
+		Accepted: []string{"board", "viewer", "step", "after", "until", "ends"},
+		Required: []string{"viewer"},
 	},
 	"board.redo": {
-		Accepted: []string{"board", "viewer", "step"},
-		Required: []string{"viewer", "step"},
+		Accepted: []string{"board", "viewer", "step", "after", "until", "ends"},
+		Required: []string{"viewer"},
 	},
 	"board.history": {
 		Accepted: []string{"board", "since", "limit", "kinds"},
@@ -248,6 +248,10 @@ var Methods = map[string]ParamSpec{
 		Accepted: []string{"target", "caller", "mode", "args", "force"},
 		Required: []string{"target", "mode"},
 	},
+	"page.send": {
+		Accepted: []string{"id", "board", "opening", "payload", "submit", "gesture"},
+		Required: []string{"id"},
+	},
 	"follow.report": {
 		Accepted: []string{"tile", "path", "range", "changes", "action"},
 		Required: []string{"tile", "path", "action"},
@@ -313,7 +317,7 @@ var Methods = map[string]ParamSpec{
 		Required: nil,
 	},
 	"browser.call": {
-		Accepted: []string{"id", "method", "params", "caller"},
+		Accepted: []string{"id", "board", "opening", "method", "params", "caller"},
 		Required: []string{"id", "method", "params"},
 	},
 	"browser.report": {
@@ -432,6 +436,14 @@ type ViewerReplay struct {
 	Deleted []Id           `json:"deleted"`
 	// Objects with fields left unchanged because another edit replaced them.
 	Kept []Id `json:"kept"`
+	// Without `step`: the revision the board had when the change was made; omitted when there was none to replay.
+	At *int `json:"at,omitempty"`
+	// With `at`: what the change did, e.g. `created 9 code tiles, 6 arrows; moved a note`.
+	Did *string `json:"did,omitempty"`
+	// With `at`: who made it when it wasn't this viewer: the agent's terminal's name, else its agent's kind, else `an agent`, or `another window`.
+	By *string `json:"by,omitempty"`
+	// The terminals the replay would end that the request's `ends` leaves out: nothing was replayed.
+	Ends []Id `json:"ends,omitempty"`
 }
 
 // SurfaceStream: A session owned only by the connection that opened it; never transferable between connections or reconnected clients.
@@ -473,7 +485,18 @@ type SurfaceFrame struct {
 	// Refresh transport chunk byte offset. Only with refresh=true, format=h264 and total. The first chunk starts at zero; chunks are ordered.
 	Offset *int `json:"offset,omitempty"`
 	// Whole encoded refresh size. Each chunk contains exactly min(16384,total-offset) decoded bytes, with constant frame metadata.
-	Total *int `json:"total,omitempty"`
+	Total  *int           `json:"total,omitempty"`
+	Failed *SurfaceFailed `json:"failed,omitempty"`
+}
+
+// SurfaceFailed: The page's last load failed. It is on every frame while that holds, and a change of it sends a frame at once, also with the same picture, which may still be the page before. Absent: the page is fine, or the host is too old to say.
+type SurfaceFailed struct {
+	// A web address without its query, fragment and userinfo, `file:///` and the name of a file, or the scheme alone of any other address: a sign-in code stays on the drawing machine.
+	URL string `json:"url"`
+	// One of a few known texts, such as `connection refused`, or `did not load`: the system's own text may hold a path. Empty until the browser says why.
+	Reason string `json:"reason"`
+	// Whole seconds from the failure until the host tries again by itself. Absent: it does not, or only once the server answers.
+	Retry *int `json:"retry,omitempty"`
 }
 
 // SurfaceFile: A viewer-picked file held only in memory. All files in one answer total at most 8 MiB decoded, including empty files. No viewer path or drawing-machine staging file is sent.

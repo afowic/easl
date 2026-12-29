@@ -7,6 +7,7 @@ use super::code_tiles::{CodeTiles, Request};
 use super::graph_tiles::GraphTiles;
 use super::icons::Icon;
 use super::image_tiles::{self, Art, Images};
+use super::kept_tiles::Kept;
 use super::miniature::{Pen, Shot, Sketch, Small, TitleBar, Type, whole};
 use super::note_tiles::NoteTiles;
 use super::terminal_view::Terminals;
@@ -28,10 +29,19 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 /// One tile of a board that is zoomed out.
 pub(super) struct Tile {
     pub(super) frame: Frame,
-    pub(super) picture: Option<Shot>,
+    pub(super) face: Face,
     /// How round its corners are.
     pub(super) corner: f64,
     pub(super) edge: u32,
+}
+
+/// What there is of a tile to show.
+pub(super) enum Face {
+    /// Nothing yet.
+    Blank,
+    Small(Shot),
+    /// All of it, with its corners and its edge.
+    Kept(Kept),
 }
 
 /// The tiles between two other things on the board, which share a canvas.
@@ -60,7 +70,7 @@ impl Overview {
 
 impl Tile {
     fn paint(self, origin: gpui::Point<Pixels>, window: &mut Window) {
-        let Self { frame, picture, corner, edge } = self;
+        let frame = self.frame;
         let scale = window.scale_factor();
         // On whole pixels of the display, as the tile itself.
         let whole = |length: Pixels| px(device_pixel(length.into(), scale) / scale);
@@ -68,12 +78,18 @@ impl Tile {
             point(whole(origin.x + pixels(frame.x)), whole(origin.y + pixels(frame.y))),
             size(whole(pixels(frame.w)), whole(pixels(frame.h))),
         );
+        self.paint_at(bounds, window);
+    }
+
+    pub(super) fn paint_at(self, bounds: Bounds<Pixels>, window: &mut Window) {
+        let Self { face, corner, edge, .. } = self;
         let corners = Corners::all(pixels(corner));
-        match picture {
-            Some(Shot { image, level }) => {
+        match face {
+            Face::Kept(kept) => return kept.paint(bounds, window),
+            Face::Small(Shot { image, level }) => {
                 let _ = window.paint_image(bounds, bounds, corners, image, level, false);
             }
-            None => window.paint_quad(fill(bounds, rgb(TILE)).corner_radii(corners)),
+            Face::Blank => window.paint_quad(fill(bounds, rgb(TILE)).corner_radii(corners)),
         }
         window.paint_quad(gpui::outline(bounds, rgb(edge), gpui::BorderStyle::Solid).corner_radii(corners));
     }
@@ -87,8 +103,15 @@ pub(super) struct Bar<'a> {
     /// How a terminal's program does.
     pub(super) says: Option<(SharedString, u32)>,
     pub(super) author: Option<&'a str>,
+    /// The other machine that draws its page.
+    pub(super) place: Option<&'a str>,
     /// The content zoom, unless that is 100%.
     pub(super) percent: Option<u32>,
+}
+
+/// What a title bar says of a page that the machine `host` draws.
+pub(super) fn drawn_on(host: &str) -> SharedString {
+    format!("on {}", short_line(host)).into()
 }
 
 impl Bar<'_> {
@@ -106,6 +129,7 @@ impl Bar<'_> {
         let title = (SharedString::from(short_line(&self.title)), style(pen, FontWeight::MEDIUM, text.title.0, INK));
         let detail = style(pen, FontWeight::NORMAL, text.detail.0, MUTED);
         let level = self.percent.map(|percent| (SharedString::from(format!("{percent}%")), detail));
+        let snapshot = snapshot.or_else(|| self.place.map(drawn_on));
         let kept = level.as_ref().map_or(0., |(text, style)| f64::from(GAP) + pen.width(text, *style));
         let mut words = Vec::new();
         if let Some((says, color)) = self.says.clone().filter(|(says, _)| !says.is_empty()) {
@@ -172,9 +196,11 @@ impl Contents<'_> {
             Kind::Terminal => self.terminals.screen_version(&object.id),
             Kind::Browser => self.browsers.still(object).map(|image| image.id.0 as u64),
             Kind::Changes => self.changes.version(&object.id),
+            Kind::Note => self.notes.version(&object.id),
             Kind::Image => self.images.snapshot(&object.id).map(|image| image.id.0 as u64),
             Kind::Html | Kind::Video => self.browsers.still(object).or_else(|| self.web.still(&object.id))
                 .or_else(|| self.images.snapshot(&object.id)).map(|image| image.id.0 as u64),
+            Kind::Diagram => object.calls().map(|calls| calls.version),
             _ => None,
         }
     }

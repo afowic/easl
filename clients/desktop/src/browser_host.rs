@@ -9,16 +9,19 @@
 use super::{
     board_tabs::BoardKey,
     browser_verbs::{self as verbs, Command, Until, is_served_here},
+    draws_on::{Machine, Own},
     surface_host::{Stream, Streams},
     web_engine::{self, Answer, Engine, Event, Fault, Lease, Page, Popup, REDRAWN, RESIZED, Told, within},
     web_page::Wheels,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use easl_desktop::browser_surface::{
-    Answer as Answered, AnswerOutcome, AnswerValue, Clip, Dialog, DialogKind, Input, Output, PageState, Picture, SurfaceNotice, Take,
+    Answer as Answered, AnswerOutcome, AnswerValue, Clip, Dialog, DialogKind, ELSEWHERE, Failed, Input, Output, PageState, Picture, SelectMenu,
+    SurfaceNotice, Take,
 };
 use easl_desktop::{
-    BoardObject, Frame, Kind, TransportError, client_link::{Call, Failure, Identity, Pusher, Reply, Service, machine_name},
+    BoardObject, CodeHost, Frame, Kind, PageLook, TransportError, client_link::{Call, Failure, Identity, Pusher, Reply, Service, machine_name},
+    host_ports::{Hold, HostPorts, local_port},
 };
 use image::ImageFormat;
 use serde::Deserialize;
@@ -28,7 +31,9 @@ use smol::{
     Timer,
     channel::{self, Receiver, Sender, TrySendError},
     future,
+    io::AsyncReadExt,
     lock::Mutex as AsyncMutex,
+    net::TcpStream,
 };
 use std::{
     collections::HashMap,
@@ -36,15 +41,19 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// How long a page stays visible to its scripts after an agent's last command (docs/contracts.md).
 const DRIVEN: Duration = Duration::from_secs(60);
 /// How long a page that nobody uses is kept.
 const RELEASE: Duration = Duration::from_secs(120);
+/// The same for one that would lose what the user did in it, and the most pages that this is for: those
+/// that they put something into last, and the two of a sign-in among them.
+const UNDONE: Duration = Duration::from_secs(30 * 60);
+const UNDONE_PAGES: usize = 8;
 /// How long whoever acted last is who a page's next address is credited to.
 const CREDIT: Duration = Duration::from_secs(10);
 /// How long after the user acts in a page what it copies is meant for their clipboard, and a link
@@ -67,17 +76,36 @@ const RETRIES: [u64; 6] = [1, 2, 4, 8, 15, 5];
 const LARGE: usize = 900 * 1024;
 const MOVING: Duration = Duration::from_millis(250);
 const SETTLED: Duration = Duration::from_millis(400);
+/// `SETTLED` for a page that goes over a connection, whose frames are cheap.
+const STILL: Duration = Duration::from_millis(120);
+/// How long after its user did something or it loaded a page is drawn once more each time it comes to rest,
+/// and also while it draws nothing. How much time is between two such times then, and later: a caret blinks
+/// for hours.
+const USED: Duration = Duration::from_secs(10);
+const CALM: Duration = Duration::from_secs(2);
+/// How many frames that nobody took the browser draws past. It says nothing of the page at one more.
+const AHEAD: usize = 2;
+/// How much of an image in base64 says its size, with room for a color profile.
+const HEAD: usize = 8 * 1024;
 /// The most pixels of a page that this machine shows, and of one that goes over a connection.
 const PIXELS: f64 = 3840. * 2160.;
 const STREAMED_PIXELS: f64 = 3_900_000.;
-/// What a page asks for that nobody here is asked about, as `navigator.permissions` names it.
+/// What a page gets no access to by default, as `navigator.permissions` names it.
 const DENIED: [&str; 15] = [
     "geolocation", "notifications", "camera", "microphone", "midi", "clipboard-read", "idle-detection", "local-fonts",
     "window-management", "display-capture", "persistent-storage", "background-sync",
     "local-network-access", "local-network", "loopback-network",
 ];
+/// The hosts that every machine has for itself.
+const LOCAL: [&str; 5] = ["localhost", "*.localhost", "127.0.0.1", "[::1]", "0.0.0.0"];
 const WORLD: &str = "easl";
 const SCRIPT: &str = include_str!("browser_page.js");
+const CLIPBOARD_FALLBACK: &str = include_str!("browser_clipboard_fallback.js");
+const PERMISSIONS: &str = include_str!("browser_permissions.js");
+
+#[path = "browser_permissions.rs"]
+mod browser_permissions;
+use browser_permissions::{Permission as BrowserPermission, Permits};
 const CLIPBOARD: &str = "https://clipboard.easl.invalid";
 
 /// Whether there is a browser to draw pages with.
@@ -170,7 +198,8 @@ pub(super) enum Ask {
     Return { board: BoardKey, closed: String, opener: String },
     /// Puts this on the system's clipboard.
     Clip(Clip),
-    /// Opens a link that is another app's.
+    Primary(String),
+    /// Opens a link that is another app's, or that the user wants in their own browser.
     Open(String),
 }
 
@@ -214,6 +243,7 @@ pub(super) struct Shared {
     /// the new tile.
     adopting: AsyncMutex<()>,
     pub(super) streams: Streams,
+    ports: HostPorts,
 }
 
 impl BrowserHost {
@@ -231,6 +261,7 @@ impl BrowserHost {
             pages: Mutex::default(),
             adopting: AsyncMutex::default(),
             streams: Streams::default(),
+            ports: HostPorts::default(),
         };
         (Self(Arc::new(shared)), asks)
     }
@@ -283,16 +314,34 @@ impl BrowserHost {
         machine.is_some() && self.0.identity.get().map(|identity| identity.id()) == machine
     }
 
-    /// What names this app on a tile that it is to draw, if it can.
-    pub(super) fn machine(&self) -> Option<Value> {
-        let identity = self.0.identity.get().filter(|identity| *INSTALLED && identity.lasting())?;
-        Some(json!({"id": identity.id(), "host": machine_name()}))
+    /// Whether another app draws the pages of the tiles that name `machine`, once this one knows its own name.
+    pub(super) fn leaves(&self, machine: &str) -> bool {
+        self.0.identity.get().is_some_and(|identity| identity.id() != machine)
     }
 
-    /// Has this app draw a tile from now on.
-    pub(super) async fn take(self, board: BoardKey, tile: String) -> Result<(), Failure> {
-        let machine = self.machine().ok_or_else(|| Failure::unavailable("this app draws no pages"))?;
-        self.0.request(&board, "object.update", json!({"id": tile, "props": {"drawingMachine": machine}})).await.map(drop)
+    /// This app as the tiles name it, once that is known.
+    pub(super) fn own(&self) -> Option<Own> {
+        let identity = self.0.identity.get()?;
+        let machine = Machine { id: identity.id().to_owned(), host: machine_name() };
+        Some(Own { machine, draws: *INSTALLED && identity.lasting() })
+    }
+
+    /// What names this app on a tile that it is to draw, if it can.
+    pub(super) fn machine(&self) -> Option<Value> {
+        let Own { machine, .. } = self.own().filter(|own| own.draws)?;
+        Some(json!({"id": machine.id, "host": machine.host}))
+    }
+
+    /// Where the page of `tile` is, and what `script` finds in it. Nothing of one that is not open.
+    pub(super) async fn look(&self, board: &BoardKey, tile: &str, script: &str) -> Option<PageLook> {
+        let live = self.live_page(board, tile)?;
+        let soon = Instant::now() + Duration::from_secs(1);
+        let left = live.eval(World::Ours, None, script, Run::Copy { awaits: false }, soon).await.ok();
+        Some(PageLook {
+            url: live.loaded_url(),
+            left: left.and_then(|left| left.as_str().map(str::to_owned)),
+            opened: Some(!live.opened().is_empty()),
+        })
     }
 
     /// Shows the page of a tile until `input` closes.
@@ -305,6 +354,11 @@ impl BrowserHost {
     /// Whether the browser shows its own page about an address that did not load.
     pub(super) fn failed(&self, board: &BoardKey, tile: &str) -> bool {
         self.tab(board, tile).and_then(|tab| tab.live()).is_some_and(|live| lock(&live.state).failed.is_some())
+    }
+
+    /// Whether the page of `tile` has been there since before `saved`.
+    pub(super) fn loaded_before(&self, board: &BoardKey, tile: &str, saved: SystemTime) -> bool {
+        self.tab(board, tile).and_then(|tab| tab.live()).is_some_and(|live| lock(&live.state).came.is_some_and(|came| came < saved))
     }
 
     /// The tile is shown at another size.
@@ -334,13 +388,33 @@ impl BrowserHost {
         lock(&self.0.tabs).get(&(board.clone(), tile.to_owned())).cloned()
     }
 
+    pub(super) fn live_page(&self, board: &BoardKey, tile: &str) -> Option<Arc<Live>> {
+        self.tab(board, tile)?.live()
+    }
+
+    pub(super) async fn clear_data(&self, name: Option<&str>) -> Result<(), Failure> {
+        let profile = self.0.profile(name)?;
+        let mut engine = profile.engine.lock().await;
+        let pages: Vec<_> = lock(&self.0.pages).values().filter_map(Weak::upgrade)
+            .filter(|live| Arc::ptr_eq(&live.profile, &profile)).collect();
+        for live in pages {
+            live.leave();
+        }
+        engine.stop().await;
+        let result = engine.clear_profile().await.map_err(refusal);
+        *engine = Engine::profile(profile.dir.clone());
+        result
+    }
+
     /// Ends every browser, and resolves once they have written their profiles.
     pub(super) fn stop(&self) -> impl Future<Output = ()> + use<> {
-        let engines: Vec<_> = lock(&self.0.profiles).values().map(|profile| profile.engine.stop()).collect();
+        let profiles: Vec<_> = lock(&self.0.profiles).values().cloned().collect();
+        let ports = self.0.ports.stop();
         async move {
-            for engine in engines {
-                engine.await;
+            for profile in profiles {
+                profile.engine.lock().await.stop().await;
             }
+            ports.await;
         }
     }
 }
@@ -366,6 +440,7 @@ impl Service for BrowserHost {
     }
 
     fn attached(&self, link: &Pusher) {
+        self.0.ports.attached(link);
         let board = board_of(link);
         let tabs: Vec<_> = lock(&self.0.tabs).iter().filter(|(key, _)| key.0 == board).map(|(_, tab)| tab.clone()).collect();
         lock(&self.0.links).insert(board, link.clone());
@@ -411,19 +486,36 @@ impl Shared {
         {
             return Ok(tab.clone());
         }
-        let got = within(HOST, link.request("object.get", json!({"id": id}))).await
+        let (got, its) = Self::read(link, id).await
             .and_then(Result::ok)
             .ok_or_else(|| Failure::unavailable(format!("browser tile {id} could not be read from its board")))?;
+        // Another board's tile may name another profile, which would close the page of this one.
+        if !its && let Some(tab) = lock(&self.tabs).get(&key) {
+            return Ok(tab.clone());
+        }
         let tile = Tile::read(got.get("object").unwrap_or(&got))
             .ok_or_else(|| Failure::new("not_found", format!("{id} is not a browser tile")))?;
         Ok(self.put(&key.0, id, tile))
     }
 
+    /// The tile `id` as its host has it, and whether it is surely the one on the board of `link`: a host from before
+    /// `object.get` took a board reads the first of that id on any.
+    async fn read(link: &Pusher, id: &str) -> Option<Result<(Value, bool), TransportError>> {
+        within(HOST, async {
+            match link.request("object.get", json!({"id": id, "board": link.board()})).await {
+                Err(TransportError::Server { code, .. }) if code == "invalid_params" => {
+                    Ok((link.request("object.get", json!({"id": id})).await?, false))
+                }
+                got => Ok((got?, true)),
+            }
+        }).await
+    }
+
     /// Closes a tile that no board of the app has had, unless its host still has it for this app.
     async fn confirm(self: Arc<Self>, tab: Arc<Tab>) {
         let Some(link) = self.link(&tab.key.0) else { return };
-        let object = match within(HOST, link.request("object.get", json!({"id": tab.key.1}))).await {
-            Some(Ok(got)) => got,
+        let object = match Self::read(&link, &tab.key.1).await {
+            Some(Ok((got, _))) => got,
             Some(Err(TransportError::Server { code, .. })) if code == "not_found" => Value::Null,
             _ => return,
         };
@@ -535,6 +627,10 @@ impl Shared {
             Some(opener) => (self.page(opener), None),
             None => profile.aside().await.map_or((None, None), |(from, opens)| (from.upgrade(), Some(opens))),
         };
+        // However soon the window closes again, it may have told the page something by then.
+        if known && let Some(opener) = &opener {
+            opener.mark();
+        }
         // Any page of the profile has its browser.
         let any = opener.clone().or_else(|| {
             lock(&self.pages).values().filter_map(Weak::upgrade).find(|live| Arc::ptr_eq(&live.profile, &profile) && !live.is_over())
@@ -580,6 +676,10 @@ impl Shared {
         }
         // What it said of itself before it had a tile.
         lock(&tab.report).title = lock(&live.state).title.clone().map(Some);
+        if known {
+            live.mark();
+            opener.mark();
+        }
         if live.is_over() {
             tab.ended(&live);
         } else {
@@ -655,7 +755,8 @@ fn profile_dir(name: Option<&str>) -> String {
 /// One lasting profile and its browser, which every tile that names it shares.
 struct Profile {
     dir: PathBuf,
-    engine: Engine,
+    engine: AsyncMutex<Engine>,
+    permissions: Permits,
     clipboard: AsyncMutex<Weak<Clipboard>>,
     /// When the user last acted in one of its pages, and in which.
     acted: Mutex<Option<(Instant, Weak<Tab>)>>,
@@ -686,8 +787,9 @@ struct Download {
 impl Profile {
     fn new(dir: PathBuf) -> Self {
         Self {
-            engine: Engine::profile(dir.clone()),
+            engine: AsyncMutex::new(Engine::profile(dir.clone())),
             dir,
+            permissions: Permits::default(),
             clipboard: AsyncMutex::default(),
             acted: Mutex::default(),
             asides: channel::unbounded(),
@@ -713,12 +815,14 @@ impl Profile {
     }
 
     async fn lease(self: &Arc<Self>, shared: &Arc<Shared>) -> Result<Lease, Fault> {
-        let lease = self.engine.lease(1.).await?;
-        // Its first page sets the browser up.
+        let engine = self.engine.lock().await;
+        let lease = engine.lease(1.).await?;
+        // Its first page sets the browser up before other pages use it.
         if let Some(told) = lease.told() {
             for name in DENIED {
                 lease.post("Browser.setPermission", json!({"permission": {"name": name}, "setting": "denied"}));
             }
+            self.permissions.load(&self.dir, &lease).await;
             smol::spawn(self.clone().listen(shared.clone(), told)).detach();
             // What the last one left half done.
             let staging = self.staging();
@@ -737,13 +841,10 @@ impl Profile {
         }
     }
 
-    /// Whether the user did something in one of its pages just now.
-    fn acts(&self) -> bool {
-        lock(&self.acted).as_ref().is_some_and(|(at, _)| at.elapsed() < ACTED)
-    }
-
     fn acted_in(&self) -> Option<Arc<Tab>> {
-        lock(&self.acted).as_ref()?.1.upgrade()
+        let acted = lock(&self.acted);
+        let (at, tab) = acted.as_ref()?;
+        (at.elapsed() < ACTED).then(|| tab.upgrade()).flatten()
     }
 
     fn download(self: &Arc<Self>, shared: &Shared, event: &Event) {
@@ -757,23 +858,25 @@ impl Profile {
             state: Option<String>,
         }
         let Some(said) = event.params::<Said>() else { return };
-        let notice = |name: String, state: &str, reason: Option<String>| SurfaceNotice {
-            kind: "download".into(), reason, name: Some(name), state: Some(state.into()),
+        let notice = |name: String, state: &str, reason: Option<String>, folder: Option<PathBuf>| SurfaceNotice {
+            kind: "download".into(), reason, name: Some(name), state: Some(state.into()), folder,
         };
         if event.method == "Browser.downloadWillBegin" {
             // A window that a page opened for the download has no tile, but what opened it does.
             let page = said.frame.and_then(|frame| shared.page(&frame));
             let tab = page.and_then(|live| live.tab().or_else(|| shared.page(live.opener.as_deref()?)?.tab()))
                 .or_else(|| self.acted_in());
-            let Some(tab) = tab else { return };
-            // Its page stays where it was.
-            if let Some(live) = tab.live() {
-                lock(&live.state).navigating = 0;
-                live.tell();
-            }
             let name = file_name(said.name.as_deref().unwrap_or_default());
-            tab.notice(&notice(name.clone(), "running", None));
-            lock(&self.downloads).insert(said.guid, Download { tab: Arc::downgrade(&tab), name });
+            if let Some(tab) = &tab {
+                // Its page stays where it was.
+                if let Some(live) = tab.live() {
+                    lock(&live.state).navigating = 0;
+                    live.tell();
+                }
+                tab.notice(&notice(name.clone(), "running", None, None));
+            }
+            let tab = tab.as_ref().map(Arc::downgrade).unwrap_or_default();
+            lock(&self.downloads).insert(said.guid, Download { tab, name });
             return;
         }
         let state = said.state.as_deref().unwrap_or_default();
@@ -786,14 +889,17 @@ impl Profile {
         smol::spawn(async move {
             let saved = if finished {
                 let wanted = name.clone();
-                smol::unblock(move || save(&staged, &downloads_dir(), &wanted)).await.map_err(|error| Some(error.to_string()))
+                smol::unblock(move || {
+                    let dir = downloads_dir();
+                    save(&staged, &dir, &wanted).map(|name| (name, dir))
+                }).await.map_err(|error| Some(error.to_string()))
             } else {
                 Err(None)
             };
             if let Some(tab) = tab.upgrade() {
                 tab.notice(&match saved {
-                    Ok(name) => notice(name, "finished", None),
-                    Err(reason) => notice(name, "failed", reason),
+                    Ok((name, dir)) => notice(name, "finished", None, Some(dir)),
+                    Err(reason) => notice(name, "failed", reason, None),
                 });
             }
         }).detach();
@@ -803,7 +909,7 @@ impl Profile {
     /// user copies in a page goes to theirs.
     async fn clipboard(self: &Arc<Self>, shared: &Arc<Shared>) -> Result<Arc<Clipboard>, Fault> {
         let mut slot = self.clipboard.lock().await;
-        if let Some(clipboard) = slot.upgrade().filter(|clipboard| !clipboard.over.1.is_closed()) {
+        if let Some(clipboard) = slot.upgrade().filter(|clipboard| !clipboard.page.browser().is_over()) {
             return Ok(clipboard);
         }
         let clipboard = Clipboard::open(self, shared).await?;
@@ -846,15 +952,27 @@ fn save(staged: &Path, dir: &Path, name: &str) -> io::Result<String> {
     loop {
         let name = numbered(name, number);
         let path = dir.join(&name);
-        // Claims the name first: another program may save there as well.
-        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        match fs::hard_link(staged, &path) {
+            Ok(()) => {
+                let _ = fs::remove_file(staged);
+                return Ok(name);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                number += 1;
+                continue;
+            }
+            Err(_) => {}
+        }
+        // A different filesystem, or one without hard links.
+        match fs::File::create_new(&path) {
             Ok(mut file) => {
-                let moved = fs::rename(staged, &path).or_else(|_| {
-                    // Another file system.
-                    io::copy(&mut fs::File::open(staged)?, &mut file)?;
-                    fs::remove_file(staged)
-                });
-                return moved.map(|()| name).inspect_err(|_| drop(fs::remove_file(&path)));
+                let result = fs::File::open(staged).and_then(|mut staged| io::copy(&mut staged, &mut file));
+                if let Err(error) = result {
+                    let _ = fs::remove_file(&path);
+                    return Err(error);
+                }
+                let _ = fs::remove_file(staged);
+                return Ok(name);
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => number += 1,
             Err(error) => return Err(error),
@@ -881,47 +999,52 @@ fn user_dir(dirs: &str, home: &Path) -> Option<PathBuf> {
 /// A blank page that may read and write the clipboard of its browser, as no web page may unasked.
 struct Clipboard {
     page: Page,
-    wrote: Mutex<Option<(Instant, String)>>,
-    /// Whether the browser tells when a page has written to it.
-    tells: OnceLock<bool>,
-    over: (Sender<()>, Receiver<()>),
+    /// A paste fills Chrome's private clipboard; that's not a new copy to the desktop.
+    imported: AsyncMutex<Option<Instant>>,
 }
 
 impl Clipboard {
     const READ: &str = r#"(async () => {
       const [item] = await navigator.clipboard.read();
-      const get = async (type) => item?.types.includes(type) ? await (await item.getType(type)).arrayBuffer() : null;
+      const get = async (type) => {
+        const blob = item?.types.includes(type) ? await item.getType(type) : null;
+        return blob?.size <= 16 * 1024 * 1024 ? blob : null;
+      };
       const text = await get('text/plain');
-      if (text) return { text: new TextDecoder().decode(text) };
+      const html = await get('text/html');
       const png = await get('image/png');
-      if (!png) return null;
       let bytes = '';
-      const all = new Uint8Array(png);
-      for (let at = 0; at < all.length; at += 32768) bytes += String.fromCharCode(...all.subarray(at, at + 32768));
-      return { png: btoa(bytes) };
+      if (png) {
+        const all = new Uint8Array(await png.arrayBuffer());
+        for (let at = 0; at < all.length; at += 32768) bytes += String.fromCharCode(...all.subarray(at, at + 32768));
+      }
+      return { text: await text?.text(), html: await html?.text(), png: bytes ? btoa(bytes) : null };
     })()"#;
 
     async fn open(profile: &Arc<Profile>, shared: &Arc<Shared>) -> Result<Arc<Self>, Fault> {
         let lease = profile.lease(shared).await?;
         lease.post("Browser.grantPermissions", json!({"origin": CLIPBOARD, "permissions": ["clipboardReadWrite", "clipboardSanitizedWrite"]}));
-        let page = Page::browse(lease, vec![
+        let page = Page::browse(lease, [640., 480.], vec![
             ("Page.enable", json!({})),
             ("Runtime.enable", json!({})),
             ("Fetch.enable", json!({"patterns": [{"urlPattern": format!("{CLIPBOARD}/*")}]})),
             ("Emulation.setFocusEmulationEnabled", json!({"enabled": true})),
-            ("Runtime.addBinding", json!({"name": "easlPage"})),
         ]).await?;
-        let clipboard = Arc::new(Self { page, wrote: Mutex::default(), tells: OnceLock::new(), over: channel::bounded(1) });
-        clipboard.page.post("Page.navigate", json!({"url": format!("{CLIPBOARD}/")}));
+        let url = format!("{CLIPBOARD}/");
+        page.post("Page.navigate", json!({"url": url}));
         let loaded = async {
-            while let Some(event) = clipboard.page.event().await {
+            let mut committed = false;
+            while let Some(event) = page.event().await {
                 if event.method == "Fetch.requestPaused"
                     && let Some(Value::String(id)) = event.params::<Value>().map(|mut said| said["requestId"].take())
                 {
-                    let page = STANDARD.encode("<!doctype html><title>easl</title>");
-                    clipboard.page.post("Fetch.fulfillRequest", json!({"requestId": id, "responseCode": 200, "body": page}));
+                    let body = STANDARD.encode("<!doctype html><title>easl</title>");
+                    page.post("Fetch.fulfillRequest", json!({"requestId": id, "responseCode": 200, "body": body}));
                 }
-                if event.method == "Page.loadEventFired" {
+                if event.method == "Page.frameNavigated" {
+                    committed = event.params::<Value>().is_some_and(|said| said["frame"]["url"] == url);
+                }
+                if committed && event.method == "Page.loadEventFired" {
                     return true;
                 }
             }
@@ -930,69 +1053,61 @@ impl Clipboard {
         if within(Duration::from_secs(5), loaded).await != Some(true) {
             return Err(Fault::Gone);
         }
-        let tells = clipboard.page.evaluate(
-            "'onclipboardchange' in navigator.clipboard && !!(navigator.clipboard.onclipboardchange = () => easlPage('changed'))",
-        ).await? == true;
-        let _ = clipboard.tells.set(tells);
-        smol::spawn(Self::watch(Arc::downgrade(&clipboard), clipboard.over.0.clone(), profile.clone(), shared.ask.clone())).detach();
-        Ok(clipboard)
+        page.post("Fetch.disable", json!({}));
+        Ok(Arc::new(Self { page, imported: AsyncMutex::default() }))
     }
 
-    async fn watch(clipboard: Weak<Self>, over: Sender<()>, profile: Arc<Profile>, ask: Sender<Ask>) {
-        loop {
-            let Some(held) = clipboard.upgrade() else { return };
-            // The page's end is what ends the wait, so it must not be held through it.
-            let events = held.page.events();
-            drop(held);
-            let Ok(event) = events.recv().await else { break };
-            drop(events);
-            if event.method != "Runtime.bindingCalled" {
-                continue;
-            }
-            if profile.acts() && let Some(clipboard) = clipboard.upgrade() {
-                clipboard.publish(&ask).await;
-            }
-        }
-        over.close();
-    }
-
-    /// Puts what a page wrote on the system's clipboard.
-    async fn publish(&self, ask: &Sender<Ask>) {
-        let Ok(read) = self.page.evaluate(Self::READ).await else { return };
-        let wrote = lock(&self.wrote).clone();
-        let clip = if let Some(text) = read["text"].as_str() {
-            if wrote.is_some_and(|(_, own)| own == text) {
-                return;
-            }
-            Clip::Text(text.to_owned())
-        } else if let Some(png) = read["png"].as_str() {
-            if wrote.is_some_and(|(at, own)| own.is_empty() && at.elapsed() < Duration::from_millis(500)) {
-                return;
-            }
-            let Ok(png) = STANDARD.decode(png) else { return };
-            Clip::Png(png)
-        } else {
+    /// Puts what a page wrote on the system's clipboard, never mirroring a paste back to it.
+    async fn publish(&self, ask: &Sender<Ask>, acted: Instant) {
+        let imported = self.imported.lock().await;
+        if acted.elapsed() >= ACTED || imported.is_some_and(|at| at >= acted) {
             return;
+        }
+        let Ok(mut read) = self.page.evaluate(Self::READ).await else { return };
+        let string = |item: Value| if let Value::String(text) = item { Some(text) } else { None };
+        let clip = Clip {
+            text: string(read["text"].take()),
+            html: string(read["html"].take()),
+            png: read["png"].as_str().and_then(|png| STANDARD.decode(png).ok()),
         };
-        *lock(&self.wrote) = None;
-        let _ = ask.try_send(Ask::Clip(clip));
+        if clip.text.is_some() || clip.html.is_some() || clip.png.is_some() {
+            let _ = ask.try_send(Ask::Clip(clip));
+        }
     }
 
     async fn put(&self, clip: &Clip) -> bool {
-        let script = match clip {
-            Clip::Text(text) => {
-                *lock(&self.wrote) = Some((Instant::now(), text.clone()));
-                format!("navigator.clipboard.writeText({}).then(() => true)", json!(text))
-            }
-            Clip::Png(png) => {
-                *lock(&self.wrote) = Some((Instant::now(), String::new()));
-                format!(
-                    "fetch('data:image/png;base64,{}').then((read) => read.blob())\
-                     .then((png) => navigator.clipboard.write([new ClipboardItem({{ 'image/png': png }})])).then(() => true)",
-                    STANDARD.encode(png)
-                )
-            }
+        let script = if clip.png.is_some() || clip.html.is_some() {
+            let data = clip.png.as_ref().map(|png| {
+                let png_type = png.starts_with(b"\x89PNG\r\n\x1a\n");
+                let mime = if png_type { "image/png" } else { "application/octet-stream" };
+                format!("data:{mime};base64,{}", STANDARD.encode(png))
+            });
+            let values = serde_json::to_string(&(&clip.text, &clip.html, data)).unwrap();
+            format!(r#"(async ([text, html, image]) => {{
+                const item = {{}};
+                if (text !== null) item['text/plain'] = new Blob([text], {{type:'text/plain'}});
+                if (html !== null) item['text/html'] = new Blob([html], {{type:'text/html'}});
+                if (image !== null) {{
+                  let blob = await (await fetch(image)).blob();
+                  if (blob.type !== 'image/png') {{
+                    const bitmap = await createImageBitmap(blob);
+                    if (bitmap.width * bitmap.height > 8_294_400) return false;
+                    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+                    canvas.getContext('2d').drawImage(bitmap, 0, 0);
+                    blob = await canvas.convertToBlob();
+                  }}
+                  item['image/png'] = blob;
+                }}
+                await navigator.clipboard.write([new ClipboardItem(item)]);
+                return true;
+            }})({values})"#)
+        } else if let Some(text) = &clip.text {
+            format!("navigator.clipboard.writeText({}).then(() => true)", json!(text))
+        } else {
+            return false;
         };
+        let mut imported = self.imported.lock().await;
+        *imported = Some(Instant::now());
         self.page.evaluate(&script).await.is_ok_and(|done| done == true)
     }
 }
@@ -1025,6 +1140,8 @@ struct Show {
     /// An agent uses it until then.
     driven: Option<Instant>,
     /// Since when nobody does.
+    left: Option<Instant>,
+    /// The same, but later if the page was busy when its time was up.
     idle: Option<Instant>,
     /// Whether something waits for the next of those times.
     kept: bool,
@@ -1042,6 +1159,8 @@ struct Local {
     acted: Option<Instant>,
     /// Holds the browser's clipboard to the system's.
     clipboard: Option<Arc<Clipboard>>,
+    /// Only this viewer's middle click can let the page paste its desktop selection.
+    primary_paste: Option<u64>,
 }
 
 #[derive(Default)]
@@ -1131,6 +1250,11 @@ impl Tab {
         }
     }
 
+    /// Whether its board is on this machine.
+    fn here(&self) -> bool {
+        CodeHost::of(self.key.0.link()).is_some_and(|host| host.here())
+    }
+
     /// Whether `live` is in the profile that the tile names.
     fn fits(&self, live: &Live) -> bool {
         self.shared.upgrade().is_some_and(|shared| shared.signs_in(&lock(&self.tile), &live.profile))
@@ -1152,6 +1276,10 @@ impl Tab {
             return false;
         }
         self.lay(live);
+        if HostPorts::follows(self.key.0.link()) {
+            live.page.post("Fetch.enable", asks(&LOCAL));
+            live.page.post("Log.enable", json!({}));
+        }
         if let Some((url, actor)) = bound.take() {
             self.act_as(actor);
             live.go(Go::To(url));
@@ -1223,9 +1351,9 @@ impl Tab {
             return Ok(live);
         }
         loop {
-            let name = lock(&self.tile).profile.clone();
+            let (name, size) = { let tile = lock(&self.tile); (tile.profile.clone(), tile.size) };
             let profile = shared.profile(name.as_deref())?;
-            let page = async { Page::browse(profile.lease(&shared).await?, setup()).await }.await.map_err(refusal)?;
+            let page = async { Page::browse(profile.lease(&shared).await?, size, setup()).await }.await.map_err(refusal)?;
             let live = Live::start(&shared, &profile, page, None, false);
             if self.hold(&live, true) {
                 return Ok(live);
@@ -1318,7 +1446,11 @@ impl Tab {
                 let title = live.eval(World::Ours, None, "document.title", Run::Copy { awaits: false }, soon).await.ok()
                     .and_then(|title| title.as_str().map(str::to_owned))
                     .or_else(|| lock(&live.state).title.clone());
-                json!({"url": live.url(), "title": title.unwrap_or_default()})
+                // Who asks may write it to the board, as the Mac app does.
+                let there = live.loaded_url();
+                let loaded = there.is_some();
+                let url = there.unwrap_or_else(|| lock(&self.tile).url.clone());
+                json!({"url": url, "title": title.unwrap_or_default(), "loaded": loaded, "popups": !live.opened().is_empty()})
             }
             Command::Eval(script) => json!({"value": live.script(&script, document, deadline).await?}),
             Command::Act(call) | Command::Look(call) => live.agent(&call, document, deadline).await?,
@@ -1370,6 +1502,7 @@ impl Tab {
             wheel: Wheels::default(),
             acted: None,
             clipboard: None,
+            primary_paste: None,
         });
         let mut ends: Vec<Instant> = Vec::new();
         let mut again = false;
@@ -1449,10 +1582,21 @@ impl Tab {
             match next {
                 Input::Event(event) => self.user(live, &event, held),
                 Input::ScrollEnd(events) => events.iter().for_each(|event| self.user(live, event, held)),
-                Input::Copy(_) => self.copy(live, "c", held),
-                Input::Cut => self.copy(live, "x", held),
-                Input::Paste(read) => {
-                    let document = live.document();
+                Input::Copy(_) => {
+                    self.acted();
+                    self.chord(live, "c", held);
+                }
+                Input::Cut => {
+                    self.acted();
+                    self.chord(live, "x", held);
+                }
+                Input::Paste(_) | Input::PastePrimary { .. } => {
+                    let (document, read) = match next {
+                        Input::Paste(read) => (live.document(), read),
+                        Input::PastePrimary { document, read } if live.document() == document => (document, read),
+                        _ => continue,
+                    };
+                    self.acted();
                     let clip = within(Duration::from_secs(5), read).await.flatten();
                     if let Some(opening) = clipboard.take() {
                         ready = within(Duration::from_secs(5), opening).await.flatten();
@@ -1462,11 +1606,19 @@ impl Tab {
                         self.skip(live, input, output, held);
                     } else if put {
                         self.chord(live, "v", held);
-                    } else if let Some(Clip::Text(text)) = clip {
-                        self.user(live, &json!({"kind": "text", "text": text}), held);
+                    } else if let Some(text) = clip.and_then(|clip| clip.text) {
+                        live.act(&json!({"kind": "text", "text": text}));
                     }
                 }
                 Input::Answer(answer) => self.answer(live, answer, output),
+                Input::Ask { expression, reply } => {
+                    let live = live.clone();
+                    smol::spawn(async move {
+                        if let Some(said) = live.glance(&expression).await {
+                            let _ = reply.try_send(said);
+                        }
+                    }).detach();
+                }
             }
         }
     }
@@ -1499,25 +1651,12 @@ impl Tab {
         }).detach();
     }
 
-    fn copy(self: &Arc<Self>, live: &Arc<Live>, letter: &str, held: &mut Held) {
-        self.chord(live, letter, held);
-        // Browsers that do not tell when their clipboard changed are asked once the page had time to
-        // answer the key.
-        let clipboard = lock(&self.show).local.as_ref().and_then(|local| local.clipboard.clone());
-        if let Some(clipboard) = clipboard.filter(|clipboard| clipboard.tells.get() == Some(&false))
-            && let Some(shared) = self.shared.upgrade()
-        {
-            smol::spawn(async move {
-                Timer::after(Duration::from_millis(150)).await;
-                clipboard.publish(&shared.ask).await;
-            }).detach();
-        }
-    }
-
     fn chord(self: &Arc<Self>, live: &Arc<Live>, letter: &str, held: &mut Held) {
         let mods: u64 = if cfg!(target_os = "macos") { 1 << 20 } else { 1 << 18 };
         for action in ["down", "up"] {
-            self.user(live, &json!({"kind": "key", "action": action, "code": 0, "chars": letter, "plain": letter, "mods": mods}), held);
+            let event = json!({"kind": "key", "action": action, "code": 0, "chars": letter, "plain": letter, "mods": mods});
+            held.note(&event);
+            live.act(&event);
         }
     }
 
@@ -1527,6 +1666,12 @@ impl Tab {
         }
         if event["kind"] == "scroll" && let Some(local) = &mut lock(&self.show).local {
             local.wheel.sent(event);
+        }
+        if event["kind"] == "mouse" && event["action"] == "up" && event["button"] == "middle" {
+            let document = live.document();
+            if let Some(local) = &mut lock(&self.show).local {
+                local.primary_paste = Some(document);
+            }
         }
         held.note(event);
         live.act(event);
@@ -1571,7 +1716,7 @@ impl Tab {
             if visible {
                 show.idle = None;
             } else if show.idle.is_none() {
-                show.idle = Some(now);
+                (show.left, show.idle) = (Some(now), Some(now));
             }
             let keep = !show.kept && show.due().is_some();
             show.kept |= keep;
@@ -1600,8 +1745,8 @@ impl Tab {
                 Timer::at(due).await;
                 continue;
             }
-            let idle = lock(&self.show).idle.is_some_and(|since| since.elapsed() >= RELEASE);
-            if !idle {
+            let idle = lock(&self.show).idle.filter(|since| since.elapsed() >= RELEASE);
+            if idle.is_none() {
                 self.settle();
                 continue;
             }
@@ -1611,11 +1756,19 @@ impl Tab {
             let open = self.shared.upgrade().is_some_and(|shared| {
                 shared.link(&self.key.0).is_some() || lock(&shared.shown).as_ref() == Some(&self.key.0)
             });
-            let busy = live.opened_others() || open && live.host("playing()").await.is_some_and(|playing| playing == true);
+            let left = lock(&self.show).left;
+            let undone = open && left.is_some_and(|left| left.elapsed() < UNDONE) && live.is_undone();
+            let used = if undone || open && live.plays().await {
+                Some(Instant::now())
+            } else {
+                live.others_used().await.filter(|at| at.elapsed() < RELEASE)
+            };
             let mut show = lock(&self.show);
-            if busy {
-                show.idle = show.idle.map(|_| Instant::now());
-            } else if show.idle.is_some() {
+            if show.idle != idle {
+                // Someone came by while the pages answered.
+            } else if used.is_some() {
+                show.idle = used;
+            } else {
                 drop(show);
                 live.leave();
                 self.ended(&live);
@@ -1686,7 +1839,17 @@ impl Tab {
                 let place = server_of(&url);
                 let port = if url.starts_with("https:") { 443 } else { 80 };
                 let place = if place.ends_with(']') || !place.contains(':') { format!("{place}:{port}") } else { place.to_owned() };
-                if within(Duration::from_secs(2), smol::net::TcpStream::connect(&place)).await.is_some_and(|open| open.is_ok()) {
+                let answers = async {
+                    let led = match local_port(&url) {
+                        Some(port) => live.need(port).await.ok()?,
+                        None => false,
+                    };
+                    let mut open = within(Duration::from_secs(2), TcpStream::connect(&place)).await?.ok()?;
+                    // The way to a board's host takes every connection, and ends one that its server does not take.
+                    let ended = led && matches!(within(Duration::from_millis(500), open.read(&mut [0])).await, Some(Ok(0) | Err(_)));
+                    (!ended).then_some(())
+                };
+                if answers.await.is_some() {
                     lock(&live.state).retrying = false;
                     live.go(Go::Reload);
                     return;
@@ -1883,17 +2046,28 @@ fn is_apps(url: &str) -> bool {
     !PAGES.contains(&&*scheme) && !scheme.starts_with("chrome") && (cfg!(target_os = "linux") || !HANDED.contains(&&*scheme))
 }
 
+/// Has the browser ask before it loads a document, or anything from `servers`. It then also asks for the name
+/// and the password that a site wants.
+fn asks(servers: &[&str]) -> Value {
+    let documents = json!({"urlPattern": "*", "resourceType": "Document"});
+    let servers = servers.iter().map(|server| json!({"urlPattern": format!("*://{server}:*")}));
+    json!({"patterns": std::iter::once(documents).chain(servers).collect::<Vec<_>>(), "handleAuthRequests": true})
+}
+
 /// What each page is told before it runs.
 fn setup() -> Vec<(&'static str, Value)> {
     vec![
         ("Page.enable", json!({})),
         ("Runtime.enable", json!({})),
         ("Inspector.enable", json!({})),
-        // Only to answer for a site that wants a name and a password.
-        ("Fetch.enable", json!({"patterns": [{"urlPattern": "*", "resourceType": "Document"}], "handleAuthRequests": true})),
+        ("Fetch.enable", asks(&[])),
         ("Page.setInterceptFileChooserDialog", json!({"enabled": true})),
         ("Runtime.addBinding", json!({"name": "easlPage", "executionContextName": WORLD})),
         ("Page.addScriptToEvaluateOnNewDocument", json!({"source": SCRIPT, "worldName": WORLD})),
+        ("Runtime.addBinding", json!({"name": "easlClipboardChanged"})),
+        ("Page.addScriptToEvaluateOnNewDocument", json!({"source": CLIPBOARD_FALLBACK})),
+        ("Runtime.addBinding", json!({"name": "easlPermission"})),
+        ("Page.addScriptToEvaluateOnNewDocument", json!({"source": PERMISSIONS})),
     ]
 }
 
@@ -1927,12 +2101,27 @@ impl Drawn {
         self.event.params::<Said>().map(|said| said.data)
     }
 
+    fn looks_like(&self, other: &Self) -> bool {
+        (self.size, self.density, self.pixels) == (other.size, other.density, other.pixels) && self.data() == other.data()
+    }
+
     fn format(data: &str) -> ImageFormat {
         if data.starts_with("iVBOR") { ImageFormat::Png } else { ImageFormat::Jpeg }
     }
 
     pub(super) fn is_png(data: &str) -> bool {
         Self::format(data) == ImageFormat::Png
+    }
+
+    /// How many pixels the image in `data` has. The browser sends some frames of the size that a page had
+    /// before, scaled to fit the size that they say.
+    pub(super) fn raster(&self, data: &str) -> [u32; 2] {
+        let size = || {
+            let head = STANDARD.decode(data.get(..HEAD.min(data.len()))?).ok()?;
+            let (width, height) = image::ImageReader::with_format(io::Cursor::new(head), Self::format(data)).into_dimensions().ok()?;
+            Some([width, height])
+        };
+        size().unwrap_or(self.pixels)
     }
 }
 
@@ -1941,11 +2130,18 @@ struct Cast {
     want: Option<Format>,
     now: Option<Format>,
     latest: Option<Arc<Drawn>>,
-    /// The frames that the browser has not heard are taken. It draws two ahead at most, so a page
-    /// draws no faster than somebody takes its frames.
+    /// The frames that the browser has not heard are taken. It draws `AHEAD` at most, so a page draws no
+    /// faster than somebody takes its frames.
     owed: Vec<i64>,
     number: u64,
     last: Option<Instant>,
+    /// `settled` waits for the page to come to rest.
+    settling: bool,
+    /// The next frame is of the page at rest.
+    rests: bool,
+    /// When the page was last drawn for that, and when its user last did something in it or it loaded.
+    rested: Option<Instant>,
+    acted: Option<Instant>,
     /// How many large frames came one after the other.
     fast: usize,
 }
@@ -1963,16 +2159,24 @@ struct State {
     next: u64,
     ready: Ready,
     commits: u64,
+    /// When it came to its last document.
+    came: Option<SystemTime>,
     document: u64,
     /// The browser shows its own page about an address that did not load; and why, once it is known.
     failed: Option<Option<String>>,
     /// Why the last address that it was sent to does not load, until the browser shows its page about that.
     refused: Option<String>,
+    /// Why the board's host was not asked for the last address that it was sent to.
+    barred: Option<String>,
+    /// The ports of the board's host that it uses.
+    ports: HashMap<u16, Hold>,
     retrying: bool,
     back: bool,
     forward: bool,
     ours: Option<String>,
     theirs: Option<String>,
+    /// Chromium's context ID and security origin for the top document's own scripts.
+    permission_context: Option<(i64, String)>,
     window: Option<i64>,
     visible: bool,
     focused: bool,
@@ -1987,6 +2191,9 @@ struct State {
     opens: Option<Opens>,
     /// The text that an input method composes.
     composing: String,
+    /// When the user last put something into it, or it opened a window or was opened as one, as for a sign-in.
+    /// Loaded again, it would have lost what they typed, or the page at the other end.
+    undone: Option<Instant>,
     crashed: bool,
     /// The browser has it no more.
     destroyed: bool,
@@ -2001,6 +2208,13 @@ enum Ready {
 }
 
 impl State {
+    /// Somebody sends the page elsewhere, or has it load again.
+    fn goes(&mut self) -> u64 {
+        self.next += 1;
+        (self.navigating, self.sent) = (self.next, true);
+        self.next
+    }
+
     /// The page itself goes elsewhere.
     fn leaves(&mut self) {
         if self.navigating == 0 {
@@ -2067,6 +2281,14 @@ enum Pending {
     Select { context: i64, token: u64 },
     File { node: i64 },
     App(String),
+    Permission(PermissionRequest),
+}
+
+struct PermissionRequest {
+    world: String,
+    origin: String,
+    kinds: Vec<BrowserPermission>,
+    ids: Vec<u64>,
 }
 
 /// A dialog as whoever answers it must fit.
@@ -2085,6 +2307,10 @@ struct Question {
     fits: Fits,
 }
 
+#[path = "browser_find_host.rs"]
+mod browser_find_host;
+pub(super) use browser_find_host::Found;
+
 /// One open page.
 pub(super) struct Live {
     pub(super) page: Page,
@@ -2098,9 +2324,126 @@ pub(super) struct Live {
     cast: Mutex<Cast>,
     fresh: Signal,
     questions: Mutex<HashMap<String, Question>>,
+    search: AsyncMutex<browser_find_host::Search>,
+    file_drag: AsyncMutex<()>,
+    file_over: AtomicI64,
     /// Whether this app let go of it.
     left: OnceLock<()>,
     over: (Sender<()>, Receiver<()>),
+}
+
+/// One desktop file drag over a page. Only the latest motion matters while Chrome is painting.
+pub(super) struct FileDrag(Sender<FileDragEvent>);
+
+enum FileDragEvent {
+    Over([f64; 2]),
+    Drop([f64; 2], Sender<bool>),
+}
+
+impl FileDrag {
+    pub(super) fn new(live: Arc<Live>, files: &[PathBuf]) -> Self {
+        let (events, receive) = channel::bounded(1);
+        let files = files.to_vec();
+        let document = live.document();
+        smol::spawn(async move {
+            let _one_at_a_time = live.file_drag.lock().await;
+            live.drive_file_drag(document, files, receive).await;
+        }).detach();
+        Self(events)
+    }
+
+    pub(super) fn over(&self, at: [f64; 2]) {
+        let _ = self.0.force_send(FileDragEvent::Over(at));
+    }
+
+    pub(super) fn drop_at(self, at: [f64; 2]) -> Receiver<bool> {
+        let (done, result) = channel::bounded(1);
+        let _ = self.0.force_send(FileDragEvent::Drop(at, done));
+        result
+    }
+}
+
+impl Live {
+    async fn drive_file_drag(&self, document: u64, files: Vec<PathBuf>, messages: Receiver<FileDragEvent>) {
+        if !files.iter().all(|file| file.is_absolute()) {
+            return;
+        }
+        let count = files.len();
+        let Ok(files) = serde_json::to_value(files) else { return };
+        let motion = |kind, [x, y]: [f64; 2]| json!({
+            "type": kind, "x": x, "y": y, "data": {"items": [], "dragOperationsMask": 1},
+        });
+        let payload = |kind, at, files| {
+            let mut event = motion(kind, at);
+            event["data"]["files"] = files;
+            event
+        };
+        let drag = |params| async {
+            within(Duration::from_millis(350), self.page.call("Input.dispatchDragEvent", params))
+                .await.is_some_and(|answer| answer.is_ok())
+        };
+
+        let mut entered = false;
+        while let Ok(event) = messages.recv().await {
+            if self.document() != document || self.is_over() {
+                break;
+            }
+            let (at, dropped) = match event {
+                FileDragEvent::Over(at) => (at, None),
+                FileDragEvent::Drop(at, answer) => (at, Some(answer)),
+            };
+            if !entered {
+                entered = drag(payload("dragEnter", at, files.clone())).await;
+                if !entered {
+                    break;
+                }
+            }
+            // Chrome doesn't return the operation from dispatchDragEvent. Read the completed
+            // event in the isolated world that received it, not in the site's script world.
+            self.file_over.store(0, Ordering::Relaxed);
+            let over = drag(motion("dragOver", at)).await;
+            if let Some(answer) = dropped {
+                if over && self.allow_file_drop(count).await && self.document() == document {
+                    if let Some(tab) = self.tab() {
+                        tab.acted();
+                    }
+                    self.mark();
+                    // Once we dispatch the drop, don't also make tiles if Chrome goes away.
+                    drag(payload("drop", at, files)).await;
+                    let _ = answer.try_send(true);
+                    return;
+                }
+                let _ = answer.try_send(false);
+                break;
+            }
+        }
+        if entered && self.document() == document {
+            // dragCancel alone doesn't send dragleave to the last target.
+            drag(motion("dragOver", [-1., -1.])).await;
+            self.page.post("Input.dispatchDragEvent", motion("dragCancel", [-1., -1.]));
+        }
+    }
+
+    async fn allow_file_drop(&self, count: usize) -> bool {
+        let context = within(Duration::from_millis(100), async {
+            loop {
+                let heard = self.changed.listen();
+                let context = self.file_over.load(Ordering::Relaxed);
+                if context > 0 {
+                    return Some(context);
+                }
+                heard.recv().await.ok()?;
+            }
+        }).await.flatten();
+        let Some(context) = context else { return false };
+        let answer = self.page.call("Runtime.evaluate", json!({
+            "contextId": context, "expression": format!("easlHost.allowFileDrop({count})"),
+            "returnByValue": true, "silent": true,
+        }));
+        within(Duration::from_millis(250), answer).await
+            .and_then(Result::ok).and_then(|value| serde_json::from_str::<Value>(value.get()).ok())
+            .is_some_and(|result| result["result"]["value"] == true)
+    }
 }
 
 impl Live {
@@ -2117,6 +2460,9 @@ impl Live {
             cast: Mutex::default(),
             fresh: Signal::default(),
             questions: Mutex::default(),
+            search: AsyncMutex::default(),
+            file_drag: AsyncMutex::default(),
+            file_over: AtomicI64::new(0),
             left: OnceLock::new(),
             over: channel::bounded(1),
         });
@@ -2165,6 +2511,7 @@ impl Live {
         self.changed.wake();
         self.fresh.wake();
         lock(&self.cast).latest = None;
+        lock(&self.state).ports.clear();
         self.forget(|_| true);
         if let Some(shared) = self.shared.upgrade() {
             lock(&shared.pages).remove(&self.page.frame);
@@ -2180,6 +2527,70 @@ impl Live {
 
     fn tab(&self) -> Option<Arc<Tab>> {
         lock(&self.tab).upgrade()
+    }
+
+    /// Has `port` lead to the board's host for as long as this document is there. False where there is no need
+    /// to: on a board of this machine.
+    async fn need(&self, port: u16) -> Result<bool, String> {
+        let Some(shared) = self.shared.upgrade() else { return Ok(false) };
+        // A window that a page opened has no tile yet.
+        let Some(tab) = self.tab().or_else(|| shared.page(self.opener.as_deref()?)?.tab()) else { return Ok(false) };
+        let board = &tab.key.0;
+        // A host can ask for the page of a tile that nobody sees, which is to get no port of this machine.
+        let shown = async {
+            while !tab.synced.load(Ordering::Relaxed) {
+                Timer::after(Duration::from_millis(50)).await;
+            }
+        };
+        if HostPorts::follows(board.link()) && within(HOST, shown).await.is_none() {
+            return Err("no board here has this tile".into());
+        }
+        let Some(hold) = shared.ports.open(board.link(), board.board(), port).await? else { return Ok(false) };
+        let mut state = lock(&self.state);
+        if !self.is_over() {
+            state.ports.insert(port, hold);
+        }
+        Ok(true)
+    }
+
+    /// Lets a request go out, once its port leads to the server that the board's agents mean by it.
+    fn pass(self: &Arc<Self>, said: &Value) {
+        let request = &said["request"];
+        let id = said["requestId"].clone();
+        // A board names the files of its own machine, and the browser has those of this one.
+        if request["url"].as_str().is_some_and(|url| url.starts_with("file:")) && self.tab().is_some_and(|tab| !tab.here()) {
+            return self.page.post("Fetch.failRequest", json!({"requestId": id, "errorReason": "BlockedByClient"}));
+        }
+        let port_of = |url: &Value| url.as_str().and_then(local_port);
+        let main = said["resourceType"] == "Document" && said["frameId"].as_str() == Some(&*self.page.frame);
+        let port = port_of(&request["url"]).filter(|port| {
+            // A page of the web gets no way to the servers of the host.
+            main || ["Referer", "Origin"].iter().any(|from| port_of(&request["headers"][from]).is_some())
+                && !lock(&self.state).ports.contains_key(port)
+        }).filter(|port| {
+            self.tab().zip(self.shared.upgrade()).is_none_or(|(tab, shared)| shared.ports.concerns(tab.key.0.link(), *port))
+        });
+        let Some(port) = port else { return self.page.post("Fetch.continueRequest", json!({"requestId": id})) };
+        let live = self.clone();
+        smol::spawn(async move {
+            let led = live.need(port).await;
+            if main {
+                lock(&live.state).barred = led.as_ref().err().cloned();
+            }
+            match led {
+                Ok(_) => live.page.post("Fetch.continueRequest", json!({"requestId": id})),
+                Err(_) => live.page.post("Fetch.failRequest", json!({"requestId": id, "errorReason": "ConnectionRefused"})),
+            }
+        }).detach();
+    }
+
+    /// Why `url` did not load: the browser's `code` for it, unless that is of the way to the board's host.
+    fn why(&self, url: &str, code: &str) -> String {
+        let led = local_port(url).and_then(|port| {
+            let state = lock(&self.state);
+            state.barred.clone().or_else(|| self.shared.upgrade()?.ports.refusal(port).filter(|_| state.ports.contains_key(&port)))
+        });
+        led.unwrap_or_else(|| failure_words(code))
     }
 
     pub(super) fn is_over(&self) -> bool {
@@ -2204,10 +2615,50 @@ impl Live {
         state.destroyed && !state.crashed && self.left.get().is_none() && !self.page.browser().is_over()
     }
 
-    fn opened_others(&self) -> bool {
-        let Some(shared) = self.shared.upgrade() else { return false };
+    async fn plays(&self) -> bool {
+        self.host("playing()").await.is_some_and(|playing| playing == true)
+    }
+
+    /// When a window that it opened, or one of theirs, was last in use: it may still report back to this page.
+    /// One that is only there for what the user left in it was not since: both count among the [`UNDONE_PAGES`].
+    async fn others_used(&self) -> Option<Instant> {
+        for live in self.opened() {
+            if live.plays().await {
+                return Some(Instant::now());
+            }
+        }
+        // Only now, as one may have come into view while they answered.
+        let left = |live: Arc<Self>| live.tab().and_then(|tab| {
+            let show = lock(&tab.show);
+            show.idle.and(show.left)
+        });
+        self.opened().into_iter().map(|live| left(live).unwrap_or_else(Instant::now)).max()
+    }
+
+    /// The windows that it opened, and those that they did.
+    fn opened(&self) -> Vec<Arc<Self>> {
+        let Some(shared) = self.shared.upgrade() else { return Vec::new() };
+        let mut pages: Vec<_> = lock(&shared.pages).values().filter_map(Weak::upgrade).filter(|live| !live.is_over()).collect();
+        let (mut opened, mut openers) = (Vec::new(), vec![self.page.frame.clone()]);
+        while let Some(opener) = openers.pop() {
+            for live in pages.extract_if(.., |live| live.opener.as_ref() == Some(&opener)) {
+                openers.push(live.page.frame.clone());
+                opened.push(live);
+            }
+        }
+        opened
+    }
+
+    /// The user gave it something, or it is part of a sign-in.
+    fn mark(&self) {
+        lock(&self.state).undone = Some(Instant::now());
+    }
+
+    /// Whether it is one of the last pages in which the user left something that loading it again loses.
+    fn is_undone(&self) -> bool {
+        let (Some(at), Some(shared)) = (lock(&self.state).undone, self.shared.upgrade()) else { return false };
         let pages: Vec<_> = lock(&shared.pages).values().filter_map(Weak::upgrade).collect();
-        pages.iter().any(|live| live.opener.as_ref() == Some(&self.page.frame) && !live.is_over())
+        pages.iter().filter(|live| !live.is_over() && lock(&live.state).undone.is_some_and(|other| other > at)).count() < UNDONE_PAGES
     }
 
     pub(super) fn url(&self) -> String {
@@ -2216,6 +2667,12 @@ impl Live {
             return lock(&tab.tile).url.clone();
         }
         state.url.clone()
+    }
+
+    /// Its address, if there is a page at it: the board keeps no other either ([`Self::moved`]).
+    fn loaded_url(&self) -> Option<String> {
+        let state = lock(&self.state);
+        (state.commits > 0 && state.failed.is_none()).then(|| state.url.clone())
     }
 
     pub(super) fn size(&self) -> ([f64; 2], f64) {
@@ -2238,19 +2695,30 @@ impl Live {
         }
     }
 
+    /// The page that did not load, as other viewers are told of it.
+    pub(super) fn failed(&self) -> Option<Failed> {
+        let state = lock(&self.state);
+        Some(Failed::new(&state.url, state.failed.as_ref()?.as_deref().unwrap_or_default()))
+    }
+
     /// Why the page did not load.
     async fn failure(&self) -> Option<String> {
         if let Some(reason) = lock(&self.state).failed.clone()? {
             return Some(reason);
         }
         let said = self.host("failure()").await;
-        Some(failure_words(said.as_ref().and_then(Value::as_str).unwrap_or_default()))
+        Some(self.why(&self.url(), said.as_ref().and_then(Value::as_str).unwrap_or_default()))
     }
 
     /// Asks `browser_page.js` for something, which it has at once.
     async fn host(&self, call: &str) -> Option<Value> {
+        self.glance(&format!("easlHost.{call}")).await
+    }
+
+    /// What `expression` gives at once in this app's own world of the page.
+    async fn glance(&self, expression: &str) -> Option<Value> {
         let soon = Instant::now() + Duration::from_secs(1);
-        self.eval(World::Ours, None, &format!("easlHost.{call}"), Run::Copy { awaits: false }, soon).await.ok()
+        self.eval(World::Ours, None, expression, Run::Copy { awaits: false }, soon).await.ok()
     }
 
     /// Takes up a document that came before this app could listen: the browser loads a link that the
@@ -2292,13 +2760,14 @@ impl Live {
     fn navigated(self: &Arc<Self>, frame: &Value, ready: Ready) {
         let text = |key: &str| frame[key].as_str().unwrap_or_default();
         let failed = frame["unreachableUrl"].as_str();
-        {
+        let unled = {
             let mut state = lock(&self.state);
             let refused = state.refused.take();
             // One that is tried again keeps its reason until it has another.
             let before = state.failed.take().flatten().filter(|_| failed == Some(&state.url));
             state.url = failed.map_or_else(|| format!("{}{}", text("url"), text("urlFragment")), str::to_owned);
             state.commits += 1;
+            state.came = Some(SystemTime::now());
             state.document = next_document();
             if state.commits == 1 && self.opener.is_none() {
                 // The blank page that it was made with is nowhere to go back to.
@@ -2307,10 +2776,18 @@ impl Live {
             state.navigating = 0;
             state.ready = ready;
             state.failed = failed.map(|_| refused.or(before));
+            let port = local_port(&state.url);
+            state.ports.retain(|held, _| Some(*held) == port);
             state.title = None;
             state.composing.clear();
+            port.filter(|port| failed.is_none() && !state.ports.contains_key(port))
+        };
+        // One that was kept for Back asked for nothing.
+        if let Some(port) = unled {
+            let live = self.clone();
+            smol::spawn(async move { live.need(port).await.ok() }).detach();
         }
-        self.forget(|pending| matches!(pending, Pending::Select { .. } | Pending::File { .. }));
+        self.forget(|pending| matches!(pending, Pending::Select { .. } | Pending::File { .. } | Pending::Permission(_)));
         self.moved();
         if failed.is_some() && let Some(tab) = self.tab() && lock(&tab.show).seen() {
             tab.retry(self);
@@ -2361,6 +2838,9 @@ impl Live {
                         state.navigating = 0;
                     }
                 }
+                if event.method == "Page.frameStoppedLoading" {
+                    self.stirs();
+                }
                 self.tell();
             }
             "Page.domContentEventFired" | "Page.loadEventFired" => {
@@ -2375,9 +2855,10 @@ impl Live {
                     smol::spawn(async move {
                         let said = live.host("failure()").await;
                         let code = said.as_ref().and_then(Value::as_str).unwrap_or_default();
+                        let why = live.why(&live.url(), code);
                         let mut state = lock(&live.state);
                         if state.document == document && (!code.is_empty() || state.failed == Some(None)) {
-                            state.failed = Some(Some(failure_words(code)));
+                            state.failed = Some(Some(why));
                             drop(state);
                             live.tell();
                         }
@@ -2395,6 +2876,7 @@ impl Live {
                     state.ours = id;
                 } else if context["auxData"]["isDefault"] == true {
                     state.theirs = id;
+                    state.permission_context = context["id"].as_i64().zip(context["origin"].as_str().map(str::to_owned));
                 }
                 drop(state);
                 self.changed.wake();
@@ -2402,6 +2884,9 @@ impl Live {
             "Runtime.executionContextDestroyed" => {
                 let gone = said["executionContextUniqueId"].as_str();
                 let mut state = lock(&self.state);
+                if state.theirs.as_deref() == gone {
+                    state.permission_context = None;
+                }
                 let State { ours, theirs, .. } = &mut *state;
                 for world in [ours, theirs] {
                     if world.as_deref() == gone {
@@ -2411,9 +2896,13 @@ impl Live {
             }
             "Runtime.executionContextsCleared" => {
                 let mut state = lock(&self.state);
-                (state.ours, state.theirs) = (None, None);
+                (state.ours, state.theirs, state.permission_context) = (None, None, None);
                 // One that was kept for Back has its worlds before it is told of.
                 state.document = next_document();
+            }
+            "Runtime.bindingCalled" if said["name"] == "easlPermission" => self.permission(said),
+            "Runtime.bindingCalled" if said["name"] == "easlClipboardChanged" => {
+                self.told("clipboard", Value::Null, 0);
             }
             "Runtime.bindingCalled" if said["name"] == "easlPage" => {
                 let told = said["payload"].as_str().and_then(|payload| serde_json::from_str::<(String, Value)>(payload).ok());
@@ -2449,7 +2938,16 @@ impl Live {
                 let live = self.clone();
                 smol::spawn(async move { live.choose_files(node, multiple).await }).detach();
             }
-            "Fetch.requestPaused" => self.page.post("Fetch.continueRequest", json!({"requestId": said["requestId"]})),
+            "Fetch.requestPaused" => self.pass(&said),
+            // A socket goes out unasked. The ones that fail are mostly tried again.
+            "Log.entryAdded" => {
+                let entry = &said["entry"];
+                let socket = entry["text"].as_str().and_then(|text| text.strip_prefix("WebSocket connection to '")?.split('\'').next());
+                if entry["url"].as_str().and_then(local_port).is_some() && let Some(port) = socket.and_then(local_port) {
+                    let live = self.clone();
+                    smol::spawn(async move { live.need(port).await.ok() }).detach();
+                }
+            }
             "Fetch.authRequired" => {
                 let id = said["requestId"].as_str().unwrap_or_default().to_owned();
                 let place = said["authChallenge"]["origin"].as_str().unwrap_or_default().to_owned();
@@ -2504,7 +3002,9 @@ impl Live {
     fn moved(self: &Arc<Self>) {
         self.changed.wake();
         if let Some(tab) = self.tab() {
-            let url = lock(&self.state).url.clone();
+            // The board keeps the last page that there was: the address of one that did not load may hold a sign-in
+            // code that nobody took.
+            let url = { let state = lock(&self.state); if state.failed.is_none() { state.url.clone() } else { String::new() } };
             let known = lock(&tab.tile).url == url;
             let mut report = lock(&tab.report);
             if !url.is_empty() && !(known && report.url.is_none()) {
@@ -2560,6 +3060,44 @@ impl Live {
         }
         let Some(tab) = self.tab() else { return };
         match kind {
+            "clipboard" if tab.actor() == Actor::User => {
+                let Some(shared) = self.shared.upgrade() else { return };
+                let show = lock(&tab.show);
+                if let Some(local) = &show.local
+                    && let Some(acted) = local.acted.filter(|at| at.elapsed() < ACTED)
+                {
+                    let clipboard = local.clipboard.clone();
+                    let profile = self.profile.clone();
+                    smol::spawn(async move {
+                        let clipboard = match clipboard {
+                            Some(clipboard) => clipboard,
+                            None => match profile.clipboard(&shared).await {
+                                Ok(clipboard) => clipboard,
+                                Err(_) => return,
+                            },
+                        };
+                        clipboard.publish(&shared.ask, acted).await;
+                    }).detach();
+                }
+            }
+            "primary-copy" => {
+                if let Some(shared) = self.shared.upgrade()
+                    && let Value::String(text) = value
+                    && text.len() <= crate::answering::NOTE_BYTES
+                    && lock(&tab.show).local.as_ref().and_then(|local| local.acted).is_some_and(|at| at.elapsed() < ACTED)
+                {
+                    let _ = shared.ask.try_send(Ask::Primary(text));
+                }
+            }
+            "primary-paste" => {
+                let document = self.document();
+                if let Some(local) = &mut lock(&tab.show).local
+                    && local.primary_paste.take() == Some(document)
+                    && local.acted.is_some_and(|at| at.elapsed() < ACTED)
+                {
+                    push(&local.output, Output::PastePrimary(document));
+                }
+            }
             "wheel" => {
                 let used = value == true;
                 let mut show = lock(&tab.show);
@@ -2576,6 +3114,22 @@ impl Live {
                 let Some(output) = lock(&tab.show).local.as_ref().map(|local| local.output.clone()) else { return };
                 push(&output, if kind == "menu" { Output::Menu } else { Output::Cursor(value.as_str().unwrap_or_default().to_owned()) });
             }
+            "elsewhere" => {
+                let url = value.as_str().unwrap_or_default();
+                if !matches!(&*scheme_of(url), "http" | "https") {
+                    return;
+                }
+                // Another machine's viewer opens no browser here.
+                match tab.asker() {
+                    Some(Asker::Local(..)) => if let Some(shared) = self.shared.upgrade() {
+                        let _ = shared.ask.try_send(Ask::Open(url.to_owned()));
+                    },
+                    Some(Asker::Stream(stream)) => {
+                        stream.notice(&SurfaceNotice { kind: "refused".into(), reason: Some("external link".into()), ..Default::default() });
+                    }
+                    None => {}
+                }
+            }
             "title" => {
                 let title = {
                     let state = lock(&self.state);
@@ -2590,17 +3144,20 @@ impl Live {
                 drop(report);
                 tab.report();
             }
+            "file-over" => {
+                self.file_over.store(context, Ordering::Relaxed);
+                self.changed.wake();
+            }
             "select" => {
                 #[derive(Deserialize)]
                 struct Menu {
                     token: u64,
-                    choices: Vec<String>,
-                    selected: i64,
+                    #[serde(flatten)]
+                    select: SelectMenu,
                 }
                 let Ok(menu) = serde_json::from_value::<Menu>(value) else { return };
                 self.forget(|pending| matches!(pending, Pending::Select { .. }));
-                let kind = DialogKind::Select { selected: usize::try_from(menu.selected).ok(), choices: menu.choices };
-                self.ask(Pending::Select { context, token: menu.token }, kind, &self.url(), String::new());
+                self.ask(Pending::Select { context, token: menu.token }, DialogKind::Select(menu.select), &self.url(), String::new());
             }
             _ => {}
         }
@@ -2637,16 +3194,66 @@ impl Live {
         answer["exceptionDetails"].is_null().then(|| answer["result"]["value"].clone())
     }
 
+    fn permission(self: &Arc<Self>, said: Value) {
+        #[derive(Deserialize)]
+        struct Request {
+            id: u64,
+            kinds: Vec<BrowserPermission>,
+        }
+        let Some(context) = said["executionContextId"].as_i64() else { return };
+        let Some(Request { id, kinds }) = said["payload"].as_str().filter(|payload| payload.len() < 256)
+            .and_then(|payload| serde_json::from_str(payload).ok()) else { return };
+        let (world, origin, focused) = {
+            let state = lock(&self.state);
+            let Some(((at, origin), world)) = state.permission_context.as_ref().zip(state.theirs.as_ref()) else { return };
+            if *at != context {
+                return;
+            }
+            (world.clone(), origin.clone(), state.focused)
+        };
+        let kinds = self.profile.permissions.undecided(&origin, kinds);
+        let label = BrowserPermission::label(&kinds);
+        // Unfocused tiles and agent calls must not hang on a prompt that nobody is using.
+        if label.is_none() || !focused || !matches!(scheme_of(&origin).as_str(), "http" | "https")
+            || self.tab().is_none_or(|tab| tab.actor() != Actor::User)
+        {
+            self.permitted(&world, &[id]);
+            return;
+        }
+        let mut questions = lock(&self.questions);
+        if let Some(request) = questions.values_mut().find_map(|question| match &mut question.pending {
+            Pending::Permission(request) if request.world == world && request.kinds == kinds => Some(request),
+            _ => None,
+        }) {
+            if request.ids.len() < 32 {
+                request.ids.push(id);
+            } else {
+                self.permitted(&world, &[id]);
+            }
+            return;
+        }
+        drop(questions);
+        self.ask(Pending::Permission(PermissionRequest { world, origin: origin.clone(), kinds, ids: vec![id] }),
+            DialogKind::Permission, &origin, label.unwrap().to_owned());
+    }
+
+    fn permitted(&self, world: &str, ids: &[u64]) {
+        self.page.post("Runtime.evaluate", json!({
+            "expression": format!("{}.forEach(id => easlPermissionAnswered(id))", json!(ids)),
+            "uniqueContextId": world,
+        }));
+    }
+
     /// Asks whoever used the page last. With nobody there, the page has its answer at once.
     fn ask(self: &Arc<Self>, pending: Pending, kind: DialogKind, url: &str, message: String) {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = format!("dlg_{}", NEXT.fetch_add(1, Ordering::Relaxed));
         let origin = origin(url);
         let fits = match &kind {
-            DialogKind::Alert | DialogKind::Confirm => Fits::Yes,
+            DialogKind::Alert | DialogKind::Confirm | DialogKind::Permission => Fits::Yes,
             DialogKind::Prompt(_) => Fits::Text,
             DialogKind::Login(_) => Fits::Login,
-            DialogKind::Select { choices, .. } => Fits::Choice(choices.len()),
+            DialogKind::Select(menu) => Fits::Choice(menu.choices.len()),
             DialogKind::File { multiple, .. } => Fits::Files { multiple: *multiple },
         };
         let dialog = Dialog { id: id.clone(), origin, message, kind };
@@ -2656,7 +3263,7 @@ impl Live {
                 push(&output, Output::Dialog(dialog));
             }
             // Another machine's viewer opens no app here.
-            Some(Asker::Stream(stream)) if stream.hears("surface.dialog") && !matches!(pending, Pending::App(_)) => {
+            Some(Asker::Stream(stream)) if stream.hears("surface.dialog") && !matches!(pending, Pending::App(_) | Pending::Permission(_)) => {
                 lock(&self.questions).insert(id, Question { asked: Asked::Stream(stream.id.clone()), pending, fits });
                 stream.dialog(&dialog);
             }
@@ -2700,6 +3307,7 @@ impl Live {
             Pending::Login(id) => self.page.post("Fetch.continueWithAuth", json!({
                 "requestId": id, "authChallengeResponse": {"response": "CancelAuth"},
             })),
+            Pending::Permission(request) => self.permitted(&request.world, &request.ids),
             Pending::File { .. } | Pending::Select { .. } | Pending::App(_) => {}
         }
     }
@@ -2754,6 +3362,7 @@ impl Live {
             Pending::File { node } => match (value, files) {
                 (AnswerValue::Paths(paths), _) => {
                     self.page.call("DOM.setFileInputFiles", json!({"files": paths, "backendNodeId": node})).await.map_err(|_| upload())?;
+                    self.mark();
                 }
                 (_, Some(files)) => {
                     let put = self.on_node(node, r#"function (files) {
@@ -2772,6 +3381,7 @@ impl Live {
                     if put != Some(Value::Bool(true)) {
                         return Err(upload());
                     }
+                    self.mark();
                 }
                 _ => {
                     self.on_node(node, "function () { this.dispatchEvent(new Event('cancel', { bubbles: true })); }", Vec::new()).await;
@@ -2781,6 +3391,19 @@ impl Live {
                 if yes && let Some(shared) = self.shared.upgrade() {
                     let _ = shared.ask.try_send(Ask::Open(url));
                 }
+            }
+            Pending::Permission(request) => {
+                let _engine = self.profile.engine.lock().await;
+                let current = lock(&self.state).theirs.as_deref() == Some(request.world.as_str());
+                if current && !self.page.browser().is_over()
+                    && let Err(fault) = self.profile.permissions.remember(
+                        &self.profile.dir, self.page.browser(), &request.origin, request.kinds, yes,
+                    ).await
+                    && let Some(tab) = self.tab()
+                {
+                    tab.notice(&SurfaceNotice { kind: "refused".into(), reason: Some(refusal(fault).message), ..Default::default() });
+                }
+                self.permitted(&request.world, &request.ids);
             }
         }
         Ok(())
@@ -2794,7 +3417,15 @@ impl Live {
                 self.tell();
             }
             Go::Reload => {
-                let went = self.going();
+                let went = {
+                    let mut state = lock(&self.state);
+                    // Someone's Retry is on its way already, and a sign-in code works once.
+                    if state.failed.is_some() && state.navigating != 0 {
+                        return;
+                    }
+                    state.goes()
+                };
+                self.tell();
                 self.arrive(went, self.page.send("Page.reload", json!({})), None);
             }
             Go::To(url) => {
@@ -2835,13 +3466,7 @@ impl Live {
     }
 
     fn going(self: &Arc<Self>) -> u64 {
-        let went = {
-            let mut state = lock(&self.state);
-            state.next += 1;
-            state.navigating = state.next;
-            state.sent = true;
-            state.next
-        };
+        let went = lock(&self.state).goes();
         self.tell();
         went
     }
@@ -2865,14 +3490,13 @@ impl Live {
                 Ok(Ok(answer)) => serde_json::from_str::<Value>(answer.get()).unwrap_or_default(),
                 _ => return live.arrived(went),
             };
-            if url.is_none() {
-                return;
-            }
+            let Some(url) = url else { return };
             if let Some(error) = said["errorText"].as_str().filter(|error| *error != "net::ERR_ABORTED") {
+                let why = live.why(&url, error);
                 let mut state = lock(&live.state);
                 match &mut state.failed {
-                    Some(failed) => *failed = Some(failure_words(error)),
-                    None => state.refused = Some(failure_words(error)),
+                    Some(failed) => *failed = Some(why),
+                    None => state.refused = Some(why),
                 }
                 drop(state);
                 live.tell();
@@ -2942,6 +3566,8 @@ impl Live {
         cast.owed.clear();
         cast.fast = 0;
         cast.last = None;
+        cast.rests = false;
+        self.fresh.wake();
         self.page.post("Page.stopScreencast", json!({}));
         // Without `sendLastFrame`, Chrome drops what it draws while three frames wait to be painted, and the
         // tile stays at the one before if that was the last.
@@ -2977,21 +3603,26 @@ impl Live {
             return;
         }
         let now = Instant::now();
+        let drawn = Drawn { event, number: cast.number + 1, size, density, pixels };
+        let rests = std::mem::take(&mut cast.rests);
+        if rests && cast.latest.as_ref().is_some_and(|latest| latest.looks_like(&drawn)) {
+            self.page.post("Page.screencastFrameAck", json!({"sessionId": id}));
+            return;
+        }
         let soon = cast.last.is_some_and(|last| now - last < MOVING);
-        cast.last = Some(now);
+        cast.last = (!rests).then_some(now);
         cast.owed.push(id);
         cast.number += 1;
         if cast.now == Some(Format::Still) && cast.want == Some(Format::Still) {
-            cast.fast = if soon && event.json().len() > LARGE { cast.fast + 1 } else { 0 };
+            cast.fast = if soon && drawn.event.json().len() > LARGE { cast.fast + 1 } else { 0 };
             if cast.fast >= 2 {
                 cast.now = Some(Format::Moving);
-                cast.owed.clear();
                 self.start_cast(&mut cast);
                 cast.last = Some(now);
-                smol::spawn(self.clone().settled()).detach();
             }
         }
-        cast.latest = Some(Arc::new(Drawn { event, number: cast.number, size, density, pixels }));
+        cast.latest = Some(Arc::new(drawn));
+        self.settle(&mut cast);
         drop(cast);
         self.fresh.wake();
         if let Some(tab) = self.tab() {
@@ -3002,23 +3633,54 @@ impl Live {
         }
     }
 
-    /// Draws a page that moved exactly again once it is still.
+    /// The page may look otherwise from now on, and the browser drop the frame that shows it.
+    fn stirs(self: &Arc<Self>) {
+        let mut cast = lock(&self.cast);
+        cast.acted = Some(Instant::now());
+        self.settle(&mut cast);
+    }
+
+    fn settle(self: &Arc<Self>, cast: &mut Cast) {
+        if !std::mem::replace(&mut cast.settling, true) {
+            smol::spawn(self.clone().settled()).detach();
+        }
+    }
+
+    /// Draws a page once more when it comes to rest: exactly, if it moved, and because Chrome drops the last
+    /// frame of some that do, which would show what was before a click for as long as nothing else changes.
     async fn settled(self: Arc<Self>) {
         loop {
-            let last = {
+            let fresh = self.fresh.listen();
+            let due = {
                 let mut cast = lock(&self.cast);
-                if cast.now != Some(Format::Moving) || self.is_over() {
+                let moved = cast.now != cast.want;
+                let used = cast.acted.is_some_and(|acted| acted.elapsed() < USED);
+                let quiet = cast.last.map(|last| last + if cast.now == Some(Format::Streamed) { STILL } else { SETTLED });
+                let since = cast.rested.max(cast.acted);
+                // With no frame since, the page may still be at it.
+                let due = if moved || used && cast.last > since { quiet } else { quiet.max(since.map(|since| since + CALM)) };
+                let news = moved || used || cast.last > cast.rested;
+                let Some(due) = due.filter(|_| news && cast.now.is_some() && !self.is_over()) else {
+                    cast.settling = false;
                     return;
-                }
-                let last = cast.last.unwrap_or_else(Instant::now);
-                if last.elapsed() >= SETTLED {
+                };
+                if cast.owed.len() > AHEAD {
+                    None
+                } else if Instant::now() < due {
+                    Some(due)
+                } else {
                     cast.now = cast.want;
                     self.start_cast(&mut cast);
-                    return;
+                    (cast.rests, cast.rested) = (true, Some(Instant::now()));
+                    continue;
                 }
-                last
             };
-            Timer::at(last + SETTLED).await;
+            future::or(async { let _ = fresh.recv().await; }, async {
+                match due {
+                    Some(due) => { Timer::at(due).await; }
+                    None => future::pending().await,
+                }
+            }).await;
         }
     }
 
@@ -3026,10 +3688,35 @@ impl Live {
     pub(super) fn frame(&self, seen: u64) -> Option<Arc<Drawn>> {
         let mut cast = lock(&self.cast);
         let frame = cast.latest.clone().filter(|frame| frame.number > seen)?;
+        self.take(&mut cast);
+        Some(frame)
+    }
+
+    /// Has the browser draw on if it stopped because nobody took the page's frames. True: it did, and says
+    /// what the page looks like now.
+    pub(super) fn goes_on(&self) -> bool {
+        let mut cast = lock(&self.cast);
+        let stopped = cast.owed.len() > AHEAD;
+        if stopped {
+            self.take(&mut cast);
+        }
+        stopped
+    }
+
+    fn take(&self, cast: &mut Cast) {
+        if cast.owed.len() > AHEAD {
+            // It is at rest from now on at the earliest.
+            cast.last = Some(Instant::now());
+            self.fresh.wake();
+        }
         for id in cast.owed.drain(..) {
             self.page.post("Page.screencastFrameAck", json!({"sessionId": id}));
         }
-        Some(frame)
+    }
+
+    /// The number of the newest frame.
+    pub(super) fn drawn(&self) -> u64 {
+        lock(&self.cast).number
     }
 
     /// Hands the tile the page's frames, each once it has painted the one before.
@@ -3078,6 +3765,9 @@ impl Live {
 
     /// Hands the page an input event, and returns what tells that it has it.
     pub(super) fn act(self: &Arc<Self>, event: &Value) -> Option<Receiver<Answer>> {
+        if acts(event) {
+            self.stirs();
+        }
         match event["kind"].as_str()? {
             "command" => {
                 match event["name"].as_str()? {
@@ -3089,7 +3779,10 @@ impl Live {
                         "type": "rawKeyDown", "code": "KeyA", "key": "a", "windowsVirtualKeyCode": 65, "commands": ["selectAll"],
                         "modifiers": if cfg!(target_os = "macos") { 4 } else { 2 },
                     }))),
-                    "paste" => return Some(self.page.send("Input.insertText", json!({"text": event["text"]}))),
+                    "paste" => {
+                        self.mark();
+                        return Some(self.page.send("Input.insertText", json!({"text": event["text"]})));
+                    }
                     _ => {}
                 }
                 None
@@ -3112,7 +3805,10 @@ impl Live {
             // What was composed stays, as on a Mac. Nothing is left of it if it was cancelled.
             "unmark" => {
                 let text = std::mem::take(&mut lock(&self.state).composing);
-                (!text.is_empty()).then(|| self.page.send("Input.insertText", json!({"text": text})))
+                (!text.is_empty()).then(|| {
+                    self.mark();
+                    self.page.send("Input.insertText", json!({"text": text}))
+                })
             }
             kind => {
                 let density = {
@@ -3132,6 +3828,10 @@ impl Live {
                     if let Some(at) = params[key].as_f64() {
                         params[key] = (at * density).into();
                     }
+                }
+                // Whichever frame has the focus, and whether or not a field took it.
+                if kind == "text" || kind == "key" && event["action"] == "down" {
+                    self.mark();
                 }
                 let answer = self.page.send(method, params);
                 if kind == "compose" {
@@ -3306,6 +4006,20 @@ impl Live {
         Err(Trouble::Changed.into())
     }
 
+    pub(super) async fn pdf(&self) -> Result<Vec<u8>, Failure> {
+        #[derive(Deserialize)]
+        struct Printed<'a> {
+            #[serde(borrow)]
+            data: &'a str,
+        }
+        let printed = self.page.call("Page.printToPDF", json!({"printBackground": true, "preferCSSPageSize": true}))
+            .await.map_err(refusal)?;
+        smol::unblock(move || {
+            let print: Printed<'_> = serde_json::from_str(printed.get()).ok()?;
+            STANDARD.decode(print.data).ok().filter(|bytes| bytes.starts_with(b"%PDF-"))
+        }).await.ok_or_else(|| Failure::unavailable("The browser did not give a PDF."))
+    }
+
     /// The page as it shows now, one pixel to a CSS pixel.
     async fn screenshot(&self, deadline: Instant) -> Result<Value, Failure> {
         #[derive(Deserialize)]
@@ -3370,6 +4084,8 @@ fn failure_words(code: &str) -> String {
         "NAME_NOT_RESOLVED" | "DNS_PROBE_FINISHED_NXDOMAIN" => "server not found".into(),
         "INTERNET_DISCONNECTED" => "offline".into(),
         "FILE_NOT_FOUND" => "file not found".into(),
+        // Only this app blocks a page, and only for this.
+        "BLOCKED_BY_CLIENT" => ELSEWHERE.into(),
         _ if code.starts_with("CERT_") || code.starts_with("SSL_") => "secure connection failed".into(),
         _ => code.replace('_', " ").to_lowercase(),
     }

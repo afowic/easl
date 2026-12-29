@@ -9,7 +9,7 @@ use crate::answering::{NOTE_BYTES, typed_key};
 use crate::clipboard;
 use crate::settings::{self, Settings};
 use crate::palette::{FOCUS_RING, DONE, ACCENT, ERROR, INK, MUTED, STALE, TILE, resolve, rgb};
-use crate::terminal::{self, CellPoint, MENTION_PASTE_NOT_READY, MENTION_PASTE_TIMED_OUT, MouseAction, PasteHold, Press, Status, Tail, TerminalSession, TextRange, Unit, VisibleScreen};
+use crate::terminal::{self, Block, CellPoint, MENTION_PASTE_NOT_READY, MENTION_PASTE_TIMED_OUT, MouseAction, PasteHold, Press, Status, Tail, TerminalSession, TextRange, Unit, VisibleScreen};
 use crate::terminal_pty::{Attach, AttachFailure, TerminalHost};
 use easl_desktop::{BoardObject, EditAction, Frame, Kind, Link, Scene};
 use gpui::prelude::*;
@@ -21,6 +21,8 @@ use gpui::{Stateful,
 use portable_pty::PtySize;
 use std::{
     collections::HashMap,
+    hash::{Hash, Hasher},
+    ops::Range,
     path::PathBuf,
     rc::Rc,
     sync::Arc,
@@ -34,6 +36,8 @@ mod input;
 mod line;
 #[path = "terminal_picture.rs"]
 mod picture;
+#[path = "terminal_signals.rs"]
+mod signals;
 use line::Line;
 use picture::{Cells, Face, Grid, Picture};
 
@@ -49,6 +53,11 @@ const FAR_INTERVAL: Duration = Duration::from_millis(400);
 const SETTLE: Duration = Duration::from_millis(800);
 const SCROLL_GAP: Duration = Duration::from_millis(250);
 const RETRY_DELAY: Duration = Duration::from_secs(2);
+/// How long a terminal out of view keeps its attachment. Another takes a login on its host, and all of
+/// its history, which is seconds where the host has too much to do.
+const LINGER: Duration = Duration::from_secs(300);
+/// The rank of one of those, after all that show.
+const OUT_OF_VIEW: u8 = 7;
 /// How long a key can take to its program.
 const LANDS: Duration = Duration::from_secs(1);
 /// A new terminal's size, as Swift has it.
@@ -94,6 +103,10 @@ pub(super) struct Terminals {
     /// What this viewer shows of terminals that it does not attach to, or why it shows nothing.
     pictured: HashMap<String, Result<Arc<Picture>, String>>,
 }
+
+/// The last screens of a board's terminals, for when its tab shows again.
+#[derive(Default)]
+pub(super) struct Screens(HashMap<String, Arc<Picture>>);
 
 /// What a terminal shows, for a picture of its board, and the cells that it has on its tile.
 #[derive(Clone)]
@@ -152,6 +165,7 @@ struct LiveLink {
     host: Option<TerminalHost>,
     wake: smol::channel::Sender<()>,
     _updates: Task<()>,
+    signals: Option<signals::Signals>,
 }
 
 struct Attached {
@@ -167,15 +181,18 @@ struct Attached {
     fresh: bool,
     /// Whether its program thinks that it has the keys, if it asked to hear of that.
     told: Option<bool>,
+    ready: bool,
     /// Until when its title shows the bell.
     bell: Option<Instant>,
     /// When the user last typed into it.
     typed: Option<Instant>,
+    /// When it went out of view.
+    left: Option<Instant>,
 }
 
 impl Attached {
     fn new(session: TerminalSession, size: PtySize) -> Self {
-        Self { session, size, picture: None, drawn: None, selection: None, held: None, fresh: false, told: None, bell: None, typed: None }
+        Self { session, size, picture: None, drawn: None, selection: None, held: None, fresh: false, told: None, ready: false, bell: None, typed: None, left: None }
     }
     fn write(&mut self, bytes: Vec<u8>) {
         self.typed = Some(Instant::now());
@@ -565,8 +582,9 @@ enum ScrollRoute {
 impl Terminals {
     pub(super) fn set_link(&mut self, link: &Link, cx: &Context<Viewer>) {
         let host = TerminalHost::from_link(link);
-        if let Some(link) = &mut self.link {
-            link.host = host;
+        if let Some(current) = &mut self.link {
+            current.host = host;
+            current.signals = None;
             return;
         }
         let Some(host) = host else { return };
@@ -582,7 +600,7 @@ impl Terminals {
                 let _ = receive.try_recv();
                 let seen = viewer.update(cx, |viewer, cx| {
                     viewer.terminals.take_copied(cx);
-                    cx.notify();
+                    viewer.redraw(cx);
                     if viewer.camera.zoom() < BODY_ZOOM { FAR_INTERVAL } else { FRAME_INTERVAL }
                 });
                 let Ok(interval) = seen else { break };
@@ -593,7 +611,14 @@ impl Terminals {
             host: Some(host),
             wake,
             _updates: updates,
+            signals: None,
         });
+    }
+
+    pub(super) fn set_signals_host(&mut self, host: easl_desktop::Host, cx: &Context<Viewer>) {
+        if let Some(link) = &mut self.link {
+            link.signals = Some(signals::Signals::new(host, cx));
+        }
     }
 
     fn stamp(&mut self) -> u64 {
@@ -881,7 +906,10 @@ impl Terminals {
     pub(super) fn focus(&mut self, id: String) {
         if self.typing() != Some(&id) {
             self.blur();
-            if !self.is_early(&id) && !self.attached.get(&id).is_some_and(|entry| entry.session.ready()) {
+            if self.attached.get(&id).is_some_and(|entry| entry.session.ready()) {
+                // What is typed now is for this one, not for one that the host still makes.
+                self.early.take_if(|(early, _)| early.is_none());
+            } else if !self.is_early(&id) {
                 self.early = Some((Some(id.clone()), Vec::new()));
             }
             self.typing = Some((id, self.stamp()));
@@ -916,8 +944,18 @@ impl Terminals {
     }
 
     pub(super) fn reset(&mut self, browsers: &Browsers) {
-        self.suspended.clear();
         self.detach(browsers, false);
+        self.suspended.clear();
+    }
+
+    /// Detaches the terminals of a board that the window leaves.
+    pub(super) fn park(&mut self, browsers: &Browsers) -> Screens {
+        self.detach(browsers, true);
+        Screens(std::mem::take(&mut self.suspended))
+    }
+
+    pub(super) fn arrive(&mut self, screens: Screens) {
+        self.suspended = screens.0;
     }
 
     pub(super) fn suspend(&mut self, browsers: &Browsers) {
@@ -925,6 +963,7 @@ impl Terminals {
     }
 
     fn detach(&mut self, browsers: &Browsers, remember: bool) {
+        if let Some(signals) = self.link.as_mut().and_then(|link| link.signals.as_mut()) { signals.clear(); }
         self.blur();
         self.refuse_mention_paste(MENTION_PASTE_NOT_READY);
         self.failed.clear();
@@ -1041,6 +1080,19 @@ impl Terminals {
     }
 }
 
+impl Card<'_> {
+    /// Another for each thing that a terminal shows which is not typed in and has nothing selected.
+    pub(super) fn key(&self, hasher: &mut impl Hasher) {
+        (self.restarting, self.bell).hash(hasher);
+        match &self.phase {
+            CardPhase::Cached(picture) => (0, Arc::as_ptr(picture)).hash(hasher),
+            CardPhase::Connecting => 1.hash(hasher),
+            CardPhase::Live { picture, .. } => (2, Arc::as_ptr(picture)).hash(hasher),
+            CardPhase::Unavailable(reason, last) => (3, reason, last.map(Arc::as_ptr)).hash(hasher),
+        }
+    }
+}
+
 impl Terminals {
     /// What a terminal is called that the user gave no title: its agent, its program's title, or its folder.
     pub(super) fn name<'a>(&'a self, object: &'a BoardObject) -> Option<&'a str> {
@@ -1102,14 +1154,7 @@ impl Viewer {
             return;
         };
         if terms.link.as_ref().and_then(|link| link.host.as_ref()).is_none() { return; }
-        let preview = self
-            .drag
-            .as_ref()
-            .and_then(|drag| match drag {
-                super::Drag::Object(gesture) => gesture.preview(),
-                _ => None,
-            })
-            .or_else(|| self.edits.preview());
+        let preview = self.edits.preview_with(self.drag.as_ref());
         let now = Instant::now();
         terms.validate_mention_paste(board, self.link, now);
         for (id, entry) in terms.attached.extract_if(|_, entry| entry.session.is_finished()) {
@@ -1166,12 +1211,21 @@ impl Viewer {
             {
                 continue;
             }
-            let Some(size) = visible(object) else {
+            let size = visible(object);
+            let lingers = || {
+                let entry = terms.attached.get(&object.id).filter(|entry| entry.ready)?;
+                let until = entry.left.unwrap_or(now) + LINGER;
+                (now < until).then_some((entry.size, until))
+            };
+            let Some((size, until)) = size.map(|size| (size, None)).or_else(|| lingers().map(|(size, until)| (size, Some(until)))) else {
                 continue;
             };
-            in_view += 1;
+            in_view += usize::from(until.is_none());
             let attached = terms.attached.contains_key(&object.id);
-            let rank = if terms.typing() == Some(&object.id) {
+            let rank = if let Some(until) = until {
+                retry_at = Some(retry_at.map_or(until, |earliest: Instant| earliest.min(until)));
+                OUT_OF_VIEW
+            } else if terms.typing() == Some(&object.id) {
                 0
             } else if self.selection.contains(&object.id) {
                 1
@@ -1208,7 +1262,9 @@ impl Viewer {
         }
         let (pointer, typing) = (&mut terms.pointer, &mut terms.typing);
         for (id, entry) in terms.attached.extract_if(|id, entry| {
-            if candidates[..count].iter().flatten().any(|(object, _, _)| object.id == *id) {
+            let rank = candidates[..count].iter().flatten().find_map(|(object, _, rank)| (object.id == *id).then_some(*rank));
+            if rank.is_some_and(|rank| rank != OUT_OF_VIEW) {
+                entry.left = None;
                 return false;
             }
             if pointer.as_ref().is_some_and(|active| active.id == *id) {
@@ -1218,6 +1274,12 @@ impl Viewer {
                 && let Some((_, stamp)) = typing.take()
             {
                 clipboard::abandon(stamp);
+            }
+            if rank.is_some() {
+                entry.left.get_or_insert(now);
+                entry.session.set_preview(false);
+                entry.selection = None;
+                return false;
             }
             if board.terminal(id).is_some() {
                 // Until its image's copy ends, a terminal holds what the user typed since.
@@ -1243,9 +1305,12 @@ impl Viewer {
             true
         }) {
             entry.session.stop();
+            if let Some((_, picture)) = entry.picture {
+                terms.suspended.insert(id.clone(), picture);
+            }
             terms.retiring.push((id, entry.session));
         }
-        terms.renewals.retire(&mut terms.retiring, |id| !terms.attached.contains_key(id));
+        terms.renewals.retire(&mut terms.retiring, |id| terms.attached.get(id).is_none_or(|entry| entry.left.is_some()));
         terms.drive_mention_paste(board, paste_size);
         if let Some(paste) = &terms.mention_paste {
             retry_at = Some(retry_at.map_or(paste.deadline, |earliest: Instant| earliest.min(paste.deadline)));
@@ -1253,7 +1318,10 @@ impl Viewer {
         let Some(link) = &terms.link else { return };
         let Some(host) = &link.host else { return };
         // A stopping worker still counts against the limit until it has reaped its child.
-        for (object, size, _) in candidates[..count].iter().flatten().copied() {
+        for (object, size, rank) in candidates[..count].iter().flatten().copied() {
+            if rank == OUT_OF_VIEW {
+                continue;
+            }
             if let Some(entry) = terms.attached.get_mut(&object.id) {
                 if entry.size != size {
                     entry.session.resize(size);
@@ -1267,7 +1335,8 @@ impl Viewer {
                     retry_at = Some(retry_at.map_or(again, |earliest| earliest.min(again)));
                 }
                 let snapshot = entry.session.snapshot();
-                if snapshot.status == Status::Ready {
+                entry.ready = snapshot.status == Status::Ready;
+                if entry.ready {
                     terms.failed.remove(&object.id);
                     terms.suspended.remove(&object.id);
                     let rang = snapshot.bell.map(|rang| rang + BELL).filter(|until| *until > now);
@@ -1354,13 +1423,18 @@ impl Viewer {
                 }
             }
         }
-        terms.tell_focus(window.is_window_active());
+        let active = window.is_window_active();
+        terms.tell_focus(active);
+        let watched = terms.typing.as_ref().filter(|_| active).map(|(id, _)| id.as_str());
+        if let Some(signals) = terms.link.as_mut().and_then(|link| link.signals.as_mut()) {
+            signals.sync(board, &terms.attached, watched);
+        }
         if retry_at != terms.attach_wake.as_ref().map(|(at, _)| *at) {
             terms.attach_wake = retry_at.map(|at| {
                 let timer = cx.background_executor().timer(at.saturating_duration_since(now));
                 let task = cx.spawn(async move |viewer, cx| {
                     timer.await;
-                    let _ = viewer.update(cx, |_, cx| cx.notify());
+                    let _ = viewer.update(cx, |viewer, cx| viewer.redraw(cx));
                 });
                 (at, task)
             });
@@ -1369,33 +1443,30 @@ impl Viewer {
 
     /// Makes a terminal, which has the keys from here on.
     pub(super) fn create_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.edits.busy() {
+        if self.edits.making_terminal() || self.edit_scene().is_none() {
             return;
         }
-        let Some(epoch) = self.edit_scene().map(|scene| scene.epoch) else {
-            return;
-        };
         let frame = self.new_tile_frame(NEW_TERMINAL, window);
         self.tool = super::Tool::Select;
         self.leave_tile(window, cx);
         self.terminals.early = Some((None, Vec::new()));
-        let edit = self
-            .edits
-            .author(epoch, EditAction::CreateTerminal { frame });
-        self.send_edit(edit);
+        let cwd = self.board_tabs.worktree().map(|worktree| worktree.path.clone());
+        self.author(EditAction::CreateTerminal { frame, cwd });
     }
 
     /// The host made the terminal: it shows, with the keys unless the user went on to something
     /// else that takes them.
     pub(super) fn terminal_opened(&mut self, id: &str, window: &Window) {
+        // The user went on to another terminal.
+        if !matches!(self.terminals.early, Some((None, _))) {
+            return;
+        }
         self.show_new(id, window);
         if self.navigation_takes_text() || self.browser_typing(window).is_some() {
             self.terminals.early = None;
             return;
         }
-        if let Some((early, _)) = &mut self.terminals.early {
-            *early = Some(id.to_owned());
-        }
+        self.terminals.early.as_mut().unwrap().0 = Some(id.to_owned());
         self.terminals.focus(id.to_owned());
     }
 
@@ -1463,7 +1534,7 @@ impl Viewer {
     /// Whether a press at `position` resizes the selected terminal `id`, which is at `frame` on screen.
     fn resizes_terminal(&self, id: &str, frame: Frame, position: [f64; 2]) -> bool {
         self.selection.single() == Some(id) && self.terminals.typing().is_none() && self.edit_scene().is_some()
-            && !self.edits.busy() && super::Handle::at(frame, position).is_some()
+            && super::Handle::at(frame, position).is_some()
     }
 
     pub(super) fn terminal_press(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) -> bool {
@@ -1478,17 +1549,20 @@ impl Viewer {
                 let mouse_mode = screen.mouse_mode != MouseProtocolMode::None;
                 let resizing = left && !event.modifiers.shift && self.resizes_terminal(id, frame, position);
                 let pastes = cfg!(target_os = "linux") && event.button == MouseButton::Middle;
-                if resizing || (event.modifiers.shift && !mouse_mode && !pastes) { return None; }
+                if resizing { return None; }
                 let grid = TerminalGrid::new(frame, zoom, picture.cells, screen.size());
                 let hit = grid.hit(position);
                 let reporting = mouse_mode && picture.scrollback == 0 && !event.modifiers.shift && hit.is_some()
                     && !matches!(event.button, MouseButton::Navigate(_));
                 let modifiers = event.modifiers;
-                let link = (left && (modifiers.control || modifiers.platform) && modifiers.number_of_modifiers() == 1)
+                // Shift as well, or Option on macOS, opens it elsewhere.
+                let link = (left && (modifiers.control || modifiers.platform)
+                    && modifiers.number_of_modifiers() == 1 + u8::from(modifiers.alt || modifiers.shift))
                     .then(|| {
                         let anchor = hit?;
                         Some(PointerAction::Link { target: terminal_link(screen, anchor)?, anchor })
                     }).flatten();
+                if modifiers.shift && !mouse_mode && !pastes && link.is_none() { return None; }
                 (left || reporting || pastes).then(|| (id.to_owned(), grid, hit, reporting, link))
             });
         let Some((id, grid, hit, reporting, link)) = target else {
@@ -1635,7 +1709,7 @@ impl Viewer {
                         let root = entry.session.snapshot().cwd.or_else(|| self.scene.as_ref()
                             .and_then(|scene| scene.object(&pointer.id)).and_then(BoardObject::terminal_cwd)
                             .map(Arc::from));
-                        self.open_terminal_link(target, root.as_deref(), window, cx);
+                        self.open_terminal_link(target, root.as_deref(), event.modifiers.alt || event.modifiers.shift, window, cx);
                     }
                 }
             }
@@ -1643,32 +1717,26 @@ impl Viewer {
         true
     }
 
-    fn open_terminal_link(&mut self, target: &str, root: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_terminal_link(&mut self, target: &str, root: Option<&str>, elsewhere: bool, window: &mut Window, cx: &mut Context<Self>) {
         let (file, line) = target.rsplit_once("#L").and_then(|(file, line)| Some((file, line.parse().ok()?)))
             .unwrap_or((target, 1));
         match terminal::url_path(file.as_bytes()) {
             Some(path) if super::file_open::media_link(&path) || super::content_links::file_line(&path).is_some() => {
-                self.open_content_link(&path, root, window, cx);
+                self.open_content_link(&path, root, elsewhere, window, cx);
             }
             Some(path) if !path.ends_with('/') => self.open_code_at(&path, line, root, window, cx),
             Some(_) => {}
-            None => self.open_content_link(target, root, window, cx),
+            None => self.open_content_link(target, root, elsewhere, window, cx),
         }
     }
 
     /// The control in a terminal's title bar that starts it afresh.
     pub(super) fn restart(&self, id: &str, scale: f32, cx: &Context<Self>) -> Stateful<Div> {
-        let id = id.to_owned();
         super::tile_frame::control(format!("restart:{id}").into(), icons::RESTART, "Restart".into(), scale, self.chrome_text().px(11.))
-            .on_mouse_down(MouseButton::Left, cx.listener(move |viewer, event: &MouseDownEvent, window, cx| {
-                if viewer.chrome_press(&id, event) {
-                    cx.stop_propagation();
-                    viewer.restart_terminal(id.clone(), window, cx);
-                }
-            }))
+            .on_mouse_down(MouseButton::Left, self.title_press(id, super::canvas_edit::TitleControl::Restart, cx))
     }
 
-    fn restart_terminal(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn restart_terminal(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.terminals.restarting.contains_key(&id) || self.confirmation.is_some() {
             return;
         }
@@ -1823,6 +1891,12 @@ impl Viewer {
         let Some(id) = self.terminals.typing().map(str::to_owned) else { return };
         self.note_line(&id, means);
         let Some(entry) = self.terminals.attached.get_mut(&id) else { return };
+        if means == "\r" && let Some(signals) = self.terminals.link.as_ref().and_then(|link| link.signals.as_ref())
+            && self.scene.as_ref().and_then(|board| board.terminal(&id))
+                .is_some_and(|terminal| terminal.runs_agent() && !terminal.takes_mentions())
+        {
+            signals.submit(&id);
+        }
         entry.write(bytes);
         if entry.selection.take().is_some() { cx.notify(); }
         self.acknowledge_selection(true, cx);
@@ -1834,6 +1908,49 @@ impl Viewer {
         let screen = entry.session.snapshot().screen;
         let waits = self.scene.as_ref().and_then(|scene| scene.terminal(id)?.terminal_lifecycle()) == Some("blocked");
         self.terminals.line(board, id).typed(means, &screen, waits);
+    }
+
+    /// What the terminal of `tile` shows, and where its cells are on screen.
+    fn terminal_cells(&self, tile: &BoardObject) -> Option<(&Attached, &VisibleScreen, TerminalGrid)> {
+        let entry = self.terminals.attached.get(&tile.id)?;
+        let (screen, picture) = entry.picture.as_ref()?;
+        let grid = TerminalGrid::new(self.camera.screen_frame(tile.frame), self.camera.zoom(), picture.cells, screen.size());
+        Some((entry, screen, grid))
+    }
+
+    /// The row of the terminal of `tile` that is at `at` on screen, and the first that shows, from the first
+    /// that the terminal keeps.
+    pub(super) fn terminal_row(&self, tile: &BoardObject, at: [f64; 2]) -> Option<(u16, usize)> {
+        let (entry, _, grid) = self.terminal_cells(tile)?;
+        Some((grid.hit(at)?.0, entry.session.snapshot().top()))
+    }
+
+    /// Where `rows` of the terminal of `tile` are on screen.
+    pub(super) fn terminal_area(&self, tile: &BoardObject, rows: &Range<u16>) -> Option<Frame> {
+        let (_, _, TerminalGrid { grid, dims }) = self.terminal_cells(tile)?;
+        let [top, bottom] = [rows.start, rows.end.checked_sub(1)?].map(|row| grid.bounds((row, 0), dims.1));
+        let ([x, y], [right, end]) = (xy(top.origin), xy(bottom.bottom_right()));
+        Some(Frame { x, y, w: right - x, h: end - y })
+    }
+
+    /// The rows of the terminal of `tile` that have selected text.
+    pub(super) fn terminal_selected_rows(&self, tile: &BoardObject) -> Option<Range<u16>> {
+        let (entry, screen, _) = self.terminal_cells(tile)?;
+        let mut rows = entry.selection.as_ref()?.rows(screen.size().1).map(|(row, _)| row);
+        let first = rows.next()?;
+        Some(first..rows.last().unwrap_or(first) + 1)
+    }
+
+    /// The text of the rows that the terminal of `tile` shows.
+    pub(super) fn terminal_rows(&self, tile: &BoardObject) -> Option<Vec<String>> {
+        let (_, screen, _) = self.terminal_cells(tile)?;
+        Some((0..screen.size().0).map(|row| screen.text(row)).collect())
+    }
+
+    /// Asks the terminal `id` which finished command the row `row` of what it shows is of, or, without a
+    /// row, which was the last, if none runs now.
+    pub(super) fn ask_terminal(&self, id: &str, row: Option<u16>) -> Option<smol::channel::Receiver<Option<Block>>> {
+        Some(self.terminals.attached.get(id)?.session.block_at(row))
     }
 
     pub(super) fn terminal_selected_text(&self, id: &str) -> Option<String> {
@@ -2011,7 +2128,7 @@ impl Viewer {
         };
         if delta != [0., 0.] {
             self.camera.pan(delta);
-            cx.notify();
+            self.redraw(cx);
         }
     }
 
@@ -2069,19 +2186,19 @@ impl Viewer {
                     if self.code.scroll(id, *rev, CodeTiles::scroll_delta(event.delta, zoom), *layout)
                         || self.code.retry_due(id, *rev)
                     {
-                        cx.notify();
+                        self.kept.redraw_tile(id, cx);
                     }
                     return true;
                 }
                 ScrollRoute::Changes { id } => {
                     if self.changes.scroll(id, CodeTiles::scroll_delta(event.delta, zoom)) {
-                        cx.notify();
+                        self.kept.redraw_tile(id, cx);
                     }
                     return true;
                 }
                 ScrollRoute::Question { id } => {
                     if self.questions.scroll(id, CodeTiles::scroll_delta(event.delta, zoom)) {
-                        cx.notify();
+                        self.kept.redraw_tile(id, cx);
                     }
                     return true;
                 }
@@ -2093,13 +2210,13 @@ impl Viewer {
                         NoteScroll::Moved { repaint: true }
                     ) || self.notes.retry_due(id, *rev)
                     {
-                        cx.notify();
+                        self.kept.redraw_tile(id, cx);
                     }
                     return true;
                 }
                 ScrollRoute::Graph { id, rev, zoom: content } => {
                     if self.graphs.scroll(id, *rev, CodeTiles::scroll_delta(event.delta, zoom), zoom * *content) == Some(true) {
-                        cx.notify();
+                        self.kept.redraw_tile(id, cx);
                     }
                     return true;
                 }
@@ -2186,7 +2303,7 @@ impl Viewer {
                     }
                     let moved = self.code.scroll(id, rev, delta, layout);
                     if moved || self.code.retry_due(id, rev) {
-                        cx.notify();
+                        self.kept.redraw_tile(id, cx);
                     }
                     if moved {
                         route = ScrollRoute::Code { id: id.clone(), rev, layout };
@@ -2200,7 +2317,7 @@ impl Viewer {
                         && self.changes.can_scroll(id, delta) =>
                 {
                     self.changes.scroll(id, delta);
-                    cx.notify();
+                    self.kept.redraw_tile(id, cx);
                     route = ScrollRoute::Changes { id: id.clone() };
                 }
                 Kind::Note
@@ -2210,7 +2327,7 @@ impl Viewer {
                     match super::note_editor::scroll(&mut self.edits.texts, &mut self.notes, id, rev, delta) {
                         NoteScroll::Moved { repaint } => {
                             if repaint || self.notes.retry_due(id, rev) {
-                                cx.notify();
+                                self.kept.redraw_tile(id, cx);
                             }
                             route = ScrollRoute::Note { id: id.clone(), rev };
                         }
@@ -2219,14 +2336,14 @@ impl Viewer {
                     }
                 }
                 Kind::Question if titled(frame, zoom) && self.questions.scroll(id, delta) => {
-                    cx.notify();
+                    self.kept.redraw_tile(id, cx);
                     route = ScrollRoute::Question { id: id.clone() };
                 }
                 Kind::Diagram if bodied(frame, zoom) => {
                     let content = object.content_zoom;
                     if let Some(repaint) = self.graphs.scroll_at(id, rev, delta, graph_body(frame, zoom), zoom * content, position) {
                         if repaint {
-                            cx.notify();
+                            self.kept.redraw_tile(id, cx);
                         }
                         route = ScrollRoute::Graph { id: id.clone(), rev, zoom: content };
                     }
@@ -2934,6 +3051,49 @@ pub(super) mod tests {
         });
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_terminal_out_of_view_keeps_its_attachment_for_a_while_and_then_its_last_screen() {
+        use super::super::tests::with_keyboard_board;
+
+        with_keyboard_board(two_terminals(), |cx, handle| {
+            handle.update(cx, |viewer, window, cx| {
+                viewer.terminals.set_link(&Link::Socket("/fixture/host.sock".into()), cx);
+                let (_keys, stopped) = record_terminal_with_modes(viewer, "obj_term", b"alpha");
+                let view = viewer.viewport(window);
+                viewer.sync_terminals(view, window, cx);
+                viewer.terminals.focus("obj_term".into());
+                let shown = |viewer: &Viewer| match viewer.terminals.card("obj_term").unwrap().phase {
+                    CardPhase::Live { picture, .. } | CardPhase::Cached(picture) => Arc::clone(picture),
+                    _ => panic!("nothing to show"),
+                };
+                let picture = shown(viewer);
+
+                viewer.camera.pan([9000., 0.]);
+                viewer.sync_terminals(view, window, cx);
+                assert_eq!(viewer.terminals.typing(), None);
+                assert!(!stopped.is_closed() && !viewer.terminals.attached["obj_term"].session.preview());
+                viewer.camera.pan([-9000., 0.]);
+                viewer.sync_terminals(view, window, cx);
+                assert!(viewer.terminals.attached["obj_term"].session.preview());
+                assert!(Arc::ptr_eq(&shown(viewer), &picture));
+
+                viewer.camera.pan([9000., 0.]);
+                viewer.sync_terminals(view, window, cx);
+                viewer.terminals.attached.get_mut("obj_term").unwrap().left = Instant::now().checked_sub(LINGER);
+                viewer.sync_terminals(view, window, cx);
+                assert!(stopped.is_closed() && viewer.terminals.attached.is_empty());
+                assert!(Arc::ptr_eq(&shown(viewer), &picture));
+
+                // Also after a visit to another board.
+                let screens = viewer.terminals.park(&viewer.browsers);
+                assert!(viewer.terminals.card("obj_term").is_none());
+                viewer.terminals.arrive(screens);
+                assert!(Arc::ptr_eq(&shown(viewer), &picture));
+            }).unwrap();
+        });
+    }
+
     /// The shell's history, vim and agents use these, also when a tile waits for the user.
     #[cfg(target_os = "linux")]
     #[test]
@@ -2992,6 +3152,13 @@ pub(super) mod tests {
                     press_viewer_key(viewer, window, cx, "ctrl-shift-p");
                 }
                 assert!(writes.try_recv().is_none(), "the app's chords also typed");
+
+                press_viewer_key(viewer, window, cx, "escape");
+                viewer.leave_tile(window, cx);
+                viewer.selection.clear();
+                assert_eq!(viewer.terminals.typing(), None);
+                press_viewer_key(viewer, window, cx, "ctrl-shift-i");
+                assert!(viewer.composer.focused(), "the same chord does nothing on the board");
             }).unwrap();
         });
     }

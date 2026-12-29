@@ -61,8 +61,9 @@ const PAGE_TIMEOUT: Duration = Duration::from_secs(23);
 /// A new HTML tile's width.
 const PAGE_WIDTH: f64 = 640.;
 
-/// The calls the window answers, and the two that take a renderer which can draw without a window.
-const SERVED: &[&str] = &["agent.prompt", "agent.read", "view.get"];
+/// The calls the window answers, of `object.reload` a diagram's, and the two that take a renderer which can draw
+/// without a window.
+const SERVED: &[&str] = &["agent.prompt", "agent.read", "view.get", "view.show", "object.reload"];
 const WITH_PICTURES: &[&str] = &["view.render", "view.snapshot"];
 /// The call that it answers with a browser.
 const WITH_PAGES: &[&str] = &["object.measure"];
@@ -123,6 +124,8 @@ impl Places {
 struct Attached {
     link: ClientLink,
     live: bool,
+    /// The connection to the host, once it knows this app.
+    host: Option<Pusher>,
 }
 
 /// A terminal attached out of sight for a call.
@@ -161,6 +164,7 @@ pub(super) struct AgentCalls {
 /// Hands the calls that need the window to the UI thread, with when they came.
 struct AppService {
     calls: Sender<(Call, Reply, Instant)>,
+    links: Sender<Pusher>,
     /// There is a browser to lay out pages.
     pages: Arc<OnceLock<bool>>,
 }
@@ -177,16 +181,16 @@ impl Service for AppService {
         serves
     }
 
-    /// Also the reload of a diagram, which it only refuses: a service that reloads pages lists
-    /// `object.reload`, and the host then asks this app for its call graphs too.
+    /// The reload of a page is for a browser.
     fn takes(&self, call: &Call) -> bool {
-        self.serves().contains(&call.method.as_str()) || is_diagram(call)
+        if call.method == "object.reload" { is_diagram(call) } else { self.serves().contains(&call.method.as_str()) }
+    }
+
+    fn attached(&self, link: &Pusher) {
+        let _ = self.links.try_send(link.clone());
     }
 
     fn call(&self, call: Call, reply: Reply) {
-        if is_diagram(&call) {
-            return reply.error("unavailable", "this app computes no call graphs: only easl on a Mac does");
-        }
         // A window that is gone drops the reply, which says so.
         let _ = self.calls.try_send((call, reply, Instant::now()));
     }
@@ -199,7 +203,7 @@ fn is_diagram(call: &Call) -> bool {
         diagram: Option<IgnoredAny>,
     }
 
-    call.method == "object.reload" && call.parse::<Reload>().is_ok_and(|reload| reload.diagram.is_some())
+    call.parse::<Reload>().is_ok_and(|reload| reload.diagram.is_some())
 }
 
 impl AgentCalls {
@@ -214,12 +218,22 @@ impl AgentCalls {
         self.identity.clone()
     }
 
+    /// The connection to the host of an open board.
+    pub(super) fn link(&self, key: &BoardKey) -> Option<Pusher> {
+        self.boards.get(key)?.host.clone().filter(|link| !link.is_closed())
+    }
+
     fn page_turns(&mut self) -> Arc<Semaphore> {
         self.pages.get_or_insert_with(|| Arc::new(Semaphore::new(ASKED))).clone()
     }
 
     pub(super) fn window_active(&mut self, active: bool) {
         self.window_active = active;
+    }
+
+    /// The user did something in the window.
+    pub(super) fn acted(&self) {
+        self.boards.values().for_each(|board| board.link.acted());
     }
 
     pub(super) fn stop(&mut self) -> impl Future<Output = ()> + use<> {
@@ -281,6 +295,13 @@ struct MeasureParams {
 }
 
 #[derive(Deserialize)]
+struct ShowParams {
+    id: String,
+    /// The tile that it was opened from.
+    source: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct SnapshotParams {
     /// The picture goes into the reply, and the host writes the file.
     #[serde(default)]
@@ -312,9 +333,10 @@ impl Viewer {
     /// Starts to serve the boards' hosts, each as soon as its tab is live.
     pub(super) fn start_agent_calls(&mut self, dir: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         let (send, calls) = smol::channel::unbounded();
+        let (links, attached) = smol::channel::unbounded();
         let pages = Arc::<OnceLock<bool>>::default();
         // First, so that it sees every reload.
-        self.agent_calls.services.insert(0, Arc::new(AppService { calls: send, pages: pages.clone() }));
+        self.agent_calls.services.insert(0, Arc::new(AppService { calls: send, links, pages: pages.clone() }));
         self.agent_calls.services.push(Arc::new(TextMeasure::new(cx.text_system().clone())));
         self.agent_calls.window_active = window.is_window_active();
         self.agent_calls.calls = Some(cx.spawn_in(window, async move |this, cx| {
@@ -324,13 +346,24 @@ impl Viewer {
                 }
             }
         }));
-        cx.observe_self(Self::sync_agent_calls).detach();
+        cx.spawn(async move |this, cx| {
+            while let Ok(link) = attached.recv().await {
+                if this.update(cx, |viewer, cx| viewer.host_attached(link, cx)).is_err() {
+                    break;
+                }
+            }
+        }).detach();
+        cx.observe_self(|viewer, cx| {
+            viewer.kept.asked = true;
+            viewer.sync_agent_calls(cx);
+        }).detach();
         let slot = self.agent_calls.identity.clone();
         cx.spawn(async move |this, cx| {
             let (identity, browser) = smol::unblock(move || (Identity::claim(dir.as_deref()), find_browser().is_ok())).await;
             let _ = pages.set(browser);
             let _ = slot.set(Arc::new(identity));
-            let _ = this.update(cx, Self::sync_agent_calls);
+            // The tiles say who draws them, and the links start.
+            let _ = this.update(cx, |_, cx| cx.notify());
         })
         .detach();
     }
@@ -364,7 +397,7 @@ impl Viewer {
                 }).detach();
                 calls.workers.retain(|worker| !worker.is_closed());
                 calls.workers.push(ended);
-                calls.boards.insert(tab.key.clone(), Attached { link, live });
+                calls.boards.insert(tab.key.clone(), Attached { link, live, host: None });
             }
             kept += 1;
             let board = calls.boards.get_mut(tab.key).unwrap();
@@ -372,7 +405,11 @@ impl Viewer {
                 board.link.reopened();
             }
             board.live = live;
-            board.link.set_focused(calls.window_active && tab.shown && live);
+            // A link that comes back is not the user who comes back.
+            let there = calls.window_active && tab.shown;
+            if live || !there {
+                board.link.set_focused(there);
+            }
         }
         if kept != calls.boards.len() {
             let open: Vec<_> = self.board_tabs.open_tabs().map(|tab| tab.key).collect();
@@ -383,6 +420,14 @@ impl Viewer {
         calls.hidden.retain(|(key, id), _| {
             self.board_tabs.open_tabs().any(|tab| tab.key == key && tab.places.terminals.contains_key(id))
         });
+    }
+
+    fn host_attached(&mut self, link: Pusher, cx: &mut Context<Self>) {
+        let ours = |(key, _): &(&BoardKey, &mut Attached)| key.board() == link.board() && key.link() == link.host();
+        if let Some((_, board)) = self.agent_calls.boards.iter_mut().find(ours) {
+            board.host = Some(link.clone());
+            self.graphs_attached(&link, cx);
+        }
     }
 
     fn answer_call(&mut self, call: Call, reply: Reply, came: Instant, window: &mut Window, cx: &mut Context<Self>) {
@@ -396,6 +441,13 @@ impl Viewer {
         };
         match call.method.as_str() {
             "view.get" => reply.finish(self.view_state(&key, window)),
+            "view.show" => match call.parse::<ShowParams>() {
+                Ok(ShowParams { id, source }) => {
+                    self.reveal_opened(key, id, source, window, cx);
+                    reply.finish(Ok(json!({})));
+                }
+                Err(failure) => reply.error(failure.code, failure.message),
+            },
             "agent.prompt" => match call.parse::<PromptParams>() {
                 Ok(params) => {
                     let link = call.link.clone();
@@ -422,6 +474,7 @@ impl Viewer {
                 Ok(params) => self.snapshot(key, params, reply, window, cx),
                 Err(failure) => reply.error(failure.code, failure.message),
             },
+            "object.reload" => self.build_graph(&key, &call, reply, cx),
             method => reply.error("unsupported", format!("this app does not serve {method}")),
         }
     }

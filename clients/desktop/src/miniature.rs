@@ -913,7 +913,7 @@ struct Visit {
     shows: bool,
 }
 
-/// How long a page has for its picture: to load on, once it shows something, and to start.
+/// How long a page has for its picture: to draw on, once it has loaded, and to load.
 const PAGE: Duration = Duration::from_secs(4);
 const START: Duration = Duration::from_secs(60);
 /// How often a picture is drawn again whose tile keeps changing.
@@ -964,6 +964,8 @@ pub(super) struct Miniatures {
     waiting: [usize; 2],
     /// How many more tiles may show themselves in this frame.
     themselves: usize,
+    /// How long this frame has read tiles for their pictures.
+    pub(super) sketching: Duration,
     /// The zoom of the board, and since when.
     zoom: f64,
     since: Option<Instant>,
@@ -978,6 +980,8 @@ pub(super) struct Miniatures {
 
 /// How many pictures are drawn before the window shows them.
 const BATCH: usize = 16;
+/// How long a frame reads tiles for their pictures.
+const SKETCHES: Duration = Duration::from_micros(1500);
 /// How many tiles ask for their contents at a time.
 const WAITING: usize = 16;
 /// What a frame hands to the GPU, but for one picture that is larger.
@@ -1013,6 +1017,7 @@ impl Miniatures {
         self.wake = None;
         self.waiting = [0; 2];
         self.themselves = THEMSELVES;
+        self.sketching = Duration::ZERO;
         if self.zoom != zoom {
             // The zoom that the board opens at is one that it rests at.
             self.since = (self.zoom != 0.).then(Instant::now);
@@ -1035,14 +1040,14 @@ impl Miniatures {
                 timer.await;
                 let _ = viewer.update(cx, |viewer, cx| {
                     viewer.miniatures.timer = None;
-                    cx.notify();
+                    viewer.redraw(cx);
                 });
             }))
         });
     }
 
     /// Whether the page of the browser tile `object` has to stay open for its picture. `shows` is
-    /// whether it has one.
+    /// whether it has loaded and has one.
     pub(super) fn visits(&mut self, object: &BoardObject, shows: bool) -> bool {
         let now = Instant::now();
         let entry = self.entries.entry(object.id.clone()).or_default();
@@ -1142,7 +1147,7 @@ impl Miniatures {
     /// Whether the picture of `object` can be asked for in this frame. One that waits for its
     /// contents asks again in each, or they are given up.
     pub(super) fn turn(&self, object: &BoardObject) -> bool {
-        FONTS.get().is_some() && self.waiting[usize::from(rendered(&object.kind))] < WAITING
+        FONTS.get().is_some() && self.sketching < SKETCHES && self.waiting[usize::from(rendered(&object.kind))] < WAITING
             && (self.entries.get(&object.id).is_some_and(|entry| entry.waits) || self.room())
     }
 

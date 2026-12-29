@@ -9,8 +9,10 @@
 package clients
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -31,8 +33,9 @@ const PartialRender = "view.render.partial"
 // Delegated are the methods a client can serve (client.attach `serves`).
 // browser.call is the drawing Mac's page commands; without it, and without a
 // persistent identity, a client cannot own a browser tile. surface.stream is a browser tile's
-// stream for another viewer; the other surface methods name a stream it opened.
-var Delegated = []string{"view.get", "view.render", PartialRender, "view.snapshot", "agent.prompt", "agent.read", "agent.restart", "object.reload", "object.measure", "text.measure", "browser.call",
+// stream for another viewer; the other surface methods name a stream it opened. view.show, which
+// only easld calls, brings a tile that an agent opened into view (Router.show).
+var Delegated = []string{"view.get", "view.show", "view.render", PartialRender, "view.snapshot", "agent.prompt", "agent.read", "agent.restart", "object.reload", "object.measure", "text.measure", "browser.call",
 	"surface.stream", "surface.ack", "surface.progress", "surface.input", "surface.answer", "surface.stop"}
 
 const (
@@ -76,7 +79,8 @@ type Attachment struct {
 	Identity string
 	Serves   []string
 	Boards   []string
-	// Focused is the board the user is looking at; "" leaves the client's last focus.
+	// Focused is the board the user is looking at; "" leaves the client's last focus, which a new
+	// connection has from the ones before it by its identity.
 	Focused string
 }
 
@@ -102,6 +106,14 @@ func (c *Client) Done() <-chan struct{} { return c.conn.Done() }
 // Is reports whether conn is the connection c is attached on.
 func (c *Client) Is(conn Conn) bool { return c.conn == conn }
 
+// InOrder reports whether c takes up its calls in the order they come, as Easl Desktop does on its
+// connection's one worker. The Mac app starts a task for each, and any may be the first to run.
+func (r *Registry) InOrder(c *Client) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return strings.HasPrefix(c.schema, "easl-desktop ")
+}
+
 // Name is how messages name the client: `easl 0.2.0 on studio (client cli_…)`.
 func (c *Client) Name() string {
 	who := ""
@@ -119,6 +131,9 @@ func (c *Client) Name() string {
 	}
 	return who + " (client " + c.ID + ")"
 }
+
+// looked is a board that the user of an app with this identity focused.
+type looked struct{ identity, board string }
 
 type answer struct {
 	result  any
@@ -142,6 +157,8 @@ type Registry struct {
 	pending map[string]*call
 	seq     uint64 // orders attaches and focuses
 	request uint64
+	// focuses is when each app's user last focused each board, for the app's next connection.
+	focuses map[looked]uint64
 	// labels are exact arrow caption chips by caption, as clients measured them.
 	labels map[string]measure.TextSize
 	// approximate are the glyph table's chips, by caption, for those no client measures.
@@ -153,7 +170,7 @@ type Registry struct {
 
 // New is a registry with no clients.
 func New() *Registry {
-	return &Registry{clients: map[Conn]*Client{}, pending: map[string]*call{}, labels: map[string]measure.TextSize{}, approximate: map[string]measure.TextSize{}, MeasureDeadline: MeasureDeadline}
+	return &Registry{clients: map[Conn]*Client{}, pending: map[string]*call{}, focuses: map[looked]uint64{}, labels: map[string]measure.TextSize{}, approximate: map[string]measure.TextSize{}, MeasureDeadline: MeasureDeadline}
 }
 
 // OnPresence sets the detach hook. It runs without the registry lock, after the client is
@@ -209,6 +226,15 @@ func (r *Registry) Attach(conn Conn, a Attachment) (*Client, []string, error) {
 	if a.Focused != "" {
 		r.seq++
 		c.focused, c.focusedAt = a.Focused, r.seq
+		if a.Identity != "" {
+			r.focuses[looked{a.Identity, a.Focused}] = r.seq
+		}
+	} else if !known {
+		for _, b := range a.Boards {
+			if at := r.focuses[looked{a.Identity, b}]; at > c.focusedAt {
+				c.focused, c.focusedAt = b, at
+			}
+		}
 	}
 	return c, unionIDs(before, boardIDs(c.boards)), nil
 }
@@ -273,6 +299,7 @@ func (r *Registry) RemoveBoard(board string) []string {
 			c.focused, c.focusedAt = "", 0
 		}
 	}
+	maps.DeleteFunc(r.focuses, func(l looked, _ uint64) bool { return l.board == board })
 	for id, pending := range r.pending {
 		if pending.board == board {
 			delete(r.pending, id)
@@ -297,18 +324,21 @@ func (r *Registry) Choose(method, board string) *Client {
 	if len(candidates) == 0 {
 		return nil
 	}
-	sort.Slice(candidates, func(i, j int) bool {
-		a, b := candidates[i], candidates[j]
-		af, bf := board != "" && a.focused == board, board != "" && b.focused == board
-		if af != bf {
-			return af
-		}
-		if a.focusedAt != b.focusedAt {
-			return a.focusedAt > b.focusedAt
-		}
-		return a.attachedAt > b.attachedAt
+	return slices.MinFunc(candidates, func(a, b *Client) int {
+		return cmp.Or(byFocus(board, a, b), cmp.Compare(b.attachedAt, a.attachedAt))
 	})
-	return candidates[0]
+}
+
+// byFocus orders the client first whose user focused board last, then the one focused most recently:
+// 0 when neither ever was.
+func byFocus(board string, a, b *Client) int {
+	if af, bf := a.focused == board, b.focused == board; board != "" && af != bf {
+		if af {
+			return -1
+		}
+		return 1
+	}
+	return cmp.Compare(b.focusedAt, a.focusedAt)
 }
 
 // Owner is a drawing machine copied out of the registry lock.
@@ -390,9 +420,25 @@ func (r *Registry) Reporter(conn Conn) (identity string, boards map[string]bool,
 	return c.identity, boards, true
 }
 
-// Earliest is the eligible client that attached first on board: a persistent identity, serving
-// browser.call. The zero Owner and false when none.
-func (r *Registry) Earliest(board string) (Owner, bool) {
+// Drawer is the eligible client (a persistent identity, serving browser.call) that draws a new page on
+// board: the first by focus (byFocus), else the one that attached first. The zero Owner and false when
+// none.
+func (r *Registry) Drawer(board string) (Owner, bool) {
+	return r.drawer(board, func(string) bool { return true })
+}
+
+// DrawerOn is Drawer of the clients on the machine named host.
+func (r *Registry) DrawerOn(host, board string) (Owner, bool) {
+	return r.drawer(board, func(on string) bool { return strings.EqualFold(short(on), short(host)) })
+}
+
+// short is a machine's name without its domain, as an app gives it.
+func short(host string) string {
+	name, _, _ := strings.Cut(host, ".")
+	return name
+}
+
+func (r *Registry) drawer(board string, on func(host string) bool) (Owner, bool) {
 	if board == "" {
 		return Owner{}, false
 	}
@@ -400,10 +446,10 @@ func (r *Registry) Earliest(board string) (Owner, bool) {
 	defer r.mu.Unlock()
 	var best *Client
 	for _, c := range r.clients {
-		if c.identity == "" || !c.serves["browser.call"] || !c.boards[board] {
+		if c.identity == "" || !c.serves["browser.call"] || !c.boards[board] || !on(c.host) {
 			continue
 		}
-		if best == nil || c.attachedAt < best.attachedAt {
+		if best == nil || cmp.Or(byFocus(board, c, best), cmp.Compare(c.attachedAt, best.attachedAt)) < 0 {
 			best = c
 		}
 	}
@@ -457,6 +503,18 @@ func (r *Registry) Call(ctx context.Context, c *Client, board, method string, pa
 	return r.call(ctx, c, board, method, params, deadline, nil)
 }
 
+// Start is Call for a caller that has more to send meanwhile: once it returns, the request is queued on
+// c's connection, after those started before it. answer waits for its answer, and must be called.
+func (r *Registry) Start(c *Client, method string, params map[string]any, deadline time.Duration) (answer func() (any, *Failure)) {
+	wait, failure := r.send(c, "", method, params, nil)
+	return func() (any, *Failure) {
+		if failure != nil {
+			return nil, failure
+		}
+		return wait(context.Background(), deadline)
+	}
+}
+
 type opening struct {
 	identity, board string
 	events          []string
@@ -484,6 +542,15 @@ func (r *Registry) call(ctx context.Context, c *Client, board, method string, pa
 	if ctx.Err() != nil {
 		return nil, &Failure{Code: api.CodeUnavailable, Message: method + " was cancelled"}
 	}
+	wait, failure := r.send(c, board, method, params, open)
+	if failure != nil {
+		return nil, failure
+	}
+	return wait(ctx, deadline)
+}
+
+// send queues a call on c's connection, and returns what waits for its answer.
+func (r *Registry) send(c *Client, board, method string, params map[string]any, open *opening) (func(context.Context, time.Duration) (any, *Failure), *Failure) {
 	r.mu.Lock()
 	if board != "" && !c.boards[board] {
 		r.mu.Unlock()
@@ -518,7 +585,21 @@ func (r *Registry) call(ctx context.Context, c *Client, board, method string, pa
 	name := c.Name()
 	// Capability removal must not reject this call before its request is queued.
 	sent := c.conn.Send(request)
+	if !sent {
+		delete(r.pending, id)
+	}
 	r.mu.Unlock()
+	disconnected := &Failure{Code: api.CodeUnavailable, Message: name + " disconnected before answering " + method, Transport: true}
+	if !sent {
+		return nil, &Failure{Code: disconnected.Code, Message: disconnected.Message}
+	}
+	return func(ctx context.Context, deadline time.Duration) (any, *Failure) {
+		return r.wait(ctx, c, id, name, pending, deadline, open, disconnected)
+	}, nil
+}
+
+func (r *Registry) wait(ctx context.Context, c *Client, id, name string, pending *call, deadline time.Duration, open *opening, disconnected *Failure) (any, *Failure) {
+	method := pending.method
 	defer func() {
 		r.mu.Lock()
 		if pending.late == nil {
@@ -526,10 +607,6 @@ func (r *Registry) call(ctx context.Context, c *Client, board, method string, pa
 		}
 		r.mu.Unlock()
 	}()
-	disconnected := &Failure{Code: api.CodeUnavailable, Message: name + " disconnected before answering " + method, Transport: true}
-	if !sent {
-		return nil, &Failure{Code: disconnected.Code, Message: disconnected.Message}
-	}
 	var expired <-chan time.Time
 	if deadline != untilClosed {
 		timer := time.NewTimer(deadline)

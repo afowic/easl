@@ -30,7 +30,7 @@ mod screen;
 pub(crate) use screen::{CellPoint, TextRange, Unit, VisibleScreen};
 #[path = "terminal_commands.rs"]
 mod commands;
-pub(crate) use commands::{Command, NoBlock, REMEMBERED};
+pub(crate) use commands::{Block, Command, NoBlock, REMEMBERED};
 #[path = "terminal_tail.rs"]
 mod tail;
 pub(crate) use tail::Tail;
@@ -41,14 +41,18 @@ mod size;
 #[path = "terminal_vt.rs"]
 mod vt;
 pub(crate) use keys::{KeyModes, Press, encode as key, unshifted};
-pub(crate) use vt::{Copied, Line, url_path};
-use vt::{DA1_REPLY, Emulator};
+pub(crate) use vt::{Copied, Line, Signal, url_path};
+use vt::{DA1_REPLY, Emulator, Signals};
 
 const DEFAULT_SCROLLBACK: usize = 10_000;
 const MAX_SCROLLBACK: usize = 100_000;
 const MAX_ROWS: u16 = 160;
 const MAX_COLS: u16 = 256;
 const FRAME: Duration = Duration::from_millis(16);
+/// How soon the answer to a key shows. A terminal hands over 4 KB at a time, so more than `ECHO` is a
+/// screen that comes in parts, which gets a whole frame to come.
+const GATHER: Duration = Duration::from_millis(2);
+const ECHO: usize = 4000;
 /// A screen is whole once nothing more of it has come for this long, or after the longer time if its
 /// program never rests.
 const PAUSE: Duration = Duration::from_millis(100);
@@ -67,6 +71,9 @@ const SUBMIT_DELAY: Duration = Duration::from_millis(80);
 /// How long after each key that is typed only so that zmx takes the next one: some programs know a
 /// key only if they read it alone.
 const CLAIM_DELAY: Duration = Duration::from_millis(40);
+/// How long the guard script gets to have zmx take the next key without that.
+#[cfg(any(unix, test))]
+const TAKE: Duration = Duration::from_secs(1);
 #[cfg(any(windows, test))]
 const CONPTY_WRITE_CHUNK: usize = 4096;
 const INPUT_TIMED_OUT: &str = "Terminal input timed out";
@@ -108,6 +115,13 @@ pub(crate) struct Snapshot {
     max_scrollback: usize,
     /// It has the size of another viewer's terminal, and not its tile's own.
     pub(crate) guest: bool,
+}
+
+impl Snapshot {
+    /// The first row that shows, from the first that the terminal keeps.
+    pub(crate) fn top(&self) -> usize {
+        self.max_scrollback - self.scrollback.min(self.max_scrollback)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,12 +186,14 @@ mod scroll_tests {
                 pending: Mutex::new(Pending::default()),
                 controls: dummy.clone(),
                 dirty: dummy.clone(),
+                unseen: AtomicUsize::new(0),
                 wake: dummy,
                 finished: AtomicBool::new(false),
                 preview: AtomicBool::new(true),
                 misdrawn: AtomicBool::new(false),
                 paste_activity: Mutex::new(PasteActivity::default()),
                 copied: Mutex::new(Copied::default()),
+                signals: Mutex::new(Signals::default()),
             }),
             input,
             stop,
@@ -237,11 +253,14 @@ impl State {
 #[derive(Default)]
 struct Pending {
     size: Option<PtySize>,
+    /// The guard script is to have zmx take this viewer for the one that typed last.
+    take: bool,
     to_live: bool,
     scroll: i32,
     tails: Vec<tail::TailRequest>,
     screens: Vec<Sender<Snapshot>>,
     blocks: Vec<commands::BlockRequest>,
+    rows: Vec<(Option<u16>, Sender<Option<Block>>)>,
 }
 
 struct Shared {
@@ -249,6 +268,8 @@ struct Shared {
     pending: Mutex<Pending>,
     controls: Sender<()>,
     dirty: Sender<()>,
+    /// How many bytes have come since the last frame.
+    unseen: AtomicUsize,
     wake: Sender<()>,
     finished: AtomicBool,
     preview: AtomicBool,
@@ -257,6 +278,7 @@ struct Shared {
     paste_activity: Mutex<PasteActivity>,
     /// What the program put on the clipboard, for the UI thread to take.
     copied: Mutex<Copied>,
+    signals: Mutex<Signals>,
 }
 
 impl Shared {
@@ -273,6 +295,8 @@ impl Shared {
 struct Worker<'a> {
     shared: &'a Shared,
     state: Mutex<State>,
+    /// The guard script did what [`Pending::take`] asked for.
+    taken: (Sender<()>, Receiver<()>),
     write_timeout: Duration,
 }
 
@@ -282,6 +306,7 @@ impl Worker<'_> {
         let mut state = self.state.lock().unwrap();
         state.ready |= became_ready;
         let mut copied = Copied::default();
+        let mut signals = Signals::default();
         if !bytes.is_empty() {
             state.parser.process(bytes);
             state.size.heard(Instant::now());
@@ -289,6 +314,7 @@ impl Worker<'_> {
                 self.shared.misdrawn.store(true, Ordering::Relaxed);
             }
             copied = state.parser.take_copied();
+            signals = state.parser.take_signals();
         }
         if let Some(arrival) = &mut state.arrives {
             arrival.heard(bytes.is_empty());
@@ -298,7 +324,12 @@ impl Worker<'_> {
             self.shared.copied.lock().unwrap().merge(copied);
             self.shared.wake();
         }
+        if !signals.is_empty() {
+            self.shared.signals.lock().unwrap().merge(signals);
+            self.shared.wake();
+        }
         if became_ready || self.shared.preview.load(Ordering::Relaxed) {
+            self.shared.unseen.fetch_add(bytes.len(), Ordering::Relaxed);
             let _ = self.shared.dirty.try_send(());
         }
     }
@@ -338,13 +369,34 @@ impl Worker<'_> {
         true
     }
 
-    fn apply_controls(&self, master: &dyn MasterPty) -> Result<(), String> {
-        let Pending { size, to_live, scroll, tails, screens, blocks } =
-            std::mem::take(&mut *self.shared.pending.lock().unwrap());
-        if let Some(size) = size {
-            master.resize(size).map_err(|err| format!("Resize terminal PTY: {err}"))?;
+    /// Has the session take the next key from this viewer, of which its program sees no more than a size.
+    /// Whether it does.
+    #[cfg(any(unix, test))]
+    async fn takes<T: Future>(&self, at: impl Fn(Instant) -> T) -> bool {
+        if !self.state.lock().unwrap().size.takes {
+            return false;
         }
+        let _ = self.taken.1.try_recv();
+        self.shared.control(|pending| pending.take = true);
+        let taken = future::or(async { self.taken.1.recv().await.is_ok() }, async {
+            at(Instant::now() + TAKE).await;
+            false
+        }).await;
+        // The next key would wait as long.
+        self.state.lock().unwrap().size.takes = taken;
+        taken
+    }
+
+    fn apply_controls(&self, master: &dyn MasterPty) -> Result<(), String> {
+        let Pending { size, take, to_live, scroll, tails, screens, blocks, rows } =
+            std::mem::take(&mut *self.shared.pending.lock().unwrap());
         let mut state = self.state.lock().unwrap();
+        if size.is_some() || take {
+            state.size.asked += u16::from(take);
+            size.map_or_else(|| master.get_size(), Ok)
+                .and_then(|size| master.resize(state.size.asks(size)))
+                .map_err(|err| format!("Resize terminal PTY: {err}"))?;
+        }
         let mut changed = false;
         if let Some(size) = size {
             state.size.resize((size.rows, size.cols), Instant::now());
@@ -368,6 +420,9 @@ impl Worker<'_> {
         for (back, reply) in blocks {
             let _ = reply.try_send(state.parser.block(back));
         }
+        for (row, reply) in rows {
+            let _ = reply.try_send(state.parser.block_at(row));
+        }
         drop(state);
         if changed {
             let _ = self.shared.dirty.try_send(());
@@ -377,6 +432,7 @@ impl Worker<'_> {
     async fn publish(&self, dirty: Receiver<()>) -> Result<(), AttachFailure> {
         // When a synchronized update has held the screen back for too long.
         let mut overdue = None;
+        let mut last = Instant::now();
         while future::or(async { dirty.recv().await.is_ok() }, async {
             match overdue {
                 Some(at) => Timer::at(at).await,
@@ -384,8 +440,13 @@ impl Worker<'_> {
             };
             true
         }).await {
-            Timer::after(FRAME).await;
+            let heard = Instant::now();
+            Timer::at((heard + GATHER).max(last + FRAME)).await;
+            if self.shared.unseen.load(Ordering::Relaxed) > ECHO {
+                Timer::at(heard + FRAME).await;
+            }
             let _ = dirty.try_recv();
+            self.shared.unseen.store(0, Ordering::Relaxed);
             let snapshot = {
                 let mut state = self.state.lock().unwrap();
                 if !state.ready {
@@ -416,6 +477,7 @@ impl Worker<'_> {
             // Never clone or free a screen while the UI is trying to fetch the latest frame.
             let previous = std::mem::replace(&mut *self.shared.shown.lock().unwrap(), snapshot);
             drop(previous);
+            last = Instant::now();
             self.shared.wake();
         }
         Ok(())
@@ -914,12 +976,14 @@ impl TerminalSession {
             pending: Mutex::new(Pending::default()),
             controls,
             dirty,
+            unseen: AtomicUsize::new(0),
             wake,
             finished: AtomicBool::new(false),
             preview: AtomicBool::new(role != Role::Hidden),
             misdrawn: AtomicBool::new(false),
             paste_activity: Mutex::new(PasteActivity::default()),
             copied: Mutex::new(Copied::default()),
+            signals: Mutex::new(Signals::default()),
         });
         let worker_state = shared.clone();
         let replies = input.clone();
@@ -1046,6 +1110,10 @@ impl TerminalSession {
         (!copied.is_empty()).then_some(copied)
     }
 
+    pub(crate) fn take_signals(&self) -> impl Iterator<Item = (Instant, Signal)> + use<> {
+        std::mem::take(&mut *self.shared.signals.lock().unwrap()).into_events()
+    }
+
     /// The end of its text, at most `lines` of it. Nothing comes if it ends first.
     pub(crate) fn tail(&self, lines: usize) -> Receiver<Arc<Tail>> {
         let (reply, tail) = channel::bounded(1);
@@ -1058,6 +1126,14 @@ impl TerminalSession {
     pub(crate) fn block(&self, back: usize) -> Receiver<Result<(Command, Vec<String>), NoBlock>> {
         let (reply, block) = channel::bounded(1);
         self.shared.control(|pending| pending.blocks.push((back, reply)));
+        block
+    }
+
+    /// The finished command that the row `row` of what shows is of, if it is of one, or without a row the
+    /// last, if none runs. Nothing comes if it ends first.
+    pub(crate) fn block_at(&self, row: Option<u16>) -> Receiver<Option<Block>> {
+        let (reply, block) = channel::bounded(1);
+        self.shared.control(|pending| pending.rows.push((row, reply)));
         block
     }
 
@@ -1187,14 +1263,16 @@ fn run(
     }
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
-    let pair = native_pty_system().openpty(size).map_err(|err| format!("Open terminal PTY: {err}"))?;
+    let cells = size::Size::new((size.rows, size.cols));
+    let pair = native_pty_system().openpty(cells.asks(size)).map_err(|err| format!("Open terminal PTY: {err}"))?;
     let worker = Worker {
         shared,
         write_timeout,
+        taken: channel::bounded(1),
         state: Mutex::new(State {
             ready: false,
             parser: Emulator::new(size.rows, size.cols, scrollback_rows(), replies),
-            size: size::Size::new((size.rows, size.cols)),
+            size: cells,
             arrives: (role == Role::Next).then(|| Arrival { first: None, last: Instant::now() }),
         }),
     };
@@ -1403,7 +1481,14 @@ impl<'a> Output<'a> {
         marks.split(bytes, |piece| match piece {
             size::Piece::Output(bytes) => self.take(bytes),
             // ConPTY draws the screen for its own size, whatever the session's is.
-            size::Piece::Size(size) => if !self.conpty { self.worker.told_size(size) },
+            _ if self.conpty => {}
+            size::Piece::Size(size) => self.worker.told_size(size),
+            size::Piece::Takes => self.worker.state.lock().unwrap().size.takes = true,
+            size::Piece::Taken => {
+                // Also where it took too long for the key that asked.
+                self.worker.state.lock().unwrap().size.takes = true;
+                let _ = self.worker.taken.0.try_send(());
+            }
         });
         self.marks = marks;
     }
@@ -1628,6 +1713,11 @@ async fn write_nonblocking_pty<T: Future>(
         }
         if (item.paste.is_none() || !item.claim.is_empty()) && !watch.begin(&item) {
             break;
+        }
+        if !item.claim.is_empty() && worker.takes(&at).await {
+            item.claim = b"";
+            at(Instant::now() + CLAIM_DELAY).await;
+            watch.progress();
         }
         for (part, mut remaining) in item.parts() {
             if part == Part::Enter && !remaining.is_empty() {
@@ -2008,12 +2098,14 @@ mod tests {
             pending: Mutex::new(Pending::default()),
             controls: channel::bounded(1).0,
             dirty: channel::bounded(1).0,
+            unseen: AtomicUsize::new(0),
             wake: channel::bounded(1).0,
             finished: AtomicBool::new(false),
             preview: AtomicBool::new(true),
             misdrawn: AtomicBool::new(false),
             paste_activity: Mutex::new(PasteActivity::default()),
             copied: Mutex::new(Copied::default()),
+            signals: Mutex::new(Signals::default()),
         };
         (shared, input, writes)
     }
@@ -2039,6 +2131,7 @@ mod tests {
         Worker {
             shared,
             write_timeout: INPUT_WRITE_TIMEOUT,
+            taken: channel::bounded(1),
             state: Mutex::new(State {
                 ready: false,
                 parser: Emulator::new(3, 24, DEFAULT_SCROLLBACK, input),
@@ -2094,6 +2187,29 @@ mod tests {
             assert_eq!(size(), ((5, 40), true));
             assert!(shared.misdrawn.load(Ordering::Relaxed));
         }
+    }
+
+    #[test]
+    fn a_short_answer_shows_before_a_frame_is_over_and_a_screen_in_parts_after_it() {
+        let shows = |bytes: &[u8]| {
+            let (shared, input, _writes) = output_fixture();
+            let (dirty, frames) = channel::bounded(1);
+            let (wake, woken) = channel::bounded(1);
+            let shared = Shared { dirty, wake, ..shared };
+            let worker = output_worker(&shared, input);
+            smol::block_on(future::or(async { worker.publish(frames).await.unwrap(); unreachable!() }, async {
+                worker.output(b"ready", true);
+                woken.recv().await.unwrap();
+                Timer::after(FRAME).await;
+                let started = Instant::now();
+                worker.output(bytes, false);
+                woken.recv().await.unwrap();
+                started.elapsed()
+            }))
+        };
+        // A busy machine can hold back any one of them.
+        assert!((0..50).map(|_| shows(b"k")).min().unwrap() < FRAME);
+        assert!((0..5).map(|_| shows(&[b'k'; ECHO + 1])).min().unwrap() >= FRAME);
     }
 
     /// Keeps each write apart.
@@ -2488,6 +2604,32 @@ mod tests {
         assert_eq!(written.try_recv().unwrap(), b"next key");
         assert!(matches!(session.paste_hold(deadline + Duration::from_secs(2)), PasteHold::None));
         assert!(session.ready());
+    }
+
+    #[test]
+    fn the_first_key_in_a_session_of_another_size_goes_alone_once_the_guard_script_took_it() {
+        for (offers, takes, typed) in [(true, true, &b"\x1b"[..]), (true, false, b"\"\x7f\x1b"), (false, false, b"\"\x7f\x1b")] {
+            let (session, writes, _stopped) = record_input(Arc::clone(&BLANK));
+            let worker = output_worker(&session.shared, session.input.clone());
+            worker.state.lock().unwrap().size.takes = offers;
+            worker.told_size((40, 90));
+            session.write(b"\x1b".to_vec());
+            let watch = WriteWatch::new(&writes, INPUT_WRITE_TIMEOUT);
+            let written = std::cell::RefCell::new(Vec::new());
+            let mut writer = std::pin::pin!(write_nonblocking_pty(&worker, &watch, async |_, bytes| {
+                written.borrow_mut().extend_from_slice(bytes);
+                Ok(Some(bytes.len()))
+            }, |_| async {
+                if std::mem::take(&mut worker.shared.pending.lock().unwrap().take) && takes {
+                    worker.taken.0.try_send(()).unwrap();
+                    future::pending().await
+                }
+            }));
+            for _ in 0..4 {
+                assert!(smol::block_on(future::poll_once(writer.as_mut())).is_none());
+            }
+            assert_eq!(written.borrow().as_slice(), typed, "{offers} {takes}");
+        }
     }
 
     #[test]
