@@ -1,0 +1,33 @@
+name: portable
+
+# The checks that need no Mac. CI has some of them in jobs that wait for a Mac runner, which this fork
+# often doesn't get. A file of its own, so that merges from upstream never conflict here.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portable-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  portable:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.3'
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: easld/go.mod
+          cache-dependency-path: easld/go.sum
+      - run: scripts/check-portable.sh
