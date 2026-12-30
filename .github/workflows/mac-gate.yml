@@ -1,0 +1,35 @@
+name: mac-gate
+
+# Sets the commit status `mac`, which main requires. ci.yml's jobs cannot be required themselves: a pull request that
+# its path filter skips would wait for them forever, and this fork often gets no Mac runner.
+on:
+  pull_request:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: read
+  statuses: write
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      # A pull request is checked out merged into its base: the first parent.
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - if: github.event_name == 'pull_request'
+        run: scripts/mac-gate.sh pull "$HEAD_SHA"
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      - if: github.event_name == 'workflow_run'
+        run: scripts/mac-gate.sh run "$RUN_ID"
+        env:
+          RUN_ID: ${{ github.event.workflow_run.id }}

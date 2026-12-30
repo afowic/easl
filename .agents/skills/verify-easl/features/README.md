@@ -7,6 +7,8 @@ Read [verify-easl](../SKILL.md) for guest claims, launch, Doctor, capture, expor
 - [Local board basics](local-board.md) covers creation, selection, title-bar movement, undo, and drawing.
 - [Easl Desktop notice](desktop-notice.md) covers its download, closing, installed app, and menu item.
 - [Move tool](move-tool.md) covers body drags, groups, cancellation, and input isolation.
+- [Zoom](zoom.md) covers pinching, zoom steps, tile steps, limits, and cost. Fork only.
+- [Work Panel](work-panel.md) covers opening, keys, and its feed. Fork only.
 - [Unreadable boards](unreadable-boards.md) covers refusal, recovery copies, restore, and migration.
 - [Board saves](board-saves.md) covers main-thread save attribution, delayed worker writes, default and modal completion, and idle-cost comparisons.
 - [Terminals](terminals.md) covers native creation, typing, persistent sessions, and remote ownership.

@@ -8,4 +8,7 @@ afowic/easl, a fork of twaldin/easl. `origin` is upstream; push only to `fork`. 
 | Run the checks that need no Mac with `scripts/hearth-check.sh`, never `go test` on the Mac | `scripts/check-portable.sh` refuses to run on macOS. Nothing stops a bare `go test` |
 | A core test suite that uses VideoToolbox has `@Suite(.hardwareCodec)`, so that it is skipped on this Mac | `scripts/check-codec-suites.sh`, in `portable` |
 | A run that failed only because GitHub had no Mac runner is rerun | `.github/workflows/rerun-unacquired.yml` |
-| A job that was cancelled without a runner tested nothing. Before a merge, name the jobs that never ran | Nothing: a judgment call |
+| A change to the Mac app passes on a Mac before it merges: GitHub's Mac jobs, or `scripts/mac-check.sh` on the M5 | The required status `mac`, from `.github/workflows/mac-gate.yml` and `scripts/mac-check.sh` |
+| Zooming and stepping between tiles stay under a cost limit | `Tests/ZoomCost`, in `scripts/verify-mac.sh` |
+| `scripts/mac-check.sh` runs fewer tests than GitHub's Mac jobs. Before a merge, name the jobs that never ran: a job cancelled without a runner tested nothing | Nothing: a judgment call |
+| `main` is checked every night, and a failure that repeats gets a pull request | `scripts/nightly.sh` on ubuntuserver |
