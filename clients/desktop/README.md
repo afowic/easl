@@ -850,7 +850,7 @@ Add `--changes-only` to check live changes tiles over a local socket and a relay
 
 The replay also runs the viewer with `GPUI_X11_SCALE_FACTOR` set to 1, 1.25, 1.5, and 2. At each scale, every side of a titled tile must have an edge as many device pixels wide as GPUI's own 1 px border. A selected tile must have one ring as wide as GPUI's 2 px border on every side, and a selected shape a thin one around it. Selecting a tile must not move anything inside its ring. The arrow's own line, run from corner to corner, must end in a head. A five-point ink stroke must show its line at both ends and not along its bounds, and a one-point stroke must show a dot.
 
-To replay the Needs you drawer instead, add `--drawer`. The replay checks the highlighted ask's options, recommendation, note placeholder, and context at 960×660 and at 560 px wide. It clicks context chips to check that one for a tile that is gone does nothing and one for a tile centers it. It also checks keyboard navigation, ignored modifier chords, and host cancellations while the drawer is open. The command fails if the viewer sends anything other than `events.subscribe` and `board.get`: browsing the drawer never writes. It uses software rendering and `EASL_CAPTURE_VIEWER_LIB_DIR` as described below.
+To replay the Needs you drawer instead, add `--drawer`. The replay checks the highlighted ask's options, recommendation, note placeholder, and context at 960×690 and at 560 px wide. It clicks context chips to check that one for a tile that is gone does nothing and one for a tile centers it. It also checks keyboard navigation, ignored modifier chords, and host cancellations while the drawer is open. The command fails if the viewer sends anything other than `events.subscribe` and `board.get`: browsing the drawer never writes. It uses software rendering and `EASL_CAPTURE_VIEWER_LIB_DIR` as described below.
 
 Add `--switcher` to replay live board discovery and switching on a private `easld`, including camera restoration and a check that the viewer sends no writes. With beta shown, the filter `beta`, Ctrl+A, Ctrl+V of `alpha` while `xclip` is stopped, and Enter must leave the switcher open, its emptied filter listing every board, until the paste lands, then switch to alpha.
 
@@ -946,7 +946,7 @@ python3 tests/prove_x11.py --capture-set \
 
 If the viewer needs a shared library outside the system search path, set `EASL_CAPTURE_VIEWER_LIB_DIR` to the absolute directory that contains it. The command sets the loader path for the viewer only. Pass the viewer binary itself, not a launcher script, so the manifest hashes the executable under test.
 
-The command captures the 960×660 viewer window in authenticated Xvfb at 96 DPI, with software rendering. It saves these PNGs in order:
+The command captures the 960×690 viewer window in authenticated Xvfb at 96 DPI, with software rendering. It saves these PNGs in order:
 
 1. `01-fit.png`: The synthetic board fits the window.
 2. `02-detail.png`: The viewer zooms to 50% with tile text visible.

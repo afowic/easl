@@ -477,7 +477,7 @@ class Sandbox:
 
 class Window:
     def __init__(self, sandbox, env, process, scale=1):
-        """The viewer's one window, at GPUI_X11_SCALE_FACTOR `scale`: 960 × 660 logical pixels, `scale` device pixels
+        """The viewer's one window, at GPUI_X11_SCALE_FACTOR `scale`: 960 × 690 logical pixels, `scale` device pixels
         each. Its size and every point on it are in device pixels."""
         self.sandbox, self.env, self.process = sandbox, env, process
 
@@ -492,7 +492,7 @@ class Window:
         geometry = self.xdo("getwindowgeometry", "--shell", self.id)
         self.width, self.height = (int(re.search(rb"^" + k + rb"=(\d+)$", geometry, re.M)[1])
                                    for k in (b"WIDTH", b"HEIGHT"))
-        require((self.width, self.height) == (round(960 * scale), round(660 * scale)),
+        require((self.width, self.height) == (round(960 * scale), round(690 * scale)),
                 f"unexpected window size {self.width}x{self.height}")
         self.canvas_height = self.height - round(44 * scale)
         self.xdo("windowfocus", "--sync", self.id)
@@ -2079,7 +2079,7 @@ def prove(box, viewer, easld, receipt, save):
         require(expected == actual, "board.get differs from the synthetic fixture; see receipt.json")
         # Room for the window at the largest of DEVICE_SCALES.
         _, display = software_display(box, stack, screen=(round(960 * max(DEVICE_SCALES)),
-                                                          round(660 * max(DEVICE_SCALES))))
+                                                          round(690 * max(DEVICE_SCALES))))
         receipt["isolation"] = {"private_x11_auth_required": True, "lavapipe": True, "owned_terminals": False}
         stats = receipt["viewers"]["board"] = {"expected_failures": 0}
         start = time.monotonic()

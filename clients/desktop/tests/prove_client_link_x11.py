@@ -357,7 +357,7 @@ def dock(proof, note, claude, toy):
             image = proof.window.capture()
             footer = next(y for y in range(image.height - 2, 0, -1) if image.getpixel((2, y)) != image.getpixel((2, image.height - 2)))
             # The target is at the left of the Prompt's first line. The next terminal takes its place.
-            top = prompt_dock_top(image, footer + 1)
+            top = prompt_dock_top(image, footer)
             proof.window.xdo("mousemove", "--window", proof.window.id, dock_span(image.width)[0] + 60, top + 17, "click", 1)
             quiet(proof.window.process)
             proof.shot("dock-targets")
