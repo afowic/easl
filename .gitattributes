@@ -1,0 +1,2 @@
+# LF in every checkout. With CRLF, bash on Windows cannot run the scripts, and they read easld/go.mod wrong.
+* text=auto eol=lf

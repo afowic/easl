@@ -4,8 +4,9 @@
 
 Instructions, not time: the count barely changes with what else the Mac is doing. The limits are for a release build
 on the M5 in a 1200x760 window. The app draws no step animation in a window nobody can see, so that state has its own
-limits. 0.5.2 fails the visible pinch limit: 50 to 52, and 0.5.6 takes 44 to 46. The hidden limits come from runs with
-no animation (tile step: 388 in 0.5.2, 298 in 0.5.6) whose visibility was not recorded. Exits 75, not measured, if the window is covered or uncovered on the way.
+limits. 0.5.2 fails the visible pinch limit: 50 to 52, and 0.5.6 takes 44 to 46. A pinch costs the same in a hidden
+window: 45 to 46 in 0.5.6. The hidden tile step limit comes from runs with no animation (388 in 0.5.2, 298 in 0.5.6)
+whose visibility was not recorded. Exits 75, not measured, if the window is covered or uncovered on the way.
 """
 import ctypes
 import struct
@@ -17,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from dev_instance import HOME, burst, call, dev, ready
 
 # Million instructions: a step to the next tile, a pinch step.
-LIMITS = {True: (7000, 48), False: (340, 40)}  # by whether the window is visible
+LIMITS = {True: (7000, 48), False: (340, 48)}  # by whether the window is visible
 NOT_MEASURED = 75
 PINCH_STEPS = 240
 COLUMNS = 8
