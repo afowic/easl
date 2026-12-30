@@ -11,4 +11,5 @@ afowic/easl, a fork of twaldin/easl. `origin` is upstream; push only to `fork`. 
 | A change to the Mac app passes on a Mac before it merges: GitHub's Mac jobs, or `scripts/mac-check.sh` on the M5 | The required status `mac`, from `.github/workflows/mac-gate.yml` and `scripts/mac-check.sh` |
 | Zooming and stepping between tiles stay under a cost limit | `Tests/ZoomCost`, in `scripts/verify-mac.sh` |
 | `scripts/mac-check.sh` runs fewer tests than GitHub's Mac jobs. Before a merge, name the jobs that never ran: a job cancelled without a runner tested nothing | Nothing: a judgment call |
+| Files are checked out with LF, also on Windows | `.gitattributes`, and `scripts/test_fork_checks.py` in `portable` |
 | `main` is checked every night, and a failure that repeats gets a pull request | `scripts/nightly.sh` on ubuntuserver |
