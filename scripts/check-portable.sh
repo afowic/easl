@@ -36,6 +36,9 @@ go version
 echo "bun $(bun --version)"
 step fork-files . scripts/check-fork-files.sh
 step codec-suites . scripts/check-codec-suites.sh
+step main-io . scripts/check-main-io.py
+step wallclock-bounds . scripts/check-wallclock-bounds.sh
+step toolchain-pins . python3 scripts/check-toolchain-pins.py
 step zmx . scripts/fetch-zmx.sh "$TMPDIR/zmx"
 step generated . bun scripts/gen-clients.ts --check
 step easld-vet easld go vet ./...

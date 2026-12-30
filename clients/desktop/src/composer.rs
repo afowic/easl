@@ -38,6 +38,7 @@ const MARK: char = '\u{FFFC}';
 const HISTORY_LIMIT: usize = 100;
 const PICKER_ROWS: usize = 8;
 /// The bar at 100% chrome text: its "To" line, its one line of text while it has no keys, and a line of text.
+/// tests/prove_x11.py reads the first two here.
 const TO: f32 = 32.;
 const CLOSED: f32 = 34.;
 const LINE: f32 = 20.;

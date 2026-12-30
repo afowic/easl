@@ -132,6 +132,7 @@ unset ZMX_SESSION ZMX_SESSION_PREFIX
 case "$mode" in
     hosted)
         ZMX_DIR=$HOME/.local/state/easl/zmx
+        [ -d "$ZMX_DIR" ] || refuse DIR
         z=$HOME/.local/bin/zmx
         ;;
     board)
@@ -141,6 +142,8 @@ case "$mode" in
             mac=${mac%/}/zmx-$(id -u)
             [ ! -S "$mac/$session" ] && [ -d "$ZMX_DIR" ] || ZMX_DIR=$mac
         }
+        # Before zmx runs, as it makes the directory.
+        [ -d "$ZMX_DIR" ] || refuse DIR
         # Versions of zmx may not understand each other's sessions: the one that this session answers.
         # The last is the one in the app that the link leads into.
         answers() { "$1" get "$session" >/dev/null 2>&1; }
@@ -155,7 +158,6 @@ case "$mode" in
         done
         ;;
 esac
-[ -d "$ZMX_DIR" ] || refuse DIR
 [ -x "$z" ] || refuse ZMX
 # A session that has only just started gets its labels in a moment.
 for nap in .1 .2 .4 .8 1 1 1 1 0; do
@@ -1095,6 +1097,8 @@ case "$1" in
 esac
 exit 1
 "#);
+                // On a Mac, the guard would find the user's own zmx sessions through it.
+                script(&home.join(".local/bin/getconf"), "#!/bin/sh\nexit 1\n");
             }
             script(&fixture.0.join("ssh"), r#"#!/bin/sh
 if [ "$1" = -G ]; then

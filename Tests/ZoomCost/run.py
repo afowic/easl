@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Limits the CPU instructions that a pinch step and a step to the next tile cost in a running dev instance
-(scripts/dev.sh start), on a board of notes with math.
+"""Limits the CPU instructions that a step to the next tile or a pinch step costs in a running dev instance
+(scripts/dev.sh start), on a board of notes with math. Usage: run.py tile-step | pinch
 
-Instructions, not time: the count barely changes with what else the Mac is doing. The limits are for a release build
-on the M5 in a 1200x760 window. The app draws no step animation in a window nobody can see, so that state has its own
-limits. 0.5.2 fails the visible pinch limit: 50 to 52, and 0.5.6 takes 44 to 46. A pinch costs the same in a hidden
-window: 45 to 46 in 0.5.6. The hidden tile step limit comes from runs with no animation (388 in 0.5.2, 298 in 0.5.6)
-whose visibility was not recorded. Exits 75, not measured, if the window is covered or uncovered on the way.
+Each needs an instance of its own: after the tile steps a pinch cost from 42 to 50 for the same build, and in a new
+instance 26.3 to 26.5. Instructions, not time: the count barely changes with what else the Mac is doing.
+
+The limits are for a release build on the M5 in a 1200x760 window. The app draws no step animation in a window nobody
+can see, so that state has its own limits. In a hidden window:
+  tile-step  295 to 296 in 0.5.6, 380 to 382 in 0.5.2
+  pinch      26.3 to 26.5 in 0.5.6, 40 to 41 in 0.5.0, 49 to 50 in 0.3.14
+A pinch costs the same in a visible window: 25.6 in 0.5.6, 40 in 0.5.0. Exits 75, not measured, if the window is
+covered or uncovered on the way.
 """
 import ctypes
 import struct
@@ -17,8 +21,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from dev_instance import HOME, burst, call, dev, ready
 
-# Million instructions: a step to the next tile, a pinch step.
-LIMITS = {True: (7000, 48), False: (340, 48)}  # by whether the window is visible
+# Million instructions, by whether the window is visible.
+LIMITS = {"tile-step": {True: 7000, False: 340}, "pinch": {True: 32, False: 32}}
 NOT_MEASURED = 75
 PINCH_STEPS = 240
 COLUMNS = 8
@@ -36,7 +40,7 @@ def instructions(pid):
     return struct.unpack_from("<40Q", buffer.raw, 16)[29] / 1e6
 
 
-def tile_step(pid):
+def tile_step(pid, _):
     dev("input", "shortcut", "0", "--mods", "cmd")
     time.sleep(1.5)
     costs = []
@@ -63,7 +67,11 @@ def pinch(pid, rect):
     return sum(costs[1:]) / (len(costs) - 1)  # the first warms the caches
 
 
+MEASURES = {"tile-step": tile_step, "pinch": pinch}
+
+
 def main():
+    name = sys.argv[1]
     rect = ready()["rect"]
     pid = int((HOME / "pid").read_text())
     ops = [
@@ -73,25 +81,18 @@ def main():
             "props": {"title": f"zoom {i}", "markdown": MATH}}}
         for i in range(48)
     ]
-    tiles = [r["object"]["id"] for r in call("object.batch", ops=ops)["results"]]
-    failed = False
-    try:
-        time.sleep(3)
-        visible = call("view.get")["visible"]
-        costs = []
-        for measure in (lambda: tile_step(pid), lambda: pinch(pid, rect)):
-            costs.append(measure())
-            if call("view.get")["visible"] != visible:
-                print("NOT MEASURED: the window was covered or uncovered during the test")
-                sys.exit(NOT_MEASURED)
-        print("  window", "visible" if visible else "hidden")
-        for name, cost, limit in zip(("a step to the next tile", "a pinch step"), costs, LIMITS[visible], strict=True):
-            over = cost > limit
-            failed |= over
-            print(f"{'FAIL' if over else 'PASS'} {name} costs {cost:.1f} M instructions (limit {limit} M)")
-    finally:
-        call("object.batch", ops=[{"method": "object.delete", "params": {"id": t}} for t in tiles])
-    sys.exit(failed)
+    call("object.batch", ops=ops)
+    time.sleep(3)
+    visible = call("view.get")["visible"]
+    cost = MEASURES[name](pid, rect)
+    if call("view.get")["visible"] != visible:
+        print("NOT MEASURED: the window was covered or uncovered during the test")
+        sys.exit(NOT_MEASURED)
+    print("  window", "visible" if visible else "hidden")
+    limit = LIMITS[name][visible]
+    over = cost > limit
+    print(f"{'FAIL' if over else 'PASS'} {name} costs {cost:.1f} M instructions (limit {limit} M)")
+    sys.exit(over)
 
 
 if __name__ == "__main__":
