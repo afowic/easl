@@ -50,7 +50,7 @@ live() {
   mkdir -p "$EASL_DEV_HOME" "$work/$1-board"
   echo '{"dismissed":true}' > "$EASL_DEV_HOME/get-started.json"
   step "$1-launch" scripts/dev.sh start "$work/$1-board" || stop
-  step "$1" python3 "$2"
+  step "$1" python3 "${@:2}"
   scripts/dev.sh stop > /dev/null 2>&1
 }
 
@@ -65,7 +65,8 @@ if wants move || wants zoom; then
   step build-release nice swift build -j 8 -c release --product Easl || stop
   step bundle env EASL_BUNDLE_APP="$EASL_DEV_APP" scripts/bundle.sh release || stop
   if wants zoom; then
-    live zoom-cost Tests/ZoomCost/run.py
+    live tile-step-cost Tests/ZoomCost/run.py tile-step
+    live pinch-cost Tests/ZoomCost/run.py pinch
     live board-zoom Tests/BoardZoom/run.py
     live diagonal-scroll Tests/BoardDiagonalScroll/run.py
   fi

@@ -66,7 +66,7 @@ class CheckHostTests(unittest.TestCase):
 
 
 class NothingRanTests(unittest.TestCase):
-    TESTS = ("WorkPanel", "MoveEscape", "ZoomCost", "BoardZoom", "BoardDiagonalScroll", "TileMove")
+    TESTS = ("WorkPanel", "MoveEscape", "ZoomCost", "ZoomCost", "BoardZoom", "BoardDiagonalScroll", "TileMove")
 
     def verify_mac(self, build=0, **codes):
         """Runs verify-mac.sh with silent tests that exit with `codes`. Returns its exit code and the tests that ran."""
