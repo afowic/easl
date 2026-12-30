@@ -73,7 +73,9 @@ class NothingRanTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
             (root / "scripts").mkdir()
-            shutil.copy(ROOT / "scripts/verify-mac.sh", root / "scripts")
+            # On a Mac, Homebrew's python3 would run in place of the stand-in.
+            script = (ROOT / "scripts/verify-mac.sh").read_text().replace("/opt/homebrew/bin", f"{root}/bin")
+            (root / "scripts/verify-mac.sh").write_text(script)
             quiet = "#!/bin/sh\nexit 0\n"
             for name in ("scripts/dev.sh", "scripts/bundle.sh", "bin/sw_vers", "bin/git"):
                 write_program(root / name, quiet)
@@ -100,6 +102,7 @@ class NothingRanTests(unittest.TestCase):
         self.assertEqual(self.verify_mac(ZoomCost=75), (75, self.TESTS))
         self.assertEqual(self.verify_mac(ZoomCost=75, TileMove=1), (1, self.TESTS))
 
+    @unittest.skipUnless(shutil.which("flock"), "nightly.sh runs on Linux, which has flock")
     def test_nightly_does_not_report_a_pass_while_another_run_has_the_lock(self):
         with tempfile.TemporaryDirectory() as home:
             lock = Path(home, "easl-ci/nightly/lock")

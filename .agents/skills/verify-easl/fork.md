@@ -30,6 +30,25 @@ scripts/dev.sh stop; rm -rf "$work"
 
 Then follow the feature file. Where it says guest, lane or CuaDriver, use this instance and `scripts/dev.sh`.
 
+## Drive Easl Desktop by hand
+
+```sh
+work=$(mktemp -d /tmp/easl-desktop.XXXXXX); mkdir "$work/home" "$work/config" "$work/repo"
+unset EASL_SOCKET EASL_HOME EASL_TILE_ID EASL_BOARD_ID
+(cd clients/desktop && cargo build --locked --bin easl-desktop)
+/Applications/easl-desktop.app/Contents/MacOS/easld --home "$work/home" --own-terminals --zmx "$(which zmx)" > "$work/easld.log" 2>&1 &
+host=$!; sleep 2
+board=$(PYTHONPATH=clients/python python3 -c 'import sys; from easl_sdk import connect; print(connect(socket=sys.argv[1]).call("board.open", {"root": sys.argv[2]})["board"])' "$work/home/easl.sock" "$work/repo")
+EASL_DESKTOP_CONFIG_DIR="$work/config" clients/desktop/target/debug/easl-desktop --socket "$work/home/easl.sock" --board "$board" --no-recent > "$work/viewer.log" 2>&1 &
+viewer=$!
+# When done:
+kill $viewer $host; rm -rf "$work"
+```
+
+- Pick the window by the viewer's process ID. The user's own Easl Desktop has the same app name.
+- A window on another Space is not listed. Wait until it is, and do not relaunch the viewer, which would open it on the Space the user is in.
+- The X11 proofs in `clients/desktop/tests` run on no pull request. Push the commit to a `proofs/NAME` branch to start them, and read the result before you open the PR.
+
 ## Rules
 
 - Set `EASL_DEV_HOME` for every command. It is what keeps an instance off the user's boards and browser profile.
