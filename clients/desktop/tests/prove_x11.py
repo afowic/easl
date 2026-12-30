@@ -2610,7 +2610,7 @@ DEVICE_CARDS = [
          points=[[0, 70, .5], [40, 10, .5], [80, 70, .5], [120, 10, .5], [160, 70, .5]]),
     card("obj_dot", "shape", (760, 440, 8, 8), 22, 1, kind="ink", points=[[4, 4]]),
 ]
-DEVICE_FIT = (47, 58)
+DEVICE_FIT = (47, 57)
 # Inward from each side of a tile, what its edge or ring borders; a shape or arrow has nothing inside.
 TILE_SIDES = dict(top="header", left="body", right="body", bottom="body")
 BARE_SIDES = dict.fromkeys(TILE_SIDES, "background")
