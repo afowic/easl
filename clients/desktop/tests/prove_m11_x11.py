@@ -206,29 +206,18 @@ class Replay(m10.Replay):
         self.evidence(label, ink_heights=observations)
 
     def empty_dock(self, config):
-        win = self.window
         sizes = {}
-
-        def target_center():
-            image = win.capture()
-            left, top, _, bottom = words(image, self.in_dock(image), "No target")
-            return round(left + 20), round((top + bottom) / 2)
 
         for scale in (100, 150):
             if scale == 150:
                 for old, new in zip(m10.LEVELS, m10.LEVELS[1:]):
                     self.change_chrome(config, m10.INCREASE, old, new, key=m10.BIGGER)
             self.press("ctrl+i")
-            inline = self.surface(f"chrome-{scale}-prompt-no-terminal", self.in_dock, "No target")
-            self.click(*self.wait("Prompt target control", target_center))
-
-            frame = f"chrome-{scale}-prompt-no-targets"
-            targets = self.surface(frame, self.in_dock, "No terminals")
-            self.click(*self.wait("still-open target control", target_center))
+            inline = self.surface(f"chrome-{scale}-prompt-no-terminal", self.in_dock, "No terminal yet")
             self.type("@unfindable")
             missing = self.surface(f"chrome-{scale}-prompt-no-match", self.in_dock, "No matching tile")
             self.press("ctrl+a", "BackSpace", "Escape", "Escape")
-            sizes[scale] = dict(no_terminal=inline, no_targets=targets, no_match=missing)
+            sizes[scale] = dict(no_terminal=inline, no_match=missing)
         self.scaled("prompt-empty-states", sizes)
 
     def narrow(self, second):

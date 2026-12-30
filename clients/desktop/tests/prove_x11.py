@@ -733,16 +733,17 @@ TILE_HEADER = 26
 BODY_ZOOM = .35
 # How far down the board the toolbar reaches, as `toolbar_bottom` in src/drawing_toolbar.rs has it, and how much of its
 # bottom the Prompt takes, as `dock_height` in src/composer.rs has it.
-TOOLBAR_BOTTOM, PROMPT_DOCK = 50, 50
+TOOLBAR_BOTTOM, PROMPT_DOCK = 50, 80
 
 
 def board_room(window):
     """The top and the bottom of the part of the board that neither the toolbar nor the Prompt is over: the viewer fits
     a board into that, on open and on Home."""
-    # Both have a button of 28 px at 100% chrome text, which the footer's height tells.
+    # The toolbar has a button of 28 px at 100% chrome text, which the footer's height tells, and the Prompt two lines of
+    # 32 and 34 px.
     footer = getattr(window, "height", window.canvas_height + 44) - window.canvas_height
-    more = round(28 * (min(max(footer / 44, 1), 1.5) - 1))
-    return TOOLBAR_BOTTOM + more, window.canvas_height - PROMPT_DOCK - more
+    larger = min(max(footer / 44, 1), 1.5) - 1
+    return TOOLBAR_BOTTOM + round(28 * larger), window.canvas_height - PROMPT_DOCK - round(66 * larger)
 
 
 # Real arrows, shapes, and tile bodies. At 100% the board fits with every tile and shape on the grid below; the host
@@ -6010,7 +6011,7 @@ PERF_CORNER_INSET = 1.5
 PERF_ARROW_REACH = 8
 # The Prompt's inset and widest from src/composer.rs, its corner from src/style.rs, and how far the shadow of what floats
 # reaches at each side, in the proof's 1× captures.
-DOCK_INSET, DOCK_WIDEST, FLOAT_RADIUS = 12, 640, 10
+DOCK_INSET, DOCK_WIDEST, FLOAT_RADIUS = 12, 760, 10
 SHADOW_SIDE, SHADOW_ABOVE, SHADOW_BELOW = 60, 48, 72
 
 
@@ -14606,8 +14607,9 @@ def prompt_dock_top(image, canvas_height, canvas_width=None, scale=100):
     pixels = image.load()
     edge = lambda y: match(pixels[x, y], "edge") or match(pixels[x, y], "ring")
     require(edge(bottom - 1) and match(pixels[x, bottom - 2], "floating"), "no Prompt dock at the canvas bottom")
-    # The padding at the left, before the mentions, runs from corner to corner.
-    end = next((y for y in range(bottom - 5, -1, -1) if not match(pixels[left + 3, y], "floating")), 0)
+    # The padding at the left runs from corner to corner, but for the line of one pixel under the targets.
+    end = next((y for y in range(bottom - 5, 0, -1)
+                if not any(match(pixels[left + 3, at], "floating") for at in (y, y - 1))), 0)
     top = next((y for y in range(end + 1, max(end - 4, -1), -1) if edge(y)), None)
     require(top is not None and match(pixels[x, top + 1], "floating"), "no top edge of Prompt dock")
     return top
