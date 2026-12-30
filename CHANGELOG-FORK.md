@@ -2,6 +2,10 @@
 
 The builds of afowic/easl. Upstream's notes are in CHANGELOG.md.
 
+## Unreleased
+
+- Easl Desktop has the Mac app's prompt bar: a **To** line with the terminals a prompt goes to, a list of terminals with their screens, mentions as numbered chips in the text, how many there are, and a **Send** button.
+
 ## 0.5.6
 
 - Merged upstream easl through Easl Desktop 0.3.6 and easl 0.3.16 for Mac. Their notes are in CHANGELOG.md.
