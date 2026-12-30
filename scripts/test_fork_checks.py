@@ -36,6 +36,7 @@ class CheckHostTests(unittest.TestCase):
                 env = {**os.environ, "HOME": str(home), "PATH": f"{home}/bin:{os.environ['PATH']}"}
                 run = subprocess.run(
                     [ROOT / "scripts/on-check-host.sh", "a b", "$c"],
+                    check=False,
                     env={**env, "EASL_CHECK_HOST": "someone@checkhost"},
                     cwd=ROOT,
                     input=script,
@@ -52,7 +53,7 @@ class CheckHostTests(unittest.TestCase):
 
 
 class NothingRanTests(unittest.TestCase):
-    TESTS = ["WorkPanel", "MoveEscape", "ZoomCost", "BoardZoom", "BoardDiagonalScroll", "TileMove"]
+    TESTS = ("WorkPanel", "MoveEscape", "ZoomCost", "BoardZoom", "BoardDiagonalScroll", "TileMove")
 
     def verify_mac(self, build=0, **codes):
         """Runs verify-mac.sh with silent tests that exit with `codes`. Returns its exit code and the tests that ran."""
@@ -70,15 +71,17 @@ class NothingRanTests(unittest.TestCase):
                 root / "bin/python3", f'#!/bin/sh\necho "$1" >> {root}/ran\ncase $1 in\n{cases}  *) exit 0 ;;\nesac\n'
             )
             env = {**os.environ, "HOME": str(root), "PATH": f"{root}/bin:{os.environ['PATH']}"}
-            run = subprocess.run(["bash", "scripts/verify-mac.sh"], cwd=root, env=env, capture_output=True, text=True)
+            run = subprocess.run(
+                ["bash", "scripts/verify-mac.sh"], check=False, cwd=root, env=env, capture_output=True, text=True
+            )
             ran = (root / "ran").read_text().split() if (root / "ran").exists() else []
-            return run.returncode, [Path(path).parent.name for path in ran]
+            return run.returncode, tuple(Path(path).parent.name for path in ran)
 
     def test_verify_mac_passes_only_after_every_test_ran(self):
         self.assertEqual(self.verify_mac(), (0, self.TESTS))
 
     def test_verify_mac_reports_a_failed_build_or_test_and_one_that_measured_nothing(self):
-        self.assertEqual(self.verify_mac(build=1), (1, []))
+        self.assertEqual(self.verify_mac(build=1), (1, ()))
         self.assertEqual(self.verify_mac(WorkPanel=1), (1, self.TESTS))
         self.assertEqual(self.verify_mac(TileMove=1), (1, self.TESTS))
         self.assertEqual(self.verify_mac(ZoomCost=75), (75, self.TESTS))
@@ -89,7 +92,7 @@ class NothingRanTests(unittest.TestCase):
             lock = Path(home, "easl-ci/nightly/lock")
             lock.parent.mkdir(parents=True)
             command = ["flock", str(lock), "bash", str(ROOT / "scripts/nightly.sh"), "--no-agent"]
-            run = subprocess.run(command, env={**os.environ, "HOME": home}, capture_output=True, text=True)
+            run = subprocess.run(command, check=False, env={**os.environ, "HOME": home}, capture_output=True, text=True)
             self.assertEqual(run.returncode, 75, run.stdout + run.stderr)
 
 
