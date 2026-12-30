@@ -2529,6 +2529,10 @@ impl Composer {
     }
 
     fn placeholder(&self, viewer: &super::Viewer) -> String {
+        // The closed bar shows a draft of only blank lines as empty text.
+        if self.input.len() != 0 {
+            return String::new();
+        }
         if let Some(name) = self.answers() {
             return format!("Answer {name} · {SEND_KEY} sends");
         }
