@@ -39,6 +39,20 @@ REVISION = 19
 DPI = 96
 STAMP = "2025-10-09T08:53:20Z"
 MISSING_BOARD = "brd_00000000000000000000"
+
+
+def sizes(source, pattern):
+    """The numbers of a size in src/`source`, so that the proofs follow the viewer when it changes."""
+    found = re.search(pattern, (Path(__file__).parent.parent / "src" / source).read_text())
+    if not found:
+        raise SystemExit(f"src/{source} no longer has {pattern}: name its size there, not a copy here")
+    return [float(number) for number in found.groups()]
+
+
+# A new window, at 100%.
+WIDTH, HEIGHT = sizes("main.rs", r"const WINDOW: \[f32; 2\] = \[([\d.]+), ([\d.]+)\];")
+# The two lines of the closed Prompt, at 100% chrome text.
+PROMPT_LINES = sum(sizes("composer.rs", r"const TO: f32 = ([\d.]+);\nconst CLOSED: f32 = ([\d.]+);"))
 # The default theme's colors, by their names in src/palette.rs.
 THEME = {name: tuple(bytes.fromhex(color)) for name, color in re.findall(
     r'= "(\w+)", 0x([0-9a-f]{6}),', (Path(__file__).parent.parent / "src/palette.rs").read_text())}
@@ -477,7 +491,7 @@ class Sandbox:
 
 class Window:
     def __init__(self, sandbox, env, process, scale=1):
-        """The viewer's one window, at GPUI_X11_SCALE_FACTOR `scale`: 960 × 690 logical pixels, `scale` device pixels
+        """The viewer's one window, at GPUI_X11_SCALE_FACTOR `scale`: WIDTH × HEIGHT logical pixels, `scale` device pixels
         each. Its size and every point on it are in device pixels."""
         self.sandbox, self.env, self.process = sandbox, env, process
 
@@ -492,8 +506,8 @@ class Window:
         geometry = self.xdo("getwindowgeometry", "--shell", self.id)
         self.width, self.height = (int(re.search(rb"^" + k + rb"=(\d+)$", geometry, re.M)[1])
                                    for k in (b"WIDTH", b"HEIGHT"))
-        # 862.5 px, at a scale of 1.25, is 863.
-        require((self.width, self.height) == (round(960 * scale), math.floor(690 * scale + .5)),
+        # The viewer rounds a half up.
+        require((self.width, self.height) == (math.floor(WIDTH * scale + .5), math.floor(HEIGHT * scale + .5)),
                 f"unexpected window size {self.width}x{self.height}")
         self.canvas_height = self.height - round(44 * scale)
         self.xdo("windowfocus", "--sync", self.id)
@@ -733,18 +747,18 @@ def prove_wide_fit(box, display, viewer, endpoint, receipt):
 TILE_HEADER = 26
 BODY_ZOOM = .35
 # How far down the board the toolbar reaches, as `toolbar_bottom` in src/drawing_toolbar.rs has it, and how much of its
-# bottom the Prompt takes, as `dock_height` in src/composer.rs has it.
-TOOLBAR_BOTTOM, PROMPT_DOCK = 50, 80
+# bottom the Prompt takes: its lines, its two borders, and the 12 px below it.
+TOOLBAR_BOTTOM, PROMPT_DOCK = 50, round(PROMPT_LINES + 2 + 12)
 
 
 def board_room(window):
     """The top and the bottom of the part of the board that neither the toolbar nor the Prompt is over: the viewer fits
     a board into that, on open and on Home."""
-    # The toolbar has a button of 28 px at 100% chrome text, which the footer's height tells, and the Prompt two lines of
-    # 32 and 34 px.
+    # The toolbar has a button of 28 px at 100% chrome text, which the footer's height tells, and the Prompt its two
+    # lines.
     footer = getattr(window, "height", window.canvas_height + 44) - window.canvas_height
     larger = min(max(footer / 44, 1), 1.5) - 1
-    return TOOLBAR_BOTTOM + round(28 * larger), window.canvas_height - PROMPT_DOCK - round(66 * larger)
+    return TOOLBAR_BOTTOM + round(28 * larger), window.canvas_height - PROMPT_DOCK - round(PROMPT_LINES * larger)
 
 
 # Real arrows, shapes, and tile bodies. At 100% the board fits with every tile and shape on the grid below; the host
@@ -2080,8 +2094,8 @@ def prove(box, viewer, easld, receipt, save):
                               actual=json.loads(box.normalize(json.dumps(actual))))
         require(expected == actual, "board.get differs from the synthetic fixture; see receipt.json")
         # Room for the window at the largest of DEVICE_SCALES.
-        _, display = software_display(box, stack, screen=(round(960 * max(DEVICE_SCALES)),
-                                                          round(690 * max(DEVICE_SCALES))))
+        _, display = software_display(box, stack, screen=(round(WIDTH * max(DEVICE_SCALES)),
+                                                          math.ceil(HEIGHT * max(DEVICE_SCALES))))
         receipt["isolation"] = {"private_x11_auth_required": True, "lavapipe": True, "owned_terminals": False}
         stats = receipt["viewers"]["board"] = {"expected_failures": 0}
         start = time.monotonic()

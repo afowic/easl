@@ -155,6 +155,9 @@ fn socket(_: OsString) -> Result<Source, String> {
     Err("--socket needs a Unix socket, which this platform lacks: use --ssh or --relay".into())
 }
 
+/// How large a new window is. tests/prove_x11.py reads it here.
+const WINDOW: [f32; 2] = [960., 690.];
+
 fn main() -> ExitCode {
     #[cfg(target_os = "macos")]
     if let Some(code) = clipboard::pasteboard_child() {
@@ -218,7 +221,7 @@ fn main() -> ExitCode {
             motion::follow(cx);
         }
         settings::dress_window(cx);
-        let bounds = Bounds::centered(None, size(px(960.), px(690.)), cx);
+        let bounds = Bounds::centered(None, size(px(WINDOW[0]), px(WINDOW[1])), cx);
         let window = match cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
