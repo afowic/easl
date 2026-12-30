@@ -19,6 +19,19 @@ class LineEndingTests(unittest.TestCase):
         )
 
 
+class GoTestOnMacTests(unittest.TestCase):
+    def test_every_go_package_with_tests_refuses_a_mac(self):
+        line = 'import _ "github.com/twaldin/easl/conformance/nomac"'
+        tests = [file for module in ("conformance", "easld") for file in ROOT.glob(f"{module}/**/*_test.go")]
+        for directory in sorted({file.parent for file in tests}):
+            guard = directory / "nomac_test.go"
+            with self.subTest(directory=str(directory.relative_to(ROOT))):
+                self.assertTrue(
+                    guard.is_file() and line in guard.read_text(),
+                    f"Add {guard.relative_to(ROOT)}: its package clause, then {line}",
+                )
+
+
 def write_program(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
