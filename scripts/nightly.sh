@@ -46,9 +46,6 @@ git fetch -q origin main
 sha=$(git rev-parse origin/main)
 if [[ -e $root/$sha.passed ]]; then echo "$sha already passed."; exit; fi
 
-# The two check scripts reach this host with ssh. Here they are on it already. Like ssh, start in the home folder.
-ssh() { shift; (cd && bash -c "$*"); }
-export -f ssh
 broken=()
 for check in hearth-check mac-check; do
   for try in 1 2; do
@@ -79,7 +76,7 @@ timeout 2h omp -p --no-session --wait-async --max-cost=10 "The nightly check of 
 Failing scripts: ${broken[*]}. Logs: $(printf "$root/$sha.%s.2.log " "${broken[@]}")
 You are in a private clone, on branch $branch. Read AGENTS.md first.
 1. Find the cause and fix it there. Never raise a limit, or skip or loosen a check, to make it pass. If the check itself is wrong, say why in the pull request.
-2. Commit and push the branch, then run each failing script on it. From this host, define this first: ssh() { shift; (cd && bash -c \"\$*\"); }; export -f ssh
-   They take minutes and must exit 0. Exit 75 means that the Mac did not run it.
+2. Commit and push the branch, then run each failing script on it.
+   They take minutes and must exit 0. Exit 75 means that it did not run.
 3. Open one pull request to main of afowic/easl with the failure, the cause, the fix and the results. If you could not fix it, open it as a draft with what you found.
 Do not merge, do not push to main, and do not open issues." < /dev/null 9>&-

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Runs scripts/verify-mac.sh for a pushed commit on the M5, as a Hearth job, and reports the result to GitHub as the
 # commit status `mac`, which main requires. Exits 0 on a pass, 1 on a failure, 75 if the M5 did not run or could not measure it.
-# Usage: scripts/mac-check.sh [REVISION]   (EASL_CHECK_HOST: the ssh host, ubuntuserver by default)
+# Usage: scripts/mac-check.sh [REVISION]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 sha=$(git rev-parse --verify "${1:-HEAD}^{commit}")
 
-ssh "${EASL_CHECK_HOST:-ubuntuserver}" "bash -s $sha" <<'REMOTE'
+scripts/on-check-host.sh "$sha" <<'REMOTE'
 set -euo pipefail
 sha=$1
 export PATH=$HOME/.local/bin:$PATH
