@@ -82,6 +82,13 @@ class Replay(m10.Replay):
         win.canvas_height = win.height - (96 if width <= 660 else 66)
         quiet(win.process)
 
+    def taller(self, by):
+        win = self.window
+        win.xdo("windowsize", "--sync", win.id, win.width, win.height + by)
+        win.height += by
+        win.canvas_height += by
+        quiet(win.process)
+
     def menu_command(self, menu, title, scale, *, label=None, click=True, checked=None):
         menus = MenuBar(self.window, scale)
         _, sub = menus.go(menu, title)
@@ -142,6 +149,8 @@ class Replay(m10.Replay):
             if scale == 150:
                 for old, new in zip(m10.LEVELS, m10.LEVELS[1:]):
                     self.change_chrome(config, m10.INCREASE, old, new, key=m10.BIGGER)
+                # The Prompt is an odd number of pixels high here, which would center the board on half a pixel.
+                self.taller(1)
             self.home()
             self.move((6, 140))
             local = {}
@@ -165,6 +174,9 @@ class Replay(m10.Replay):
             image = self.shot(f"chrome-{scale}-tile-bodies", body_pixels)
             if not bodies:
                 bodies = {name: image.crop(crop) for name, crop in local.items()}
+            else:
+                self.taller(-1)
+                self.home()
             modal = (48, 40, win.width - 48, 420)
             self.press("ctrl+j")
             drawer = (win.width - 390, 8, win.width - 6, 460)

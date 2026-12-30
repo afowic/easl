@@ -646,7 +646,7 @@ def prove_canvas(window, receipt, started):
 
     def culled(image):
         # Right of the pill that points to the question, and above the one that leads back.
-        board = image.crop((260, board_room(window)[0] + 4, window.width - 4, window.canvas_height - 100))
+        board = image.crop((260, board_room(window)[0] + 4, window.width - 4, board_room(window)[1] - 50))
         shown = sum(not match(rgb, "background") for rgb in board.getdata())
         require(shown <= board.width * board.height / 200, f"panned canvas shows {shown} pixels beside its grid")
         return dict(pan=(-875, 41), grid_pixels=shown)
