@@ -462,11 +462,12 @@ impl TextInput {
 }
 
 impl TextInput {
-    /// The end of its last line, as much as a field shows, and where that starts.
+    /// The end of its last line with text, as much as a field shows, and where that starts.
     pub(crate) fn last_line(&self) -> (usize, Self) {
-        let line = self.text.rfind('\n').map_or(0, |at| at + 1);
-        let start = line.max(back(&self.text, self.text.len(), self.shape.chars));
-        (start, Self::new(self.text[start..].to_owned(), self.shape))
+        let text = self.text.trim_end();
+        let line = text.rfind('\n').map_or(0, |at| at + 1);
+        let start = line.max(back(text, text.len(), self.shape.chars));
+        (start, Self::new(text[start..].to_owned(), self.shape))
     }
 }
 
@@ -2901,11 +2902,13 @@ mod tests {
     #[test]
     fn the_end_of_a_field_shows_wherever_its_caret_is() {
         let long = "é".repeat(LINES.chars + 5);
-        for (text, start) in [("", 0), ("one", 0), ("one\ntwo", 4), ("one\n", 4), (long.as_str(), 10)] {
+        for (text, start, shows) in [
+            ("", 0, ""), ("one", 0, "one"), ("one\ntwo", 4, "two"), ("one\n\n", 0, "one"), ("\n", 0, ""), (long.as_str(), 10, &long[10..]),
+        ] {
             let mut input = TextInput::new(text.to_owned(), LINES);
             input.place([0, 0]);
             let (at, last) = input.last_line();
-            assert_eq!((at, last.text(), last.shown()), (start, &text[start..], 0..text.len() - start));
+            assert_eq!((at, last.text(), last.shown()), (start, shows, 0..shows.len()));
         }
     }
 
