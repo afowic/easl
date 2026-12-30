@@ -1095,6 +1095,8 @@ case "$1" in
 esac
 exit 1
 "#);
+                // On a Mac, the guard would find the user's own zmx sessions through it.
+                script(&home.join(".local/bin/getconf"), "#!/bin/sh\nexit 1\n");
             }
             script(&fixture.0.join("ssh"), r#"#!/bin/sh
 if [ "$1" = -G ]; then
