@@ -51,5 +51,47 @@ class CheckHostTests(unittest.TestCase):
             self.assertNotRegex(text, r"\bssh\b", f"scripts/{name}: use scripts/on-check-host.sh")
 
 
+class NothingRanTests(unittest.TestCase):
+    TESTS = ["WorkPanel", "MoveEscape", "ZoomCost", "BoardZoom", "BoardDiagonalScroll", "TileMove"]
+
+    def verify_mac(self, build=0, **codes):
+        """Runs verify-mac.sh with silent tests that exit with `codes`. Returns its exit code and the tests that ran."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            (root / "scripts").mkdir()
+            shutil.copy(ROOT / "scripts/verify-mac.sh", root / "scripts")
+            quiet = "#!/bin/sh\nexit 0\n"
+            for name in ("scripts/dev.sh", "scripts/bundle.sh", "bin/sw_vers", "bin/git"):
+                write_program(root / name, quiet)
+            write_program(root / "bin/uname", "#!/bin/sh\necho Darwin\n")
+            write_program(root / "bin/swift", f"#!/bin/sh\nexit {build}\n")
+            cases = "".join(f"  Tests/{name}/*) exit {code} ;;\n" for name, code in codes.items())
+            write_program(
+                root / "bin/python3", f'#!/bin/sh\necho "$1" >> {root}/ran\ncase $1 in\n{cases}  *) exit 0 ;;\nesac\n'
+            )
+            env = {**os.environ, "HOME": str(root), "PATH": f"{root}/bin:{os.environ['PATH']}"}
+            run = subprocess.run(["bash", "scripts/verify-mac.sh"], cwd=root, env=env, capture_output=True, text=True)
+            ran = (root / "ran").read_text().split() if (root / "ran").exists() else []
+            return run.returncode, [Path(path).parent.name for path in ran]
+
+    def test_verify_mac_passes_only_after_every_test_ran(self):
+        self.assertEqual(self.verify_mac(), (0, self.TESTS))
+
+    def test_verify_mac_reports_a_failed_build_or_test_and_one_that_measured_nothing(self):
+        self.assertEqual(self.verify_mac(build=1), (1, []))
+        self.assertEqual(self.verify_mac(WorkPanel=1), (1, self.TESTS))
+        self.assertEqual(self.verify_mac(TileMove=1), (1, self.TESTS))
+        self.assertEqual(self.verify_mac(ZoomCost=75), (75, self.TESTS))
+        self.assertEqual(self.verify_mac(ZoomCost=75, TileMove=1), (1, self.TESTS))
+
+    def test_nightly_does_not_report_a_pass_while_another_run_has_the_lock(self):
+        with tempfile.TemporaryDirectory() as home:
+            lock = Path(home, "easl-ci/nightly/lock")
+            lock.parent.mkdir(parents=True)
+            command = ["flock", str(lock), "bash", str(ROOT / "scripts/nightly.sh"), "--no-agent"]
+            run = subprocess.run(command, env={**os.environ, "HOME": home}, capture_output=True, text=True)
+            self.assertEqual(run.returncode, 75, run.stdout + run.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

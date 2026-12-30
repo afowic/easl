@@ -41,7 +41,7 @@ fi
 cd "$(dirname "$0")/.."
 mkdir -p "$root"
 exec 9> "$root/lock"
-flock -n 9 || { echo "Already running."; exit; }
+flock -n 9 || { echo "Already running, so this run checked nothing."; exit 75; }
 git fetch -q origin main
 sha=$(git rev-parse origin/main)
 if [[ -e $root/$sha.passed ]]; then echo "$sha already passed."; exit; fi

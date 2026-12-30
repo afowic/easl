@@ -13,4 +13,5 @@ afowic/easl, a fork of twaldin/easl. `origin` is upstream; push only to `fork`. 
 | `scripts/mac-check.sh` runs fewer tests than GitHub's Mac jobs. Before a merge, name the jobs that never ran: a job cancelled without a runner tested nothing | Nothing: a judgment call |
 | Files are checked out with LF, also on Windows | `.gitattributes`, and `scripts/test_fork_checks.py` in `portable` |
 | A check script reaches ubuntuserver only through `scripts/on-check-host.sh`, which also works on ubuntuserver itself | `scripts/test_fork_checks.py`, in `portable`, for the three scripts that do |
+| A check that ran nothing is not a pass: it exits 75 | `scripts/test_fork_checks.py`, in `portable`, for `verify-mac.sh` and `nightly.sh`. A new check script needs its own case there |
 | `main` is checked every night, and a failure that repeats gets a pull request | `scripts/nightly.sh` on ubuntuserver |
