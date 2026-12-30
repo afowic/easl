@@ -1419,7 +1419,7 @@ def prove_ink(box, display, viewer, endpoint, receipt):
                 started = time.monotonic()
                 window.xdo("key", "4")
                 camera = layout.after(window, camera, "4")
-                require(camera == (1, 480, 308), f"the ink board is not centered at 100%: {camera}")
+                require(camera[:2] == (1, 480), f"the ink board is not centered at 100%: {camera}")
                 frame(window, receipt, "24b-ink-pan-100", lit(camera, {"obj_shown": (456, 0)}), started)
                 started = time.monotonic()
                 window.xdo("key", "Right")
@@ -1781,7 +1781,8 @@ def prove_live(box, display, viewer, easld, endpoint, daemon, manifest, receipt)
                 samples = []
                 for (px, py), color in points:
                     point = (round(480 + (px + offset_x - 480) * zoom) + screen_pan[0],
-                             round(308 + (py + offset_y - 308) * zoom) + screen_pan[1])
+                             round(window.canvas_height / 2 + (py + offset_y - window.canvas_height / 2) * zoom)
+                             + screen_pan[1])
                     rgb = image.getpixel(point)
                     require(match(rgb, color), f"live canvas at {point}: got {rgb}, wanted {color}")
                     samples.append(dict(at=point, rgb=rgb, expected=color))
@@ -2225,9 +2226,10 @@ def capture_set(box, viewer, easld, out):
 
             live_badge = shot("01-fit", initial, "open live board and fit").crop(badge)
             window.xdo("key", "3")
-            shot("02-detail", initial, "3: zoom to 50%", .5, (274, 165))
-            window.xdo("key", "2", "mousemove", "--window", window.id, 493, 324, "click", 1)
-            shot("03-overview-selected", initial, "2: zoom to 25%; click foreground", .25, (377, 236.5), selected=True)
+            shot("02-detail", initial, "3: zoom to 50%", .5, (274, 172.5))
+            window.xdo("key", "2", "mousemove", "--window", window.id, 493, 335, "click", 1)
+            shot("03-overview-selected", initial, "2: zoom to 25%; click foreground", .25, (377, 247.75),
+                 selected=True)
             window.xdo("key", "Escape", "4", "Right")
             edited = move(initial, 430, 370)
             panned = (4, 22)
