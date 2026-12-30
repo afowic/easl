@@ -1,7 +1,13 @@
 name: desktop proofs
 
-# The X11 proofs of Easl Desktop, on demand: push a commit to proofs/NAME, or start it by hand.
+# The X11 proofs of Easl Desktop, for a pull request that changes it. For a commit without one, push it to proofs/NAME
+# or start this by hand.
 on:
+  pull_request:
+    paths:
+      - "clients/desktop/**"
+      - "!clients/desktop/README.md"
+      - ".github/workflows/desktop-proofs.yml"
   push:
     branches: ["proofs/**"]
   workflow_dispatch:

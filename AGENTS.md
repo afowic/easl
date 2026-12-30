@@ -17,5 +17,8 @@ afowic/easl, a fork of twaldin/easl. `origin` is upstream; push only to `fork`. 
 | `main` is checked every night, and a failure that repeats gets a pull request | `scripts/nightly.sh` on ubuntuserver |
 | The Mac app adds no file I/O on the main actor: use `offPool`, `ClientFiles.read`/`enqueue` or `BoardStore` | `scripts/check-main-io.py`, in `portable`. It does not follow calls into helpers |
 | A Go test does not add a fixed limit on a measured duration | `scripts/check-wallclock-bounds.sh`, in `portable` |
+| A change to Easl Desktop passes its X11 proofs before it merges | `.github/workflows/desktop-proofs.yml` runs them on the pull request. Its jobs are not required, as a pull request that its path filter skips would wait for them forever, so read them |
+| The X11 proofs take the window's and the prompt bar's sizes from the viewer's source, not from a copy | `sizes` in `clients/desktop/tests/prove_x11.py`, which stops when a size has no such name. A new fixed position in a proof is not caught |
+| A test sees no program or state of the machine it runs on, such as Homebrew's tools or the user's zmx sessions | Nothing in general. The stand-ins in `Fixture` (`clients/desktop/src/terminal_pty.rs`) and `scripts/test_fork_checks.py` cover the two that happened |
 | Toolchain versions are pinned and each repeat agrees: Swift comes from `scripts/select-ci-swift.sh`, and Go, Rust, Bun and zmx match everywhere they are named | `scripts/check-toolchain-pins.py`, in `portable` |
 | A reply or deferred input applies only if the board opening, object revision and session it was asked under still hold | Nothing: a judgment call |

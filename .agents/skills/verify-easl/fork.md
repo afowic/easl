@@ -47,7 +47,7 @@ kill $viewer $host; rm -rf "$work"
 
 - Pick the window by the viewer's process ID. The user's own Easl Desktop has the same app name.
 - A window on another Space is not listed. Wait until it is, and do not relaunch the viewer, which would open it on the Space the user is in.
-- The X11 proofs in `clients/desktop/tests` run on no pull request. Push the commit to a `proofs/NAME` branch to start them, and read the result before you open the PR.
+- The X11 proofs in `clients/desktop/tests` run on each pull request that changes Easl Desktop. To run them before you open one, push the commit to a `proofs/NAME` branch.
 
 ## Rules
 
