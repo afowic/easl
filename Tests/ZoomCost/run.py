@@ -3,7 +3,9 @@
 (scripts/dev.sh start), on a board of notes with math.
 
 Instructions, not time: the count barely changes with what else the Mac is doing. The limits are for a release build
-on the M5 in a 1200x760 window. The tile step is the one that catches 0.5.2, which cost about 30% more than 0.5.6.
+on the M5 in a 1200x760 window. The app draws no step animation in a window nobody can see, so that state has its own
+limits. 0.5.2 fails the visible pinch limit: 50 to 52, and 0.5.6 takes 44 to 46. The hidden limits come from runs with
+no animation (tile step: 388 in 0.5.2, 298 in 0.5.6) whose visibility was not recorded. Exits 75, not measured, if the window is covered or uncovered on the way.
 """
 import ctypes
 import struct
@@ -14,8 +16,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from dev_instance import HOME, burst, call, dev, ready
 
-PINCH_LIMIT = 40  # million instructions a step
-TILE_STEP_LIMIT = 340
+# Million instructions: a step to the next tile, a pinch step.
+LIMITS = {True: (7000, 48), False: (340, 40)}  # by whether the window is visible
+NOT_MEASURED = 75
 PINCH_STEPS = 240
 COLUMNS = 8
 MATH = "\n\n".join(
@@ -73,10 +76,15 @@ def main():
     failed = False
     try:
         time.sleep(3)
-        for name, cost, limit in (
-            ("a step to the next tile", tile_step(pid), TILE_STEP_LIMIT),
-            ("a pinch step", pinch(pid, rect), PINCH_LIMIT),
-        ):
+        visible = call("view.get")["visible"]
+        costs = []
+        for measure in (lambda: tile_step(pid), lambda: pinch(pid, rect)):
+            costs.append(measure())
+            if call("view.get")["visible"] != visible:
+                print("NOT MEASURED: the window was covered or uncovered during the test")
+                sys.exit(NOT_MEASURED)
+        print("  window", "visible" if visible else "hidden")
+        for name, cost, limit in zip(("a step to the next tile", "a pinch step"), costs, LIMITS[visible], strict=True):
             over = cost > limit
             failed |= over
             print(f"{'FAIL' if over else 'PASS'} {name} costs {cost:.1f} M instructions (limit {limit} M)")

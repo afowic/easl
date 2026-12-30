@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds this checkout and checks it on a Mac: native tests, then a private copy of the app with its own home and a
 # scratch board, so that the installed app and its boards are not touched. No test here uses the video codecs.
+# Exits 0 on a pass, 1 on a failure, 75 if nothing failed but a test could not measure.
 # Usage: scripts/verify-mac.sh [panel] [move] [zoom]   (all three by default)
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit
@@ -19,38 +20,43 @@ trap 'scripts/dev.sh stop > /dev/null 2>&1; rm -rf "$work"' EXIT
 trap 'exit 130' INT TERM
 
 failed=()
+unmeasured=()
 step() {
-  local name=$1 start=$SECONDS
+  local name=$1 start=$SECONDS code
   shift
   if "$@" > "$work/$name.log" 2>&1; then
     echo "PASS $name $((SECONDS - start))s"
-    grep -E '^(PASS|FAIL) ' "$work/$name.log" | cut -c1-200 | sed 's/^/  /'
+    sed -nE 's/^(PASS|FAIL) /  &/p' "$work/$name.log" | cut -c1-200
+    return 0
   else
+    code=$?
+    if ((code == 75)); then
+      echo "NOT MEASURED $name"
+      unmeasured+=("$name")
+      return 0
+    fi
     echo "FAIL $name $((SECONDS - start))s"
     tail -n 40 "$work/$name.log" | cut -c1-300
     failed+=("$name")
     return 1
   fi
 }
-finish() {
-  if ((${#failed[@]})); then echo "FAILED: ${failed[*]}"; exit 1; fi
-  echo "All Mac checks passed:$areas"
-  exit 0
-}
+# For a step that the later ones need: they did not run, so this is never a pass.
+stop() { echo "FAILED: ${failed[*]}. The steps after it did not run."; exit 1; }
 
 echo "easl $(git rev-parse --short HEAD), macOS $(sw_vers -productVersion)"
 if wants panel || wants move; then
-  step build-debug nice swift build --build-system native -j 6 --product Easl || finish
+  step build-debug nice swift build --build-system native -j 6 --product Easl || stop
   bin=$(swift build --build-system native --show-bin-path 2> /dev/null)
   if wants panel; then step work-panel python3 Tests/WorkPanel/run.py --bin-path "$bin"; fi
   if wants move; then step move-escape python3 Tests/MoveEscape/run.py --bin-path "$bin"; fi
 fi
 if wants move || wants zoom; then
-  step build-release nice swift build -j 8 -c release --product Easl || finish
-  step bundle env EASL_BUNDLE_APP="$EASL_DEV_APP" scripts/bundle.sh release || finish
+  step build-release nice swift build -j 8 -c release --product Easl || stop
+  step bundle env EASL_BUNDLE_APP="$EASL_DEV_APP" scripts/bundle.sh release || stop
   mkdir -p "$EASL_DEV_HOME" "$work/board"
   echo '{"dismissed":true}' > "$EASL_DEV_HOME/get-started.json"
-  step launch scripts/dev.sh start "$work/board" || finish
+  step launch scripts/dev.sh start "$work/board" || stop
   # The limits are measured first, while the instance has done nothing else.
   if wants zoom; then
     step zoom-cost python3 Tests/ZoomCost/run.py
@@ -59,4 +65,6 @@ if wants move || wants zoom; then
   fi
   if wants move; then step tile-move python3 Tests/TileMove/run.py; fi
 fi
-finish
+if ((${#failed[@]})); then echo "FAILED: ${failed[*]}"; exit 1; fi
+if ((${#unmeasured[@]})); then echo "NOT MEASURED: ${unmeasured[*]}. Run it again."; exit 75; fi
+echo "All Mac checks passed:$areas"

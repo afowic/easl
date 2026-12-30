@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs scripts/verify-mac.sh for a pushed commit on the M5, as a Hearth job, and reports the result to GitHub as the
-# commit status `mac`, which main requires. Exits 0 on a pass, 1 on a failure, 75 if the M5 did not run it.
+# commit status `mac`, which main requires. Exits 0 on a pass, 1 on a failure, 75 if the M5 did not run or could not measure it.
 # Usage: scripts/mac-check.sh [REVISION]   (EASL_CHECK_HOST: the ssh host, ubuntuserver by default)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -33,6 +33,7 @@ if [[ $(jq -r .status <<< "$job") == cancelled || -z $code ]]; then
   report error "The M5 did not run it: Hearth job $(jq -r '.status // "missing"' <<< "$job")"
   exit 75
 fi
+if [[ $code == 75 ]]; then report error "Not measured on the M5: run it again"; exit 75; fi
 if [[ $code == 0 ]]; then report success "Passed on the M5"; exit 0; fi
 report failure "Failed on the M5"
 exit 1

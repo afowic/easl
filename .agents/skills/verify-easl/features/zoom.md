@@ -15,5 +15,6 @@ Run `scripts/verify-mac.sh zoom`. `Tests/BoardZoom` and `Tests/BoardDiagonalScro
 
 - They count CPU instructions, so other work on the Mac barely changes them. A new Mac, macOS or window size can.
 - Going over is a regression until shown otherwise. Compare with the last release on the same Mac before you change a limit, and give both numbers in the pull request.
-- The tile step catches a regression like the one in 0.5.2. The pinch cost was the same in 0.5.2 and 0.5.6, so its limit only catches a much larger one.
+- A window nobody can see skips the step animation, so visible and hidden windows have their own limits. The pinch limit catches 0.5.2 in a visible window. The hidden limits come from earlier runs without the animation and have not been checked in a window known to be hidden. The visible tile-step limit only catches a large regression: 0.5.6 costs about 5800, more than the 4750 of 0.5.2.
+- `NOT MEASURED` (exit 75) means that the window was covered or uncovered during the test. Run it again.
 - Neither shows dropped frames. For those, follow [the performance procedure](../performance.md).
