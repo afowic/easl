@@ -44,6 +44,16 @@ step() {
 # For a step that the later ones need: they did not run, so this is never a pass.
 stop() { echo "FAILED: ${failed[*]}. The steps after it did not run."; exit 1; }
 
+# Runs a test in an instance of its own: a test leaves its zoom, position and settings behind.
+live() {
+  export EASL_DEV_HOME="$work/$1"
+  mkdir -p "$EASL_DEV_HOME" "$work/$1-board"
+  echo '{"dismissed":true}' > "$EASL_DEV_HOME/get-started.json"
+  step "$1-launch" scripts/dev.sh start "$work/$1-board" || stop
+  step "$1" python3 "$2"
+  scripts/dev.sh stop > /dev/null 2>&1
+}
+
 echo "easl $(git rev-parse --short HEAD), macOS $(sw_vers -productVersion)"
 if wants panel || wants move; then
   step build-debug nice swift build --build-system native -j 6 --product Easl || stop
@@ -54,16 +64,12 @@ fi
 if wants move || wants zoom; then
   step build-release nice swift build -j 8 -c release --product Easl || stop
   step bundle env EASL_BUNDLE_APP="$EASL_DEV_APP" scripts/bundle.sh release || stop
-  mkdir -p "$EASL_DEV_HOME" "$work/board"
-  echo '{"dismissed":true}' > "$EASL_DEV_HOME/get-started.json"
-  step launch scripts/dev.sh start "$work/board" || stop
-  # The limits are measured first, while the instance has done nothing else.
   if wants zoom; then
-    step zoom-cost python3 Tests/ZoomCost/run.py
-    step board-zoom python3 Tests/BoardZoom/run.py
-    step diagonal-scroll python3 Tests/BoardDiagonalScroll/run.py
+    live zoom-cost Tests/ZoomCost/run.py
+    live board-zoom Tests/BoardZoom/run.py
+    live diagonal-scroll Tests/BoardDiagonalScroll/run.py
   fi
-  if wants move; then step tile-move python3 Tests/TileMove/run.py; fi
+  if wants move; then live tile-move Tests/TileMove/run.py; fi
 fi
 if ((${#failed[@]})); then echo "FAILED: ${failed[*]}"; exit 1; fi
 if ((${#unmeasured[@]})); then echo "NOT MEASURED: ${unmeasured[*]}. Run it again."; exit 75; fi
