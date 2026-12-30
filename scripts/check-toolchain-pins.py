@@ -8,8 +8,6 @@ from pathlib import Path
 SELECTOR = "scripts/select-ci-swift.sh"
 BUILDS_SWIFT = re.compile(r"\bswift (build|run|test|package)\b|\bswiftc\b|scripts/(bundle|notarize)\.sh|release-compatibility\.py")
 OWN_TOOLCHAIN = re.compile(r"xcode-select\s+(-s|--switch)|\bDEVELOPER_DIR\b|\bSDKROOT\b|setup-xcode|setup-swift")
-# Unpinned before this check existed. Pin it, then delete its entry.
-UNPINNED_BUN = {".github/workflows/desktop-proofs.yml"}
 
 root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[1]
 errors = []
@@ -69,9 +67,7 @@ for workflow in workflows:
             step = "\n".join(text for _, text in block(lines, start))
             if match := re.search(r"bun-version:\s*['\"]?([\d.]+)['\"]?\s*$", step, re.M):
                 bun.append((f"{path}:{n}", match[1]))
-                if path in UNPINNED_BUN:
-                    errors.append(f"{path}:{n}: Bun is pinned now. Delete the file from UNPINNED_BUN in scripts/check-toolchain-pins.py.")
-            elif path not in UNPINNED_BUN:
+            else:
                 errors.append(f"{path}:{n}: setup-bun takes whatever is newest. Add `with: bun-version:`, as portable.yml has.")
 
     jobs = next((i for i, (_, line) in enumerate(lines) if line == "jobs:"), len(lines))
