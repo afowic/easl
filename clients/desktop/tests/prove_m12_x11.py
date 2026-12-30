@@ -899,7 +899,7 @@ def footer_status_pixels(im, scale, state):
     require(text.startswith(prefix) and len(re.findall(rf"\b{prefix}", text)) == 1,
             f"missing or duplicate {state} label: {text!r}")
     if state == "never-loaded":
-        notice = surface_box(im, (0, 0, im.width, 250), "error")
+        notice = surface_box(im, (0, 0, im.width, im.height // 2), "error")
         require(notice is not None, "the never-loaded board has no red notice")
         if im.width == 480:
             require(text == "board unavailable r retry", f"expected one complete label, saw {text!r}")

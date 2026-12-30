@@ -6260,7 +6260,7 @@ class PerfBoard:
             samples = [((x + w - 4, y + h - 4), "body")]
             if titled:
                 # Terminal controls can reach the right edge. Sample above the header text and buttons.
-                samples.append(((x + w - 6, y + 2), "header"))
+                samples.append(((x + w - 6, round(y) + 2), "header"))
             for point, color in samples:
                 point = tuple(map(math.floor, point))
                 if 0 <= point[0] < width and 0 <= point[1] < height:
@@ -11877,7 +11877,7 @@ def prove_terminal(box, viewer, easld, receipt, save, *, zmx):
         save()
 
         def reopened(window, image):
-            y = round((window.canvas_height - resized_frame["h"]) / 2 + 16)
+            y = round(sum(board_room(window)) / 2 - resized_frame["h"] / 2 + 16)
             require(match(image.getpixel((window.width // 2, y)), "header"), "reopened terminal header not drawn")
             return dict(header=True)
 
@@ -11959,7 +11959,7 @@ def prove_terminal(box, viewer, easld, receipt, save, *, zmx):
             pids |= until("second viewer attach child", window.process,
                           lambda: terminal_children(window.process, zmx, session))
             frame(window, receipt, "terminal-before-delete", lambda image: reopened(window, image), time.monotonic())
-            mouse(window, window.width / 2, (window.canvas_height - resized_frame["h"]) / 2 + 16, "click", 1)
+            mouse(window, window.width / 2, sum(board_room(window)) / 2 - resized_frame["h"] / 2 + 16, "click", 1)
 
             def selected_for_delete(image):
                 bounds = canvas_outline(image, window.width, window.canvas_height)
@@ -12580,12 +12580,14 @@ def prove_images(box, viewer, easld, receipt, save):
                            env=env) as (proc, _):
                 window = Window(box, display, proc)
                 cx, cy = window.width / 2, window.canvas_height / 2
+                # The board opens at 50% in the middle of its room, and each zoom is around the middle of the canvas.
+                middle = 260 - (sum(board_room(window)) / 2 - cy) / .5
                 original = tiles["main"][0]
                 host_before = object_on(endpoint, board, "obj_image_main")
 
                 def project(rect, zoom, pan):
                     x, y, w, h = rect
-                    return (cx + (x - 700) * zoom + pan[0], cy + (y - 260) * zoom + pan[1], w * zoom, h * zoom)
+                    return (cx + (x - 700) * zoom + pan[0], cy + (y - middle) * zoom + pan[1], w * zoom, h * zoom)
 
                 def look(label, zoom, states, *, pan=(0, 0), main=original, selected=False):
                     rect = project(main, zoom, pan)
