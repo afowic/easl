@@ -492,7 +492,8 @@ class Window:
         geometry = self.xdo("getwindowgeometry", "--shell", self.id)
         self.width, self.height = (int(re.search(rb"^" + k + rb"=(\d+)$", geometry, re.M)[1])
                                    for k in (b"WIDTH", b"HEIGHT"))
-        require((self.width, self.height) == (round(960 * scale), round(690 * scale)),
+        # 862.5 px, at a scale of 1.25, is 863.
+        require((self.width, self.height) == (round(960 * scale), math.floor(690 * scale + .5)),
                 f"unexpected window size {self.width}x{self.height}")
         self.canvas_height = self.height - round(44 * scale)
         self.xdo("windowfocus", "--sync", self.id)
