@@ -1,0 +1,16 @@
+Sources/CanvasApp/AppDelegate.swift	try JSONEncoder().encode(roots).write(to: AppPaths.openBoards, options: .atomic)
+Sources/CanvasApp/ComposerController.swift	try encoder.encode(state).write(to: file, options: .atomic)
+Sources/CanvasApp/Export.swift	.write(to: diagnosticsDirectory.appendingPathComponent("stylesheets.json"), options: .atomic)
+Sources/CanvasApp/Export.swift	try Data(html.utf8).write(to: diagnosticsDirectory.appendingPathComponent("export.html"), options: .atomic)
+Sources/CanvasApp/Html/HtmlWeb.swift	let data = Self.kitCache[file.path] ?? (try? Data(contentsOf: file, options: .alwaysMapped)) {
+Sources/CanvasApp/Notes/NoteMermaidWeb.swift	css = try Data(contentsOf: kitRoot.appendingPathComponent("canvas-kit.css"), options: .alwaysMapped)
+Sources/CanvasApp/Notes/NoteMermaidWeb.swift	vendor = try Data(contentsOf: kitRoot.appendingPathComponent("vendor/mermaid.min.js"), options: .alwaysMapped)
+Sources/CanvasApp/TerminalConfig.swift	guard (try? text.write(to: file, atomically: true, encoding: .utf8)) != nil, let config = ghostty_config_new() else { return nil }
+Sources/CanvasApp/TerminalConfig.swift	let text = try? String(contentsOf: file, encoding: .utf8) else {
+Sources/CanvasApp/TerminalConfig.swift	let user = GhosttyConfig.load(files: GhosttyConfig.defaultFiles(home: home, environment: environment)) { try? String(contentsOf: $0, encoding: .utf8) }
+Sources/CanvasApp/TerminalConfig.swift	try? FileManager.default.removeItem(at: file)
+Sources/CanvasApp/Updater.swift	failure = (try? Data(contentsOf: failureURL)).flatMap { try? JSONDecoder().decode(UpdateFailure.self, from: $0) }
+Sources/CanvasApp/Updater.swift	if FileManager.default.fileExists(atPath: failureURL.path) { try FileManager.default.removeItem(at: failureURL) }
+Sources/CanvasApp/Updater.swift	try JSONEncoder().encode(failure).write(to: failureURL, options: .atomic)
+Sources/CanvasCore/Board.swift	let data = try? Data(contentsOf: url), !data.prefix(8192).contains(0) else { return size }
+Sources/CanvasCore/BoardStore.swift	let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []

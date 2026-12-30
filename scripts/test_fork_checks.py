@@ -96,5 +96,36 @@ class NothingRanTests(unittest.TestCase):
             self.assertEqual(run.returncode, 75, run.stdout + run.stderr)
 
 
+class MainActorIOTests(unittest.TestCase):
+    def check(self, source):
+        with tempfile.TemporaryDirectory() as temporary:
+            if source:
+                path = Path(temporary, "Sources/CanvasApp/Tile.swift")
+                path.parent.mkdir(parents=True)
+                path.write_text(source)
+            command = ["python3", ROOT / "scripts/check-main-io.py", temporary]
+            return subprocess.run(command, check=False, capture_output=True, text=True)
+
+    def test_only_io_on_the_main_actor_fails(self):
+        run = self.check(
+            """final class Tile: NSView {
+    func load() {
+        let data = try? Data(contentsOf: url)
+        Task { await offPool { try? Data(contentsOf: url) } }
+        DispatchQueue.global(qos: .utility).async { [url] in try? Data(contentsOf: url) }
+    }
+    nonisolated func read() -> Data? { try? Data(contentsOf: url) } // Data(contentsOf: "{")
+}
+enum Files { static func read() -> Data? { try? Data(contentsOf: url) } }
+"""
+        )
+        self.assertEqual(run.returncode, 1, run.stderr)
+        flagged = [line.split(":")[1] for line in run.stderr.splitlines() if line.startswith("Sources/")]
+        self.assertEqual(flagged, ["3"], run.stderr)
+
+    def test_no_source_is_not_a_pass(self):
+        self.assertEqual(self.check(None).returncode, 75)
+
+
 if __name__ == "__main__":
     unittest.main()
