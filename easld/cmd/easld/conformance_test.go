@@ -40,8 +40,8 @@ var passing = []string{
 var owning = map[string]bool{"owned-terminals": true, "agent-control-owned": true, "board-close-owned": true}
 
 // The suite replayed against easld in-process: for each scenario a fresh home, the real router and
-// socket server, in the mode it needs (owning). They run side by side, as most of a replay is waiting
-// for events to settle.
+// socket server, in the mode it needs (owning). Most run side by side, as a replay mostly waits for
+// events to settle.
 func TestConformance(t *testing.T) {
 	if testing.Short() {
 		t.Skip("replays the whole conformance suite")
@@ -66,9 +66,14 @@ func TestConformance(t *testing.T) {
 	t.Run("scenarios", func(t *testing.T) {
 		for i, sc := range scenarios {
 			t.Run(sc.Name, func(t *testing.T) {
-				t.Parallel()
 				socket, stop := serve(t, filepath.Join(dir, sc.Name), owning[sc.Name])
 				defer stop()
+				// Opening a socket changes the umask of the whole process for a moment, and with it the mode
+				// of any file made then. Every host has opened its own before the first parallel scenario
+				// continues, and the owning ones, which open more as they run, have ended.
+				if !owning[sc.Name] {
+					t.Parallel()
+				}
 				report, err := suite.ReplayAll([]conformance.Scenario{sc}, conformance.Options{Socket: socket, WorkDir: dir, Settle: 40 * time.Millisecond})
 				if err != nil {
 					t.Fatal(err)
