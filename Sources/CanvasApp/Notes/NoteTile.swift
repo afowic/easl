@@ -103,6 +103,7 @@ final class NoteTile: NSView, TileContent {
         }
         // Focus is already moving elsewhere; don't pull it to the prompt target mid-change.
         editor.onResign = { [weak self] in self?.endEditing(.implicit, returningFocus: false) }
+        editor.note = self
         configure(editorScroll, document: editor, attach: false)
         editorScroll.isHidden = true
 
@@ -1272,6 +1273,7 @@ final class NoteEditor: NSTextView {
 
     override var undoManager: UndoManager? { editingUndoManager }
 
+    weak var note: NoteTile?
     var onCommit: (() -> Void)?
     var onCancel: (() -> Void)?
     var onResign: (() -> Void)?

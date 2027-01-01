@@ -5,6 +5,7 @@ The builds of afowic/easl. Upstream's notes are in CHANGELOG.md.
 ## Unreleased
 
 - Easl Desktop has the Mac app's prompt bar: a **To** line with the terminals a prompt goes to, a list of terminals with their screens, mentions as numbered chips in the text, how many there are, and a **Send** button.
+- Closing **Go to** (⌘P) with Esc puts you back in the note you were typing in, with the same text selected. Since 0.5.2, the keyboard went to the board.
 
 ## 0.5.6
 

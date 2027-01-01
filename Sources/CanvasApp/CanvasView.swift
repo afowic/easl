@@ -1397,7 +1397,7 @@ final class CanvasView: NSScrollView {
     /// Outline, References or find bar, the close sheet) closes: a terminal through its own focus
     /// path, another view still shown in the window as it is, else the canvas.
     static func returnKeyboard(to previous: NSResponder?, in window: NSWindow) {
-        var view = previous as? NSView
+        var view = (previous as? NoteEditor)?.note ?? previous as? NSView
         while let current = view {
             if let html = current as? HtmlWebView {
                 if html.restoreKeyboard(to: previous ?? html) { return }
