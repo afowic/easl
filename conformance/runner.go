@@ -281,16 +281,16 @@ func RunScenario(s Scenario, o Options) ([]Record, error) {
 			if err := c.writeLine([]byte(*step.Raw)); err != nil {
 				return nil, err
 			}
-			resp, err := c.awaitLoose(o.Timeout)
+			// A line with an id comes back as a reply to that id.
+			var sent map[string]any
+			var resp map[string]any
+			if json.Unmarshal([]byte(*step.Raw), &sent) == nil && sent["id"] != nil {
+				resp, err = c.await(fmt.Sprint(sent["id"]), o.Timeout)
+			} else {
+				resp, err = c.awaitLoose(o.Timeout)
+			}
 			if err != nil {
-				// A line with an id comes back as a reply to that id.
-				var sent map[string]any
-				if json.Unmarshal([]byte(*step.Raw), &sent) == nil && sent["id"] != nil {
-					resp, err = c.await(fmt.Sprint(sent["id"]), o.Timeout)
-				}
-				if err != nil {
-					return nil, fmt.Errorf("step %d (raw line): %w", i, err)
-				}
+				return nil, fmt.Errorf("step %d (raw line): %w", i, err)
 			}
 			r.response = resp
 		case step.ReadFile != "":
