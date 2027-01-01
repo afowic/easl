@@ -3515,12 +3515,13 @@ func TestStructsOnCyclesReachedManyWaysFindEveryWritableThere(t *testing.T) {
 	}
 }
 
-// ladder is the top of a ladder of structs sixteen rungs deep, each rung two structs of its own
+// ladder is the top of a ladder of structs ten rungs deep, each rung two structs of its own
 // (rungNa and rungNb) that both embed both structs of the rung below, and the top by a pointer
 // back up: every struct of it is on one cycle round the top, and each value of rung N is reached
 // 2^(N-1) ways, each with a set of the structs on the way to it of its own. The top embeds a
 // Writable (valW), as the structs of the bottom rung do (ptrW), which also embed fan: pointers
-// back up at the a struct of each rung above, on some ways down and not others.
+// back up at the a struct of each rung above, on some ways down and not others. The compiler looks
+// down every way to list the methods of each: sixteen rungs took it minutes.
 type (
 	ladder struct {
 		*rung1a
@@ -3619,71 +3620,11 @@ type (
 		*ladder
 	}
 	rung10a struct {
-		*rung11a
-		*rung11b
-		*ladder
-	}
-	rung10b struct {
-		*rung11a
-		*rung11b
-		*ladder
-	}
-	rung11a struct {
-		*rung12a
-		*rung12b
-		*ladder
-	}
-	rung11b struct {
-		*rung12a
-		*rung12b
-		*ladder
-	}
-	rung12a struct {
-		*rung13a
-		*rung13b
-		*ladder
-	}
-	rung12b struct {
-		*rung13a
-		*rung13b
-		*ladder
-	}
-	rung13a struct {
-		*rung14a
-		*rung14b
-		*ladder
-	}
-	rung13b struct {
-		*rung14a
-		*rung14b
-		*ladder
-	}
-	rung14a struct {
-		*rung15a
-		*rung15b
-		*ladder
-	}
-	rung14b struct {
-		*rung15a
-		*rung15b
-		*ladder
-	}
-	rung15a struct {
-		*rung16a
-		*rung16b
-		*ladder
-	}
-	rung15b struct {
-		*rung16a
-		*rung16b
-		*ladder
-	}
-	rung16a struct {
 		*ladder
 		*fan
 		*ptrW
 	}
-	rung16b struct {
+	rung10b struct {
 		*ladder
 		*fan
 		*ptrW
@@ -3698,12 +3639,6 @@ type (
 		*rung7a
 		*rung8a
 		*rung9a
-		*rung10a
-		*rung11a
-		*rung12a
-		*rung13a
-		*rung14a
-		*rung15a
 	}
 )
 
@@ -3759,8 +3694,8 @@ func valuesLookedInto(v any) (bool, int) {
 	return there, looked
 }
 
-// A ladder of structs sixteen rungs deep (each rung two structs of its own, both pointers down of
-// each value pointing at the two values of the rung below) is looked into once for each of its 32
+// A ladder of structs ten rungs deep (each rung two structs of its own, both pointers down of
+// each value pointing at the two values of the rung below) is looked into once for each of its 20
 // values, though each is reached as many ways as there are sets of structs on the way to it: the
 // ways down from a value meet no struct above it with no pointer back up there, and only the top,
 // which every way has, with each pointer back up at the top, or at another top that holds a
@@ -3768,7 +3703,7 @@ func valuesLookedInto(v any) (bool, int) {
 // back up at the a struct of each rung, met again on some ways down and not others, no value (the
 // fan among them) is looked into twice either: no Writable is below them but in a struct on every
 // way down. Each writes {"ID":1} in about the time its single way down takes, rather than looking
-// into its values 131,070 times (1,605,632 with the fans), and a Writable at the bottom refuses
+// into its values 2,046 times (more with the fans), and a Writable at the bottom refuses
 // it, by every path.
 func TestLaddersOfStructsAreLookedIntoOnceForEachValue(t *testing.T) {
 	other := &ladder{valW: &valW{}, ID: 2}
@@ -3779,16 +3714,16 @@ func TestLaddersOfStructsAreLookedIntoOnceForEachValue(t *testing.T) {
 	} {
 		for _, fanned := range []bool{false, true} {
 			what := what + ", fans: " + strconv.FormatBool(fanned)
-			all := climb(16, true, fanned, back, nil)
-			if there, looked := valuesLookedInto(all); there || looked > 33 {
+			all := climb(10, true, fanned, back, nil)
+			if there, looked := valuesLookedInto(all); there || looked > 21 {
 				t.Errorf("%s: a Writable there: %v; values looked into %d times", what, there, looked)
 			}
 			readsBack(t, what, all, `{"ID":1}`)
-			if one, many := encodingCost(climb(16, false, fanned, back, nil)), encodingCost(all); many > 16*one {
-				t.Errorf("%s: 16 rungs took %v, their single way down %v", what, many, one)
+			if one, many := encodingCost(climb(10, false, fanned, back, nil)), encodingCost(all); many > 16*one {
+				t.Errorf("%s: 10 rungs took %v, their single way down %v", what, many, one)
 			}
 			bottom := what + ", a Writable at the bottom"
-			eachPath(t, bottom, climb(16, true, fanned, back, &ptrW{}), refusedBy(t, bottom))
+			eachPath(t, bottom, climb(10, true, fanned, back, &ptrW{}), refusedBy(t, bottom))
 		}
 	}
 }
@@ -3857,7 +3792,7 @@ func refusedAsByHand(t *testing.T, types []reflect.Type, random *rand.Rand, grap
 func TestLaddersOfStructsReachedManyWaysFindEveryWritableThere(t *testing.T) {
 	for i, window := range [][]any{
 		{ladder{}, rung1a{}, rung1b{}, rung2a{}, rung2b{}, rung3a{}, rung3b{}, rung4a{}, rung4b{}, rung5a{}, rung5b{}},
-		{ladder{}, fan{}, rung12a{}, rung12b{}, rung13a{}, rung13b{}, rung14a{}, rung14b{}, rung15a{}, rung15b{}, rung16a{}, rung16b{}},
+		{ladder{}, fan{}, rung6a{}, rung6b{}, rung7a{}, rung7b{}, rung8a{}, rung8b{}, rung9a{}, rung9b{}, rung10a{}, rung10b{}},
 	} {
 		var types []reflect.Type
 		for _, s := range window {
