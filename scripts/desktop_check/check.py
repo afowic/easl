@@ -29,6 +29,8 @@ REPO = "afowic/easl"
 URL = f"https://github.com/{REPO}.git"
 UPSTREAM = "https://github.com/twaldin/easl.git"
 STATUS = "desktop-local"
+# How many proofs run at once. GitHub runs six parts side by side, on six machines, with one proof at a time each.
+PROOF_JOBS = os.environ.get("EASL_PROOF_JOBS", "2")
 # GitHub's runner of each platform in desktop.yml, and the machine that stands in for it here.
 MACHINES = {"linux-x64": "linux", "macos-arm64": "mac", "windows-x64": "windows"}
 HOSTS = {"linux": "ubuntuserver", "mac": "macbook-pro-m5", "windows": "quan-pc"}
@@ -80,11 +82,11 @@ def plan(desktop, proofs):
         if not parts or not all(runner.startswith("ubuntu-") for runner in runners):
             problems.append(("desktop-proofs.yml", "its parts or runners are not ones this can run"))
         else:
-            for part in [part.strip() for part in parts[1].split(",")]:
-                jobs.append({"id": f"proofs-{part}", "name": f"proofs part {part}", "machine": "linux",
-                             "workflow": "desktop-proofs.yml", "event": "workflow_dispatch", "job": "prove",
-                             "matrix": {"part": part}, "runners": runners, "expects": ["build", "prove"],
-                             "proofs": True})
+            # One run of act for all parts: the viewer is built once, as on GitHub.
+            found = [part.strip() for part in parts[1].split(",")]
+            jobs.append({"id": "proofs", "name": "proofs", "machine": "linux", "workflow": "desktop-proofs.yml",
+                         "event": "workflow_dispatch", "job": "prove", "runners": runners,
+                         "expects": ["build", "prove"], "proofs": len(found), "part": found[0], "jobs": PROOF_JOBS})
     # In the order that shows a broken build soonest.
     order = ["linux-x64", "portable", "macos-arm64", "windows-x64"]
     return sorted(jobs, key=lambda job: order.index(job["id"]) if job["id"] in order else len(order)), problems
@@ -204,6 +206,8 @@ def rerun(jobs, results, execute, base):
     if not failed:
         return
     spec = next(job for job in jobs if job["proofs"])
+    # Named proofs run in one part, and one at a time, so that nothing beside them can make them fail.
+    spec = {**spec, "matrix": {"part": spec["part"]}, "proofs": 1, "jobs": None}
     again = execute({**spec, "id": "rerun", "name": "rerun", "only": sorted(failed)}).get("proofs", {})
     on_base, base_lines, new, names = {}, [], set(), sorted(failed)
     while base and names:
@@ -299,7 +303,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="scripts/desktop-check.sh", description=__doc__.split("\n")[0])
     parser.add_argument("revision", nargs="?", default="HEAD", help=f"a commit pushed to {REPO} (default: HEAD)")
     parser.add_argument("--only", action="append", default=[], metavar="JOB",
-                        help="only this job: linux-x64, macos-arm64, windows-x64, portable, proofs or proofs-N. "
+                        help="only this job: linux-x64, macos-arm64, windows-x64, portable or proofs. "
                              "The others count as not run, and no status is posted")
     args = parser.parse_args(argv)
     sha = git("rev-parse", "--verify", "-q", f"{args.revision}^{{commit}}", check=False)

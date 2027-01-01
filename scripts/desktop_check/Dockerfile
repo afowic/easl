@@ -13,7 +13,7 @@ RUN rm /etc/apt/apt.conf.d/docker-clean \
       dpkg-dev fakeroot file findutils flex fonts-noto-color-emoji ftp g++ gcc git gnupg2 iproute2 iputils-ping jq \
       libicu-dev libnss3-tools libsqlite3-dev libssl-dev libtool libyaml-dev locales lz4 m4 make mediainfo \
       net-tools netcat-openbsd openssh-client openssh-server p7zip-full parallel patchelf pigz pkg-config \
-      python-is-python3 python3 rpm rsync shellcheck sqlite3 ssh sshpass sudo swig tar telnet texinfo time tk tree \
+      python-is-python3 python3 python3-dbus python3-gi rpm rsync shellcheck sqlite3 ssh sshpass sudo swig tar telnet texinfo time tk tree \
       tzdata unzip upx wget xvfb xz-utils zip zsync \
       fonts-dejavu-core fonts-liberation \
       libnss3 libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 \

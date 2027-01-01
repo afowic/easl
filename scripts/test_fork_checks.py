@@ -144,7 +144,7 @@ class DesktopCheckTests(unittest.TestCase):
         self.assertEqual(self.conclude({})[0], 0)
         lost = check.result_of("Hearth job cancelled: no worker")
         self.assertEqual(self.conclude({"windows-x64": lost})[0], 75)
-        self.assertEqual(self.conclude({"windows-x64": lost, "proofs-3": {"status": "FAIL"}})[0], 1)
+        self.assertEqual(self.conclude({"windows-x64": lost, "proofs": {"status": "FAIL"}})[0], 1)
         self.assertEqual(self.conclude({}, only=["proofs", "linux-x64"])[0], 75)
 
     def test_what_it_cannot_run_is_not_a_pass(self):
@@ -162,7 +162,7 @@ class DesktopCheckTests(unittest.TestCase):
 
     def test_a_proof_that_passes_on_the_rerun_still_fails(self):
         failed = {"status": "FAIL", "proofs": {"x11": "FAIL"}, "failed": ["x11: wrong size"]}
-        results = {"proofs-0": failed, "rerun": {"proofs": {"x11": "PASS"}}, "base": {"proofs": {"x11": "FAIL"}}}
+        results = {"proofs": failed, "rerun": {"proofs": {"x11": "PASS"}}, "base": {"proofs": {"x11": "FAIL"}}}
         code, report = self.conclude(results, base="0" * 40)
         self.assertEqual(code, 1)
         self.assertIn("x11: wrong size  [passed on rerun; fails on base too]", report)
@@ -171,7 +171,7 @@ class DesktopCheckTests(unittest.TestCase):
         def failed(message):
             return {"status": "FAIL", "proofs": {"x11": "FAIL"}, "failed": [f"x11: {message}"]}
 
-        results = {"proofs-0": failed("size 1200x863"), "rerun": failed("size 1200x863"),
+        results = {"proofs": failed("size 1200x863"), "rerun": failed("size 1200x863"),
                    "base": failed("ink not centered")}
         report = self.conclude(results, base="0" * 40)[1]
         self.assertIn("x11: size 1200x863  [failed again on rerun; fails on base too, with another message]", report)
@@ -201,6 +201,9 @@ class DesktopCheckTests(unittest.TestCase):
         self.assertEqual(self.verdict(done, proofs=True), "NOT RUN")
         self.assertEqual(self.verdict(done, said("SKIP draws_on: this machine has no bun"), passed, proofs=True),
                          "NOT RUN")
+        # Each part of the matrix says its own count, and a part that said none did not run.
+        self.assertEqual(self.verdict(done, passed, passed, proofs=2), "PASS")
+        self.assertEqual(self.verdict(done, passed, proofs=2), "NOT RUN")
 
 
 class UpstreamPrTests(unittest.TestCase):

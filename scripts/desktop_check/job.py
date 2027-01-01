@@ -238,7 +238,8 @@ class Log:
     def __init__(self, file):
         self.file = file
         self.jobs, self.steps, self.failed, self.skipped, self.notes = {}, [], [], [], []
-        self.proofs, self.summary, self.errors, self.unknown = {}, [], [], []
+        self.proofs, self.summaries, self.errors, self.unknown = {}, [], [], []
+        self.began = time.monotonic()
 
     def line(self, raw):
         try:
@@ -247,7 +248,8 @@ class Log:
         except (ValueError, AttributeError):
             entry, message = {}, raw.rstrip("\n")
         job = entry.get("jobID", "")
-        self.file.write(f"[{job}] {message}\n" if job else message + "\n")
+        name = f"{job} {'/'.join(map(str, entry.get('matrix', {}).values()))}".strip()
+        self.file.write(f"{time.monotonic() - self.began:7.1f} " + (f"[{name}] {message}\n" if job else message + "\n"))
         if result := entry.get("jobResult"):
             self.jobs[job] = self.jobs.get(job, True) and result == "success"
         if entry.get("stepResult") == "failure" and entry.get("step"):
@@ -263,7 +265,7 @@ class Log:
         elif match := SKIP.match(message):
             self.skipped.append(f"{match[1]}: {match[2]}")
         elif match := re.match(r"^(\d+) passed, (\d+) failed, (\d+) skipped", message):
-            self.summary = [int(number) for number in match.groups()]
+            self.summaries.append([int(number) for number in match.groups()])
         elif match := re.search(r"error: no such proof: (.*)", message):
             self.unknown = match[1].split(", ")
         elif match := TEST[0].match(message) or TEST[1].match(message):
@@ -272,14 +274,15 @@ class Log:
             self.errors.append(message)
 
     def verdict(self, code, expected, proofs):
-        """PASS only if act ran every job of `expected` to its end and, for `proofs`, none of them was skipped."""
+        """PASS only if act ran every job of `expected` to its end and, for `proofs` parts of proofs, each of them
+        ran and none was skipped."""
         status, reason = "PASS", ""
         if self.steps or False in self.jobs.values():
-            status, reason = "FAIL", "failed step " + ", ".join(self.steps)
+            status, reason = "FAIL", "failed step " + ", ".join(dict.fromkeys(self.steps))
         elif code != 0 or not set(expected) <= self.jobs.keys():
             missing = sorted(set(expected) - self.jobs.keys())
             status, reason = "NOT RUN", f"act exited {code}, without a result for {', '.join(missing) or 'no job'}"
-        elif proofs and not (self.summary and self.summary[0]):
+        elif proofs and (len(self.summaries) < proofs or not all(passed for passed, *_ in self.summaries)):
             status, reason = "NOT RUN", "no proof ran"
         elif proofs and self.skipped:
             status, reason = "NOT RUN", f"{len(self.skipped)} proofs were skipped"
@@ -327,7 +330,14 @@ def act(spec, work, log_path, command, env, deadline, on_kill=lambda: None):
 
 def act_command(spec, binary, src, work, cache, python, job_py):
     """Run act in `src`, which holds the commit, with its stand-ins and everything it writes under `work`."""
-    command = [str(binary), spec["event"], "--json", "-W", f".github/workflows/{spec['workflow']}", "-j", spec["job"],
+    workflow = f".github/workflows/{spec['workflow']}"
+    if spec.get("proofs"):
+        # act runs the parts of a matrix side by side in one machine, where their apt-get calls collide and six
+        # proofs run at once. GitHub gives each part a machine, so here they take turns.
+        text = re.sub(r"^( +)strategy:[ \t]*\n", r"\g<0>\1  max-parallel: 1\n", (src / workflow).read_text(), flags=re.M)
+        workflow = work / spec["workflow"]
+        workflow.write_text(text)
+    command = [str(binary), spec["event"], "--json", "-W", str(workflow), "-j", spec["job"],
                "--concurrent-jobs", "1", "--no-cache-server",
                # Without it act copies the files itself, without .git, and the checkout stand-in does not run.
                "--no-skip-checkout", "--action-cache-path", str(work / "act"),
@@ -338,23 +348,27 @@ def act_command(spec, binary, src, work, cache, python, job_py):
         command += ["-P", f"{label}=-self-hosted"]
     variables = {"EASL_SRC": src, "EASL_CACHE": cache, "EASL_ARTIFACTS": work / "artifacts", "EASL_JOB": job_py,
                  "EASL_PYTHON": python}
-    if only := spec.get("only"):
-        # Python runs this file at each start, and it gives prove_all_x11.py these names in place of the part's.
-        (work / "only").mkdir()
-        (work / "only" / "sitecustomize.py").write_text(ONLY)
-        variables.update(PYTHONPATH=work / "only", EASL_ONLY=" ".join(only))
+    only, jobs = spec.get("only"), spec.get("jobs")
+    if only or jobs:
+        # Python runs this file at each start, and it changes what the workflow gives prove_all_x11.py.
+        (work / "site").mkdir()
+        (work / "site" / "sitecustomize.py").write_text(SITE)
+        variables.update(PYTHONPATH=work / "site", EASL_ONLY=" ".join(only or ()), EASL_JOBS=jobs or "")
     for name, value in variables.items():
         command += ["--env", f"{name}={value}"]
     return command
 
 
-ONLY = """import os, sys
+SITE = """import os, sys
 argv = getattr(sys, "argv", [""])
 if argv[0].endswith("prove_all_x11.py"):
-    end = len(argv)
-    while end > 2 and not argv[end - 1].startswith("-") and not argv[end - 2].startswith("--"):
-        end -= 1
-    argv[end:] = os.environ["EASL_ONLY"].split()
+    if os.environ["EASL_ONLY"]:
+        end = len(argv)
+        while end > 2 and not argv[end - 1].startswith("-") and not argv[end - 2].startswith("--"):
+            end -= 1
+        argv[end:] = os.environ["EASL_ONLY"].split()
+    if os.environ["EASL_JOBS"]:
+        argv[argv.index("--jobs") + 1] = os.environ["EASL_JOBS"]
 """
 
 
@@ -399,16 +413,20 @@ def linux(spec, work, log_path, deadline):
                 run("rmi", "--force", *stale, check=False)
             run("build", "--tag", image, str(HERE))
     binary = act_binary("Linux")
+    # GitHub's runner has 4 CPUs. Proofs that run side by side get the other threads of those cores too.
+    cpus = [0, 1, 2, 3, 6, 7, 8, 9] if int(spec.get("jobs") or 1) > 1 else [0, 1, 2, 3]
     name = "easl-desktop-job"
     command = [
         *podman, "run", "--rm", "--init", "--name", name, "--userns=keep-id:uid=1001,gid=1001",
         # ubuntuserver runs other services. GitHub's runner has 4 CPUs.
-        "--cpus=4", "--memory=6g", "--memory-swap=7g", "--pids-limit=8192", "--shm-size=2g",
+        f"--cpus={len(cpus)}", "--memory=6g", "--memory-swap=7g", "--pids-limit=8192", "--shm-size=2g",
+        # Podman's filter lets no program name its host, which a proof does in a namespace of its own.
+        "--security-opt", "seccomp=unconfined",
         "--volume", f"{work}:/work", "--volume", f"{HERE}:/runner:ro", "--volume", f"{binary.parent}:/act:ro",
         "--volume", "easl-desktop-cache:/cache", "--volume", "easl-desktop-apt:/var/cache/apt",
         "--volume", "easl-desktop-lists:/var/lib/apt/lists", image,
         # With the quota alone, programs see every CPU of the host, start that many threads and then stall on it.
-        "taskset", "--cpu-list", "0-3", "python3", "/runner/job.py", "inside", base64.b64encode(json.dumps(spec).encode()).decode(),
+        "taskset", "--cpu-list", ",".join(map(str, cpus)), "python3", "/runner/job.py", "inside", base64.b64encode(json.dumps(spec).encode()).decode(),
     ]
     try:
         return act(spec, work, log_path, command, None, deadline,
