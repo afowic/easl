@@ -8,6 +8,7 @@ on:
       - "clients/desktop/**"
       - "!clients/desktop/README.md"
       - ".github/workflows/desktop-proofs.yml"
+      - "scripts/proof-part.py"
   push:
     branches: ["proofs/**"]
   workflow_dispatch:
@@ -18,6 +19,11 @@ permissions:
 concurrency:
   group: desktop-proofs-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  PROOF_PACKAGES: >-
+    xvfb xauth xdotool xinput xclip x11-utils x11-xkb-utils ffmpeg tesseract-ocr mesa-vulkan-drivers libvulkan1
+    libxkbcommon-x11-0 dbus python3-pil python3-numpy sway xwayland
 
 defaults:
   run:
@@ -33,6 +39,7 @@ jobs:
           persist-credentials: false
       - run: |
           sudo apt-get update
+          cp /var/lib/dpkg/status "$RUNNER_TEMP/dpkg-status"
           sudo apt-get install -y --no-install-recommends libxkbcommon-x11-dev libxcb1-dev libwayland-dev libvulkan-dev
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -43,12 +50,20 @@ jobs:
           go-version-file: easld/go.mod
           cache-dependency-path: easld/go.sum
       - run: |
+          # The mirror can take minutes for one package, so the proofs' are downloaded once, during the build. The
+          # earlier package status is that of a prove job, which has none of the packages installed above.
+          mkdir -p debs/partial
+          sudo apt-get install -y --no-install-recommends --download-only -o Dir::Cache::archives="$PWD/debs" \
+            -o Dir::State::status="$RUNNER_TEMP/dpkg-status" $PROOF_PACKAGES > "$RUNNER_TEMP/debs.log" 2>&1 &
+          debs=$!
           cargo build --locked --release -j 4
           mkdir bin
           cp target/release/easl-desktop bin
           CGO_ENABLED=0 go build -C ../../easld -trimpath -o "$PWD/bin/easld" ./cmd/easld
           ../../scripts/fetch-zmx.sh bin
-          tar -cf bin.tar bin
+          wait $debs || { cat "$RUNNER_TEMP/debs.log"; exit 1; }
+          sudo rm -rf debs/partial debs/lock
+          tar -cf bin.tar bin debs
       - uses: actions/upload-artifact@v6
         with:
           name: bin
@@ -77,8 +92,9 @@ jobs:
           path: clients/desktop
       - run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xvfb xauth xdotool xinput xclip x11-utils x11-xkb-utils ffmpeg \
-            tesseract-ocr mesa-vulkan-drivers libvulkan1 libxkbcommon-x11-0 dbus python3-pil python3-numpy sway xwayland
+          tar -xf bin.tar
+          sudo mkdir -p debs/partial
+          sudo apt-get install -y --no-install-recommends -o Dir::Cache::archives="$PWD/debs" $PROOF_PACKAGES
           rustup component add --toolchain stable rust-analyzer rust-src
           # The proofs run in namespaces of their own, which Ubuntu keeps from programs without a profile.
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
@@ -87,8 +103,7 @@ jobs:
           time google-chrome --headless=new --user-data-dir="$RUNNER_TEMP/chrome" --dump-dom about:blank
       - name: Prove
         run: |
-          tar -xf bin.tar
-          names=$(cd tests && /usr/bin/python3 -c 'import sys, prove_all_x11 as all; print(*list(all.proofs())[int(sys.argv[1])::6])' ${{ matrix.part }})
+          names=$(/usr/bin/python3 ../../scripts/proof-part.py ${{ matrix.part }} ${{ strategy.job-total }})
           /usr/bin/python3 tests/prove_all_x11.py --viewer bin/easl-desktop --easld bin/easld --zmx bin/zmx \
             --out "$RUNNER_TEMP/proofs" --jobs 1 $names
       - uses: actions/upload-artifact@v6
