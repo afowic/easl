@@ -259,6 +259,8 @@ jobs:
             ${{ runner.temp }}/release-compatibility/journey/terminal-output
 
   conformance:
+    # In the fork, portable.yml runs these checks.
+    if: github.repository == 'twaldin/easl'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -276,6 +278,8 @@ jobs:
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
 
   easld:
+    # In the fork, portable.yml runs these checks.
+    if: github.repository == 'twaldin/easl'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
