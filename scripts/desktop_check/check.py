@@ -235,9 +235,28 @@ def rerun(jobs, results, execute, base):
                                 for line in result["failed"]]
 
 
+ON_BASE_TOO = "[failed again on rerun; fails on base too]"
+
+
+def base_failures(jobs, results):
+    """The proofs that failed, if nothing failed but proofs that fail every time, and at the merge base with the same
+    message. Otherwise none."""
+    names = set()
+    for job, result in zip(jobs, results):
+        if result["status"] != "FAIL":
+            continue
+        proofs = {name for name, status in result.get("proofs", {}).items() if status == "FAIL"}
+        lines = result.get("failed", [])
+        excused = {name for name in proofs for line in lines if line.startswith(f"{name}: ")}
+        if not proofs or excused != proofs or not all(line.endswith(ON_BASE_TOO) for line in lines):
+            return []
+        names |= proofs
+    return sorted(names)
+
+
 def conclude(jobs, problems, execute, only=(), base=None, say=print):
-    """Runs the jobs, one at a time. Returns the exit code: 0 only if every job ran and passed, 1 if one failed,
-    75 if one did not run."""
+    """Runs the jobs, one at a time. Returns the exit code and what the commit status says: 0 only if every job ran
+    and passed, 1 if one failed, 75 if one did not run."""
     results = []
     for job in jobs:
         if only and not any(job["id"] == name or job["id"].startswith(f"{name}-") for name in only):
@@ -263,8 +282,10 @@ def conclude(jobs, problems, execute, only=(), base=None, say=print):
         say(f"  not run: {note}")
     statuses = {result["status"] for result in results} | ({"NOT RUN"} if problems else set())
     if "FAIL" in statuses:
-        return 1
-    return 0 if statuses == {"PASS"} else 75
+        names = [] if "NOT RUN" in statuses else base_failures(jobs, results)
+        # scripts/upstream-pr.sh --base-failures reads these words.
+        return 1, f"Only base failures: {' '.join(names)}" if names else "A job failed"
+    return (0, "Every job ran and passed") if statuses == {"PASS"} else (75, "A job did not run")
 
 
 def show(commit, path):
@@ -332,19 +353,17 @@ def main(argv=None):
     if not args.only:
         status(sha, "pending", "Running on the user's machines")
     print(f"Easl Desktop's CI jobs for {sha}, logs in {results}")
-    code = 75
+    code, text = 75, "The check stopped"
     try:
-        code = conclude(jobs, problems, lambda job: execute_on_machines(job, results), args.only, merge_base(sha),
+        code, text = conclude(jobs, problems, lambda job: execute_on_machines(job, results), args.only, merge_base(sha),
                         say=lambda text: print(text, flush=True))
     finally:
         if not args.only:
-            state, text = {0: ("success", "Every job ran and passed"), 1: ("failure", "A job failed")}.get(
-                code, ("error", "A job did not run"))
-            status(sha, state, text)
+            status(sha, {0: "success", 1: "failure"}.get(code, "error"), text)
     if show(sha, "scripts/check-portable.sh") is None:
         print("  not run: the fork's portable checks. The commit has no scripts/check-portable.sh")
     print(f"  not run: GitHub tests a pull request merged into its base. These jobs tested {sha[:8]} itself")
-    print(f"\nExit {code}")
+    print(f"\n{text}\nExit {code}")
     return code
 
 

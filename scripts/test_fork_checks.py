@@ -132,7 +132,8 @@ class DesktopCheckTests(unittest.TestCase):
         def execute(spec):
             return dict(results.get(spec["id"], {"status": "PASS"}))
 
-        return check.conclude(jobs, problems, execute, say=said.append, **options), "\n".join(said)
+        code, said_by_status = check.conclude(jobs, problems, execute, say=said.append, **options)
+        return code, "\n".join([*said, said_by_status])
 
     def test_the_workflows_here_have_no_job_that_cannot_run(self):
         jobs, problems = check.plan(*self.workflows())
@@ -175,8 +176,17 @@ class DesktopCheckTests(unittest.TestCase):
                    "base": failed("ink not centered")}
         report = self.conclude(results, base="0" * 40)[1]
         self.assertIn("x11: size 1200x863  [failed again on rerun; fails on base too, with another message]", report)
+        self.assertIn("\nA job failed", report)
         report = self.conclude({**results, "base": failed("size 1100x800")}, base="0" * 40)[1]
         self.assertIn("x11: size 1200x863  [failed again on rerun; fails on base too]", report)
+        self.assertIn("\nOnly base failures: x11", report)
+        same = {"proofs": failed("size 1200x863"), "rerun": failed("size 1200x863"), "base": failed("size 1200x863")}
+        for other in ({"status": "FAIL", "failed": ["tests::a"]}, {"status": "FAIL"}, {"status": "NOT RUN"}):
+            code, report = self.conclude({**same, "windows-x64": other}, base="0" * 40)
+            self.assertEqual(code, 1)
+            self.assertIn("\nA job failed", report)
+        flaky = {**same, "rerun": {"status": "PASS", "proofs": {"x11": "PASS"}}}
+        self.assertIn("\nA job failed", self.conclude(flaky, base="0" * 40)[1])
 
     def verdict(self, *entries, code=0, expected=("build",), proofs=False):
         log = job.Log(io.StringIO())
@@ -207,7 +217,7 @@ class DesktopCheckTests(unittest.TestCase):
 
 
 class UpstreamPrTests(unittest.TestCase):
-    def open_pr(self, state, changed="clients/desktop/src/main.rs", pushed="abc"):
+    def open_pr(self, state, changed="clients/desktop/src/main.rs", pushed="abc", body=None):
         with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary).resolve()
             write_program(
@@ -222,9 +232,14 @@ esac
 """,
             )
             write_program(home / "bin/gh", f'#!/bin/sh\n[ $1 = api ] && echo {state} || echo "$@" > {home}/opened\n')
+            arguments = ["--title", "t"]
+            if body is not None:
+                (home / "body").write_text(body)
+                arguments = ["--base-failures", "body", *arguments]
             run = subprocess.run(
-                [ROOT / "scripts/upstream-pr.sh", "--title", "t"],
+                [ROOT / "scripts/upstream-pr.sh", *arguments],
                 check=False,
+                cwd=home,
                 env={**os.environ, "PATH": f"{home}/bin:{os.environ['PATH']}"},
                 capture_output=True,
                 text=True,
@@ -235,11 +250,19 @@ esac
 
     def test_a_desktop_change_opens_only_after_its_check_passed_on_the_pushed_head(self):
         command = "pr create -R twaldin/easl --title t --head afowic:topic"
-        self.assertEqual(self.open_pr("success"), command)
-        for state in ("failure", "error", "pending", ""):
+        self.assertEqual(self.open_pr("'success Every job ran and passed'"), command)
+        for state in ("'failure A job failed'", "error", "pending", ""):
             self.assertIsNone(self.open_pr(state), state)
-        self.assertIsNone(self.open_pr("success", pushed="old"))
+        self.assertIsNone(self.open_pr("'success Every job ran and passed'", pushed="old"))
         self.assertEqual(self.open_pr("", changed=""), command)
+
+    def test_failures_of_the_base_are_accepted_only_when_asked_and_named(self):
+        state, body = "failure Only base failures: install x11:terminal", "`install` and `x11:terminal` fail on main."
+        self.assertIsNone(self.open_pr(f"'{state}'"))
+        self.assertIsNone(self.open_pr(f"'{state}'", body="`install` fails on main."))
+        self.assertIsNone(self.open_pr("'failure A job failed'", body=body))
+        self.assertIsNone(self.open_pr("'error A job did not run'", body=body))
+        self.assertIsNotNone(self.open_pr(f"'{state}'", body=body))
 
 
 class MainActorIOTests(unittest.TestCase):
