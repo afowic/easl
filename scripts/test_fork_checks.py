@@ -1,13 +1,21 @@
 """The fork's own check scripts, run with stand-ins for the machines they use."""
 
+import io
+import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT / "scripts/desktop_check"))
+
+import check  # noqa: E402
+import job  # noqa: E402
 
 
 class LineEndingTests(unittest.TestCase):
@@ -110,6 +118,125 @@ class NothingRanTests(unittest.TestCase):
             command = ["flock", str(lock), "bash", str(ROOT / "scripts/nightly.sh"), "--no-agent"]
             run = subprocess.run(command, check=False, env={**os.environ, "HOME": home}, capture_output=True, text=True)
             self.assertEqual(run.returncode, 75, run.stdout + run.stderr)
+
+
+class DesktopCheckTests(unittest.TestCase):
+    def workflows(self):
+        return [(ROOT / ".github/workflows" / name).read_text() for name in ("desktop.yml", "desktop-proofs.yml")]
+
+    def conclude(self, results, workflows=None, **options):
+        """desktop-check.sh's exit code and report, when each job that `results` does not name passes."""
+        jobs, problems = check.plan(*(workflows or self.workflows()))
+        said = []
+
+        def execute(spec):
+            return dict(results.get(spec["id"], {"status": "PASS"}))
+
+        return check.conclude(jobs, problems, execute, say=said.append, **options), "\n".join(said)
+
+    def test_the_workflows_here_have_no_job_that_cannot_run(self):
+        jobs, problems = check.plan(*self.workflows())
+        self.assertEqual(problems, [], "Teach scripts/desktop_check what the workflows now use")
+        self.assertEqual({job["machine"] for job in jobs}, {"linux", "mac", "windows"})
+        self.assertTrue(any(job["proofs"] for job in jobs))
+
+    def test_it_passes_only_if_every_job_ran_and_passed(self):
+        self.assertEqual(self.conclude({})[0], 0)
+        lost = check.result_of("Hearth job cancelled: no worker")
+        self.assertEqual(self.conclude({"windows-x64": lost})[0], 75)
+        self.assertEqual(self.conclude({"windows-x64": lost, "proofs-3": {"status": "FAIL"}})[0], 1)
+        self.assertEqual(self.conclude({}, only=["proofs", "linux-x64"])[0], 75)
+
+    def test_what_it_cannot_run_is_not_a_pass(self):
+        desktop, proofs = self.workflows()
+        for workflows in (
+            (desktop.replace("platform: linux-x64", "platform: linux-arm64"), proofs),
+            (desktop.replace("actions/setup-go@v6", "actions/setup-java@v5"), proofs),
+            (desktop, proofs + "\n  extra:\n    runs-on: ubuntu-24.04\n"),
+            (desktop, None),
+        ):
+            with self.subTest():
+                code, report = self.conclude({}, workflows)
+                self.assertEqual(code, 75, report)
+                self.assertIn("NOT RUN", report)
+
+    def test_a_proof_that_passes_on_the_rerun_still_fails(self):
+        failed = {"status": "FAIL", "proofs": {"x11": "FAIL"}, "failed": ["x11: wrong size"]}
+        results = {"proofs-0": failed, "rerun": {"proofs": {"x11": "PASS"}}, "base": {"proofs": {"x11": "FAIL"}}}
+        code, report = self.conclude(results, base="0" * 40)
+        self.assertEqual(code, 1)
+        self.assertIn("x11: wrong size  [passed on rerun; fails on base too]", report)
+
+    def test_a_base_that_fails_otherwise_does_not_excuse_the_change(self):
+        def failed(message):
+            return {"status": "FAIL", "proofs": {"x11": "FAIL"}, "failed": [f"x11: {message}"]}
+
+        results = {"proofs-0": failed("size 1200x863"), "rerun": failed("size 1200x863"),
+                   "base": failed("ink not centered")}
+        report = self.conclude(results, base="0" * 40)[1]
+        self.assertIn("x11: size 1200x863  [failed again on rerun; fails on base too, with another message]", report)
+        report = self.conclude({**results, "base": failed("size 1100x800")}, base="0" * 40)[1]
+        self.assertIn("x11: size 1200x863  [failed again on rerun; fails on base too]", report)
+
+    def verdict(self, *entries, code=0, expected=("build",), proofs=False):
+        log = job.Log(io.StringIO())
+        for entry in entries:
+            log.line(json.dumps(entry))
+        return log.verdict(code, expected, proofs)["status"]
+
+    def test_a_job_that_act_did_not_run_to_its_end_is_not_a_pass(self):
+        done = {"jobID": "build", "jobResult": "success"}
+
+        def said(text):
+            return {"jobID": "build", "raw_output": True, "msg": text}
+
+        self.assertEqual(self.verdict(done), "PASS")
+        # act exits 0 when it skips a job, as for a runner that it does not know.
+        self.assertEqual(self.verdict(), "NOT RUN")
+        self.assertEqual(self.verdict(done, code=1), "NOT RUN")
+        self.assertEqual(self.verdict(done, expected=("build", "prove")), "NOT RUN")
+        self.assertEqual(self.verdict({"jobID": "build", "stepResult": "failure", "step": "Test"}, code=1), "FAIL")
+        passed = said("1 passed, 0 failed, 0 skipped")
+        self.assertEqual(self.verdict(done, passed, proofs=True), "PASS")
+        self.assertEqual(self.verdict(done, proofs=True), "NOT RUN")
+        self.assertEqual(self.verdict(done, said("SKIP draws_on: this machine has no bun"), passed, proofs=True),
+                         "NOT RUN")
+
+
+class UpstreamPrTests(unittest.TestCase):
+    def open_pr(self, state, changed="clients/desktop/src/main.rs", pushed="abc"):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary).resolve()
+            write_program(
+                home / "bin/git",
+                f"""#!/bin/sh
+case $1 in
+rev-parse) echo abc ;;
+branch) echo topic ;;
+diff) echo {changed} ;;
+ls-remote) printf '%s\\tref\\n' {pushed} ;;
+esac
+""",
+            )
+            write_program(home / "bin/gh", f'#!/bin/sh\n[ $1 = api ] && echo {state} || echo "$@" > {home}/opened\n')
+            run = subprocess.run(
+                [ROOT / "scripts/upstream-pr.sh", "--title", "t"],
+                check=False,
+                env={**os.environ, "PATH": f"{home}/bin:{os.environ['PATH']}"},
+                capture_output=True,
+                text=True,
+            )
+            opened = (home / "opened").read_text().strip() if (home / "opened").exists() else None
+            self.assertEqual(run.returncode == 0, opened is not None, run.stderr)
+            return opened
+
+    def test_a_desktop_change_opens_only_after_its_check_passed_on_the_pushed_head(self):
+        command = "pr create -R twaldin/easl --title t --head afowic:topic"
+        self.assertEqual(self.open_pr("success"), command)
+        for state in ("failure", "error", "pending", ""):
+            self.assertIsNone(self.open_pr(state), state)
+        self.assertIsNone(self.open_pr("success", pushed="old"))
+        self.assertEqual(self.open_pr("", changed=""), command)
 
 
 class MainActorIOTests(unittest.TestCase):
