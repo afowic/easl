@@ -8,7 +8,6 @@ on:
       - "clients/desktop/**"
       - "!clients/desktop/README.md"
       - ".github/workflows/desktop-proofs.yml"
-      - "scripts/proof-part.py"
   push:
     branches: ["proofs/**"]
   workflow_dispatch:
@@ -103,7 +102,7 @@ jobs:
           time google-chrome --headless=new --user-data-dir="$RUNNER_TEMP/chrome" --dump-dom about:blank
       - name: Prove
         run: |
-          names=$(/usr/bin/python3 ../../scripts/proof-part.py ${{ matrix.part }} ${{ strategy.job-total }})
+          names=$(/usr/bin/python3 tests/proof_part.py ${{ matrix.part }} ${{ strategy.job-total }})
           /usr/bin/python3 tests/prove_all_x11.py --viewer bin/easl-desktop --easld bin/easld --zmx bin/zmx \
             --out "$RUNNER_TEMP/proofs" --jobs 1 $names
       - uses: actions/upload-artifact@v6

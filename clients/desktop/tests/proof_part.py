@@ -1,12 +1,8 @@
 #!/usr/bin/env python3
 """Print the X11 proofs of Easl Desktop that one of several machines runs, so that all take about as long.
-Usage: scripts/proof-part.py PART PARTS   (PART counts from 0)"""
+Usage: proof_part.py PART PARTS   (PART counts from 0)"""
 
 import sys
-from pathlib import Path
-
-sys.dont_write_bytecode = True
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "clients/desktop/tests"))
 
 from prove_all_x11 import proofs
 
