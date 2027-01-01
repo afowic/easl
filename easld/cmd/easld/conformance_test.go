@@ -39,8 +39,9 @@ var passing = []string{
 // default mode (an easld on a Mac, where the app runs its terminals): no zmx, no ownership.
 var owning = map[string]bool{"owned-terminals": true, "agent-control-owned": true, "board-close-owned": true}
 
-// The suite replayed against easld in-process: a fresh home, the real router and socket server,
-// in the mode each scenario needs (owning).
+// The suite replayed against easld in-process: for each scenario a fresh home, the real router and
+// socket server, in the mode it needs (owning). They run side by side, as most of a replay is waiting
+// for events to settle.
 func TestConformance(t *testing.T) {
 	if testing.Short() {
 		t.Skip("replays the whole conformance suite")
@@ -61,33 +62,29 @@ func TestConformance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var plain, owned []conformance.Scenario
-	for _, sc := range scenarios {
-		if owning[sc.Name] {
-			owned = append(owned, sc)
-		} else {
-			plain = append(plain, sc)
+	results := make([]conformance.ScenarioResult, len(scenarios))
+	t.Run("scenarios", func(t *testing.T) {
+		for i, sc := range scenarios {
+			t.Run(sc.Name, func(t *testing.T) {
+				t.Parallel()
+				socket, stop := serve(t, filepath.Join(dir, sc.Name), owning[sc.Name])
+				defer stop()
+				report, err := suite.ReplayAll([]conformance.Scenario{sc}, conformance.Options{Socket: socket, WorkDir: dir, Settle: 40 * time.Millisecond})
+				if err != nil {
+					t.Fatal(err)
+				}
+				results[i] = report.Scenarios[0]
+			})
 		}
+	})
+	// Replays nothing: the methods that no scenario on disk covers.
+	report, err := suite.ReplayAll(nil, conformance.Options{})
+	if err != nil {
+		t.Fatal(err)
 	}
-	var results []conformance.ScenarioResult
-	var uncovered []string
+	report.Scenarios = results
 	var table strings.Builder
-	for _, run := range []struct {
-		home      string
-		own       bool
-		scenarios []conformance.Scenario
-	}{{filepath.Join(dir, "default"), false, plain}, {filepath.Join(dir, "owning"), true, owned}} {
-		socket, stop := serve(t, run.home, run.own)
-		report, err := suite.ReplayAll(run.scenarios, conformance.Options{Socket: socket, WorkDir: dir, Settle: 40 * time.Millisecond})
-		stop()
-		if err != nil {
-			t.Fatal(err)
-		}
-		report.Print(&table)
-		results = append(results, report.Scenarios...)
-		// Uncovered is the whole suite's (every scenario on disk), the same for both runs.
-		uncovered = report.Uncovered
-	}
+	report.Print(&table)
 	t.Log("\n" + table.String())
 
 	expected := map[string]bool{}
@@ -106,8 +103,8 @@ func TestConformance(t *testing.T) {
 	for name := range expected {
 		t.Errorf("`passing` names %s, which is no scenario (renamed or removed?)", name)
 	}
-	if len(uncovered) > 0 {
-		t.Errorf("schema methods with no scenario and not delegated: %v", uncovered)
+	if len(report.Uncovered) > 0 {
+		t.Errorf("schema methods with no scenario and not delegated: %v", report.Uncovered)
 	}
 }
 
