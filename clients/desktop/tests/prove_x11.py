@@ -4,6 +4,7 @@
 import argparse
 import atexit
 import base64
+from collections import Counter
 from contextlib import ExitStack, contextmanager
 import ctypes
 import errno
@@ -1561,23 +1562,28 @@ class LiveWire:
                     client, _ = self.listener.accept()
                 except socket.timeout:
                     continue
-                with client, socket.socket(socket.AF_UNIX) as upstream:
-                    with self.lock:
-                        if self.away:
-                            continue
-                        self.connection += 1
-                        self.trace.append((self.connection, "connect", {}))
-                    upstream.settimeout(1)
-                    upstream.connect(str(self.upstream))
-                    client.settimeout(1)
-                    with self.lock:
-                        self.client = client
-                    self.relay(client, upstream)
-                    with self.lock:
-                        self.client = None
+                with client:
+                    self.follow(client)
         except (OSError, ValueError, AssertionError, KeyError) as error:
             with self.lock:
                 self.failure = error
+
+    def follow(self, client):
+        """Relay and trace one connection of the viewer until it ends."""
+        with socket.socket(socket.AF_UNIX) as upstream:
+            with self.lock:
+                if self.away:
+                    return
+                self.connection += 1
+                self.trace.append((self.connection, "connect", {}))
+            upstream.settimeout(1)
+            upstream.connect(str(self.upstream))
+            client.settimeout(1)
+            with self.lock:
+                self.client = client
+            self.relay(client, upstream)
+            with self.lock:
+                self.client = None
 
     def relay(self, client, upstream, *, before_request=None):
         buffers = {client: bytearray(), upstream: bytearray()}
@@ -1701,6 +1707,68 @@ class LiveWire:
         with self.lock:
             self.client.sendall(json.dumps(event).encode() + b"\n")
             self.trace.append((self.connection, "negative", label))
+
+
+class TabsWire(LiveWire):
+    """Also relay, but not trace, the connections on which the viewer watches the boards of its other tabs. One that
+    nobody answers fails after 5 s, when the viewer draws that board's tab as unavailable."""
+
+    def __init__(self, path, upstream):
+        super().__init__(path, upstream)
+        self.peers = []
+
+    def watched(self):
+        """The requests of those connections, in the order that each sent its own."""
+        with self.lock:
+            peers = list(self.peers)
+        return [payload for peer in peers for _, kind, payload in peer.records() if kind == "request"]
+
+    def serve(self):
+        workers, shown = [], threading.Lock()
+        try:
+            while not self.stop.is_set():
+                try:
+                    client, _ = self.listener.accept()
+                except socket.timeout:
+                    continue
+                workers.append(threading.Thread(target=self.serve_one, args=(client, shown)))
+                workers[-1].start()
+        finally:
+            for worker in workers:
+                worker.join()
+
+    def serve_one(self, client, shown):
+        try:
+            with client:
+                if self.watches(client):
+                    peer = LiveWire(self.path, self.upstream)
+                    peer.stop = self.stop
+                    with self.lock:
+                        self.peers.append(peer)
+                    peer.follow(client)
+                else:
+                    # One at a time: the next begins once the last has ended.
+                    with shown:
+                        self.follow(client)
+        except (OSError, ValueError, AssertionError, KeyError) as error:
+            with self.lock:
+                self.failure = error
+
+    def watches(self, client):
+        """Whether the first request of `client`, which stays to be read, subscribes to the events of one board."""
+        client.settimeout(.1)
+        while not self.stop.is_set():
+            try:
+                head = client.recv(65536, socket.MSG_PEEK)
+            except socket.timeout:
+                continue
+            if b"\n" in head:
+                request = json.loads(head[:head.index(b"\n")])
+                return request["method"] == "events.subscribe" and "board" in request.get("params", {})
+            if not head:
+                return False
+            time.sleep(.01)
+        return False
 
 
 def footer(window, image, stale=False):
@@ -6856,7 +6924,7 @@ def prove_switcher(box, viewer, easld, receipt, save):
         require(rpc(endpoint, "system.ping") == {"version": 2, "app": "easl"}, "expected easld API v2")
         require(not listing(rpc(endpoint, "board.list")["boards"]), "the host has an open board before the journey")
         display, viewer_env = software_display(box, stack)
-        wire = LiveWire(proxy, endpoint).start(box, stack)
+        wire = TabsWire(proxy, endpoint).start(box, stack)
         stats = receipt["viewers"]["switcher"] = {"expected_failures": 0}
         started = time.monotonic()
         proc, log = stack.enter_context(box.child("switcher-viewer", viewer, "--socket", proxy, env=viewer_env))
@@ -7341,8 +7409,12 @@ def prove_switcher(box, viewer, easld, receipt, save):
             ("object.created", alpha), *(("board.opened", boards[name]) for name in fillers))],
                 f"the viewer's subscription heard {box.normalize(json.dumps(heard))}")
         loads, failures = status(log, stats)
-        require([re.search(r" board=(\S+) ", line)[1] for line in loads] == gets and not failures,
-                f"unexpected viewer diagnostics: {loads + failures}")
+        # Each read of the shown board loaded it, and any other load is one that a tab's watch asked for. A watch that
+        # ends as its tab is shown may not get to say that it loaded.
+        loaded = Counter(re.search(r" board=(\S+) ", line)[1] for line in loads)
+        watched = Counter(payload["params"]["board"] for payload in wire.watched() if payload["method"] == "board.get")
+        require(Counter(gets) <= loaded <= Counter(gets) + watched and not failures,
+                f"unexpected viewer diagnostics: {loads + failures}, where the tabs' watches read {dict(watched)}")
         # The viewer changed no board, nor which are open: both asks are open, unanswered.
         for board in (alpha, beta):
             require(rpc(endpoint, "board.get", board=board) == snapshots[board],
