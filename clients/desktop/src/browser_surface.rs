@@ -367,6 +367,7 @@ impl Connections {
         if request.input.is_closed() {
             return;
         }
+        smol::Timer::after(Duration::from_secs(2)).await;
         let mut next = self.hand(link, request);
         while let Some(request) = next {
             next = self.connect(link, request).await;
