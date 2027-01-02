@@ -76,14 +76,26 @@ class Moving(Browsing):
         return self.wait(what, check, 25)
 
     def emptied(self, tile, field):
-        """Waits until the window shows the page of which `field` is empty: the picture of the one before stays until then."""
+        """Waits until the window shows the page as it is now, and its `field` empty. The picture of the page before stays
+        until then, which can look the same but takes no press: only the page of now turns the field green."""
         x, y = self.spot(tile, field)
         zoom = self.call("view.get", board=self.board)["viewport"]["zoom"]
         size = self.eval(tile, f"(({{offsetWidth, offsetHeight}}) => [offsetWidth, offsetHeight])(document.querySelector('{field}'))")
         w, h = (side * zoom / 2 for side in size)
         inside = tuple(map(round, (x - w + 3, y - h + 3, x, y + h - 3)))
+
+        def paint(color):
+            self.eval(tile, f"document.querySelector('{field}').style.background = '{color}'")
+
+        def green():
+            (_, red), (least, _), _ = self.window.capture().crop(inside).convert("RGB").getextrema()
+            require(least > red + 80, "the window shows the page before")
+
+        paint("#0c0")
+        self.wait(f"a green {field}", green, 20)
+        paint("")
         self.wait(f"an empty {field}", lambda: require(
-            self.window.capture().crop(inside).convert("L").getextrema()[0] > 150, "the window shows the page before"), 20)
+            self.window.capture().crop(inside).convert("L").getextrema()[0] > 150, "it is not empty"), 20)
 
     def menu(self, tile, machine, shot=None, rows=()):
         """Chooses `machine` under Draws On in the tile's menu, by the keys once it is open."""
