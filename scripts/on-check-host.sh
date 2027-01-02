@@ -9,4 +9,5 @@ if [[ $(hostname) == "${host#*@}" ]]; then
   exec bash -c "$(cat)" on-check-host "$@"
 fi
 # The script is read whole before it starts, so that no command in it can take the rest as its input.
-exec ssh -o BatchMode=yes "$host" "bash -c \"\$(cat)\" on-check-host $(printf '%q ' "$@")"
+# A connection that is gone ends within a minute, with exit code 255.
+exec ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 "$host" "bash -c \"\$(cat)\" on-check-host $(printf '%q ' "$@")"

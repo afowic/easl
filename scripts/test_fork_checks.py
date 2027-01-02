@@ -9,12 +9,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "scripts/desktop_check"))
 
 import check  # noqa: E402
+import github  # noqa: E402
 import job  # noqa: E402
 
 
@@ -161,17 +163,33 @@ class DesktopCheckTests(unittest.TestCase):
                 self.assertEqual(code, 75, report)
                 self.assertIn("NOT RUN", report)
 
-    def test_a_proof_that_passes_on_the_rerun_still_fails(self):
-        failed = {"status": "FAIL", "proofs": {"x11": "FAIL"}, "failed": ["x11: wrong size"]}
-        results = {"proofs": failed, "rerun": {"proofs": {"x11": "PASS"}}, "base": {"proofs": {"x11": "FAIL"}}}
-        code, report = self.conclude(results, base="0" * 40)
+    def proofs_failed(self, message="wrong size", **more):
+        return {"status": "FAIL", "proofs": {"x11": "FAIL", "m6": "PASS"}, "failed": [f"x11: {message}"],
+                "complete": True, **more}
+
+    def test_what_passes_on_the_rerun_passes_and_is_named(self):
+        passed = {"status": "PASS", "proofs": {"x11": "PASS"}}
+        code, report = self.conclude({"proofs": self.proofs_failed(), "rerun": passed}, base="0" * 40)
+        self.assertEqual(code, 0, report)
+        self.assertIn("\nEvery job ran and passed, on rerun: x11", report)
+        self.assertNotIn("Running base", report)
+        code, report = self.conclude({"macos-arm64": {"status": "FAIL", "failed": ["tests::a"]}})
+        self.assertEqual(code, 0, report)
+        self.assertIn("on rerun: macos-arm64", report)
+        self.assertNotIn("Running desktop linux-x64 again", report)
+        flaky = {"macos-arm64": {"status": "FAIL"}, "proofs": self.proofs_failed(), "rerun": passed}
+        self.assertEqual(self.conclude(flaky, base="0" * 40)[0], 0)
+        # Proofs that were cut short did not all pass, whatever the rerun says.
+        cut = self.proofs_failed(complete=False)
+        self.assertEqual(self.conclude({"proofs": cut, "rerun": passed}, base="0" * 40)[0], 1)
+        failed = {"status": "FAIL", "failed": ["tests::a"]}
+        self.assertEqual(self.conclude({"macos-arm64": failed, "macos-arm64-again": failed})[0], 1)
+        code, report = self.conclude({"macos-arm64": failed, "linux-x64": failed})
         self.assertEqual(code, 1)
-        self.assertIn("x11: wrong size  [passed on rerun; fails on base too]", report)
+        self.assertNotIn(" again on ", report)
 
     def test_a_base_that_fails_otherwise_does_not_excuse_the_change(self):
-        def failed(message):
-            return {"status": "FAIL", "proofs": {"x11": "FAIL"}, "failed": [f"x11: {message}"]}
-
+        failed = self.proofs_failed
         results = {"proofs": failed("size 1200x863"), "rerun": failed("size 1200x863"),
                    "base": failed("ink not centered")}
         report = self.conclude(results, base="0" * 40)[1]
@@ -180,13 +198,112 @@ class DesktopCheckTests(unittest.TestCase):
         report = self.conclude({**results, "base": failed("size 1100x800")}, base="0" * 40)[1]
         self.assertIn("x11: size 1200x863  [failed again on rerun; fails on base too]", report)
         self.assertIn("\nOnly base failures: x11", report)
-        same = {"proofs": failed("size 1200x863"), "rerun": failed("size 1200x863"), "base": failed("size 1200x863")}
+        same = {name: failed() for name in ("proofs", "rerun", "base")}
         for other in ({"status": "FAIL", "failed": ["tests::a"]}, {"status": "FAIL"}, {"status": "NOT RUN"}):
-            code, report = self.conclude({**same, "windows-x64": other}, base="0" * 40)
+            code, report = self.conclude({**same, "windows-x64": other, "windows-x64-again": other}, base="0" * 40)
             self.assertEqual(code, 1)
             self.assertIn("\nA job failed", report)
-        flaky = {**same, "rerun": {"status": "PASS", "proofs": {"x11": "PASS"}}}
-        self.assertIn("\nA job failed", self.conclude(flaky, base="0" * 40)[1])
+
+    def test_a_second_check_runs_only_what_did_not_pass(self):
+        kept, lost = {}, {"status": "NOT RUN", "reason": "no worker"}
+        failed = {name: self.proofs_failed() for name in ("proofs", "rerun")}
+        self.assertEqual(self.conclude({**failed, "windows-x64": lost}, kept=kept)[0], 1)
+        code, report = self.conclude({"rerun": {"status": "PASS", "proofs": {"x11": "PASS"}}}, kept=kept)
+        self.assertEqual(code, 0, report)
+        ran = [line for line in report.splitlines() if line.startswith("Running ")]
+        self.assertEqual([line.split(" on ")[0] for line in ran], ["Running desktop windows-x64", "Running rerun"])
+        # A step that failed beside proofs that all passed is not kept as a failure for ever.
+        kept = {}
+        self.conclude({"proofs": {"status": "FAIL", "proofs": {"x11": "PASS"}, "complete": True}}, kept=kept)
+        self.assertEqual(self.conclude({}, kept=kept)[0], 0)
+
+    def test_a_known_failure_of_main_does_not_run_again_but_a_new_one_does(self):
+        clock = [1e9]
+        with tempfile.TemporaryDirectory() as temporary:
+            known = check.Known(Path(temporary, "known.json"), lambda base, other: base >= other, lambda: clock[0])
+            same = {name: self.proofs_failed("grew by 5156 KiB") for name in ("proofs", "rerun", "base")}
+
+            def report(base="2", **results):
+                return self.conclude({**same, **results}, base=base, known=known)[1]
+
+            self.assertIn("Running base", report())
+            again = report(proofs=self.proofs_failed("grew by 5288 KiB"))
+            self.assertNotIn("Running rerun", again)
+            self.assertIn("\nOnly base failures: x11", again)
+            # Other words, or a base from before main had it.
+            self.assertIn("Running rerun", report(proofs=self.proofs_failed("no window")))
+            self.assertIn("Running rerun", report(base="1"))
+            report()
+            clock[0] += check.KNOWN_S + 1
+            self.assertIn("Running rerun", report())
+            report(proofs={"status": "PASS", "proofs": {"x11": "PASS"}})
+            self.assertIn("Running rerun", report())
+
+    def github(self, runs, jobs, **answers):
+        """What github.results finds, and what is said, when GitHub has `runs` and `jobs` by workflow."""
+        specs, _ = check.plan(*self.workflows())
+        said, clock = [], [0]
+        ids = {"desktop.yml": 1, "desktop-proofs.yml": 2}
+
+        def api(path):
+            for file, number in ids.items():
+                if f"/{file}/" in path:
+                    return {"workflow_runs": [{"id": number, **run} for run in runs.get(file, [])]}
+                if path.startswith(f"actions/runs/{number}/"):
+                    return {"jobs": jobs.get(file, [])}
+                if path == f"actions/runs/{number}":
+                    return {"head_sha": "abc", **runs[file][0]}
+            return []
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        log = answers.get("log", "")
+        with mock.patch.object(github, "api", api), mock.patch.object(github, "gh", lambda *_: log):
+            found = github.results("abc", specs, said.append, sleep, lambda: clock[0])
+        return {name: result["status"] for name, result in found.items()}, "\n".join(said)
+
+    @staticmethod
+    def ran(name, conclusion="success", status="completed", steps=True):
+        return {"id": 1, "name": name, "status": status, "conclusion": conclusion, "html_url": "url",
+                "started_at": "2027-01-02T03:00:00Z", "completed_at": "2027-01-02T03:01:00Z",
+                "steps": [{"name": "Test", "conclusion": conclusion}] if steps else []}
+
+    def test_github_results_count_only_for_the_commit_itself(self):
+        done = {"event": "push", "status": "completed", "conclusion": "success"}
+        platforms = [self.ran(name) for name in check.MACHINES]
+        proofs = [self.ran("build"), *(self.ran(f"prove {part}") for part in range(6))]
+        log = "\ufeff2027-01-02T03:00:00.1234567Z PASS x11 (3 s)\n2027-01-02T03:00:01Z 1 passed, 0 failed, 0 skipped\n"
+        jobs = {"desktop.yml": platforms, "desktop-proofs.yml": proofs}
+        every = dict.fromkeys([*check.MACHINES, "proofs"], "PASS")
+        self.assertEqual(self.github({name: [done] for name in jobs}, jobs, log=log)[0], every)
+        # A green job whose proofs did not run.
+        self.assertEqual(self.github({name: [done] for name in jobs}, jobs)[0]["proofs"], "NOT RUN")
+        merged = {**done, "event": "pull_request"}
+        self.assertEqual(self.github({name: [merged] for name in jobs}, jobs, log=log)[0], {})
+        moved = {**done, "head_sha": "def"}
+        self.assertEqual(self.github({name: [moved] for name in jobs}, jobs, log=log)[0], {})
+
+    def test_only_a_mac_job_that_github_leaves_queued_runs_here(self):
+        going = {"event": "push", "status": "in_progress", "conclusion": None}
+        jobs = [self.ran("linux-x64"), self.ran("windows-x64", "failure"),
+                self.ran("macos-arm64", None, "queued", False)]
+        found, said = self.github({"desktop.yml": [going]}, {"desktop.yml": jobs})
+        self.assertEqual(found, {"linux-x64": "PASS", "windows-x64": "FAIL"})
+        self.assertIn("GitHub has no Mac", said)
+        # GitHub fails a job that got no machine.
+        over = {**going, "status": "completed", "conclusion": "failure"}
+        jobs[2] = self.ran("macos-arm64", "failure", steps=False)
+        self.assertNotIn("macos-arm64", self.github({"desktop.yml": [over]}, {"desktop.yml": jobs})[0])
+
+    def test_a_lost_connection_is_tried_again_and_a_commit_is_required(self):
+        codes = [255, 255, 0]
+        with mock.patch.object(check, "on_check_host", lambda *_: subprocess.CompletedProcess([], codes.pop(0))):
+            self.assertEqual(check.submit("title", sleep=lambda _: None).returncode, 0)
+        self.assertEqual(codes, [])
+        run = subprocess.run([ROOT / "scripts/desktop-check.sh"], check=False, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("COMMIT", run.stderr)
 
     def verdict(self, *entries, code=0, expected=("build",), proofs=False):
         log = job.Log(io.StringIO())

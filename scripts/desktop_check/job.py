@@ -275,8 +275,10 @@ class Log:
 
     def verdict(self, code, expected, proofs):
         """PASS only if act ran every job of `expected` to its end and, for `proofs` parts of proofs, each of them
-        ran and none was skipped."""
+        ran and none was skipped. `complete`: each proof has a result, so that those that failed are all there is."""
         status, reason = "PASS", ""
+        complete = bool(proofs) and len(self.summaries) >= proofs and not self.skipped and (
+            sum(failed for _, failed, _ in self.summaries) == list(self.proofs.values()).count("FAIL"))
         if self.steps or False in self.jobs.values():
             status, reason = "FAIL", "failed step " + ", ".join(dict.fromkeys(self.steps))
         elif code != 0 or not set(expected) <= self.jobs.keys():
@@ -287,7 +289,8 @@ class Log:
         elif proofs and self.skipped:
             status, reason = "NOT RUN", f"{len(self.skipped)} proofs were skipped"
         return {"status": status, "reason": reason, "failed": self.failed or (self.errors if status == "FAIL" else []),
-                "skipped": self.skipped, "notes": self.notes, "proofs": self.proofs, "unknown": self.unknown}
+                "skipped": self.skipped, "notes": self.notes, "proofs": self.proofs, "unknown": self.unknown,
+                "complete": complete}
 
 
 def kill(process):
